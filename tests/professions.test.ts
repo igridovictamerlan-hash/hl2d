@@ -82,6 +82,33 @@ describe('профессии ТС: цепочка снабжения', () => {
     expect(eco.rationStock).toBe(2);
   });
 
+  test('будка раздачи берёт только коробку с рационами: за товар лавки курьеру не платят', () => {
+    const sim = makeSim(12345);
+    const labor = sim.labor;
+    const eco = sim.economy;
+    const courier = createCharacter(sim.entities, sim.ctx.rng, 'cwu', labor.boothDrop.x, labor.boothDrop.y);
+    courier.profession = 'courier';
+    eco.rationStock = 0;
+    // Коробка для лавки (цветы): будка её не принимает — ни оплаты, ни счётчика доставок, коробка в руках.
+    courier.carrying = true;
+    courier.load = [{ item: 'flowers', qty: 7 }];
+    const money = courier.money;
+    const delivered = labor.stats.delivered;
+    expect(labor.boothCargo(courier)).toBe(false);
+    expect(labor.deliverBox(courier)).toBe(false);
+    expect(courier.money).toBe(money);
+    expect(courier.carrying).toBe(true);
+    expect(courier.load).toEqual([{ item: 'flowers', qty: 7 }]);
+    expect(labor.stats.delivered).toBe(delivered);
+    expect(eco.rationStock).toBe(0);
+    // Коробка рационов — принята и оплачена.
+    courier.load = [{ item: 'ration', qty: 4 }];
+    expect(labor.deliverBox(courier)).toBe(true);
+    expect(courier.money).toBe(money + LABOR.booth.pay);
+    expect(courier.carrying).toBe(false);
+    expect(eco.rationStock).toBe(4);
+  });
+
   test('уборщик убирает мусор за плату, поднадзорный тоже; отброс находит в мусоре чаще', { timeout: 120_000 }, () => {
     const sim = makeSim(12345);
     calm(sim);

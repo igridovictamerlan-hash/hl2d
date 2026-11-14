@@ -132,8 +132,8 @@ export const PROFESSIONS: Record<ProfessionId, ProfessionDef> = {
   },
   rebel_soldier: {
     id: 'rebel_soldier', faction: 'rebel', name: 'Солдат', kit: 'rebel_soldier', selectable: true,
-    desc: 'Выходит на захваты КПП: 90 HP, пистолет и MP7.',
-    perks: ['Трофейный MP7, пистолет, граната'],
+    desc: 'Выходит на захваты КПП: 90 HP, АК-74 и пистолет.',
+    perks: ['АК-74, пистолет, граната'],
   },
   rebel_medic: {
     id: 'rebel_medic', faction: 'rebel', name: 'Ветеран-медик', kit: 'rebel_medic', selectable: true,
@@ -182,8 +182,8 @@ export const PROFESSIONS: Record<ProfessionId, ProfessionDef> = {
   },
   veteran: {
     id: 'veteran', faction: 'rebel', name: 'Ветеран', kit: 'rebel_veteran', selectable: true,
-    desc: 'Опытный боец: 110 HP, MP7 и пистолет, держит фланг на отвлекающем КПП.',
-    perks: ['MP7, пистолет, гранаты', 'Ведёт отвлекающую группу на второй КПП'],
+    desc: 'Опытный боец: 110 HP, АК-74 и пистолет, держит фланг на отвлекающем КПП.',
+    perks: ['АК-74, пистолет, гранаты и дым', 'Ведёт отвлекающую группу на второй КПП'],
   },
   demolitionist: {
     id: 'demolitionist', faction: 'rebel', name: 'Подрывник', kit: 'rebel_demo', selectable: true,
@@ -203,12 +203,12 @@ export const PROFESSIONS: Record<ProfessionId, ProfessionDef> = {
   hydra_rct: {
     id: 'hydra_rct', faction: 'rebel', name: 'Боец «Грозы»', kit: 'hydra_rct', selectable: true,
     desc: 'Рекрут спецотряда «Гроза»: 150 HP.',
-    perks: ['MP7 и пистолет', 'Гранат больше, чем у простых бойцов'],
+    perks: ['M4A4 и пистолет', 'Гранат больше, чем у простых бойцов'],
   },
   hydra_sniper: {
     id: 'hydra_sniper', faction: 'rebel', name: 'Снайпер «Грозы»', kit: 'hydra_sniper', selectable: true,
-    desc: 'Снайпер спецотряда «Гроза»: 110 HP. Снайперская винтовка появится после обновления боевой системы.',
-    perks: ['Пока — только пистолет'],
+    desc: 'Снайпер спецотряда «Гроза»: 110 HP, снайперская винтовка и пистолет.',
+    perks: ['Снайперская винтовка: долго целиться, зато далеко и сквозь броню', 'Пистолет — про запас, дымовая граната — уйти с позиции'],
   },
   ota_alpha: {
     id: 'ota_alpha', faction: 'ota', name: 'LGN.ALPHA', selectable: false,

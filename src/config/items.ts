@@ -357,7 +357,7 @@ export const KITS: Record<string, [ItemId, number][]> = {
   citizen: [['water', 1]],
   cwu: [['toolkit', 1], ['bread', 1]],
   cwu_head: [['bread', 2], ['bandage', 1]],
-  /** Повстанец-игрок: трофейный MP7 и пистолет про запас. */
+  /** Повстанец-игрок: АК-74 и пистолет про запас. */
   rebel: [['ak74', 1], ['ammo_545', 90], ['rebel_pistol', 1], ['ammo_pistol', 20], ['bandage', 2], ['grenade', 1]],
   cp: [['stunstick', 1], ['usp', 1], ['ammo_pistol', 54], ['bandage', 1]],
   cp_grid: [['mp7', 1], ['ammo_smg', 135], ['usp', 1], ['ammo_pistol', 36], ['stunstick', 1], ['medkit', 1], ['bandage', 1], ['grenade', 1]],

@@ -695,6 +695,10 @@ export class PlayerController {
         return this.say('На складе штаба ТС пусто — ждите баржу и докеров.', 'world');
       }
       if (p.carrying && (d(labor.boothDrop) < REACH + 10 || d(eco.window) < REACH + 10)) {
+        if (!labor.boothCargo(p)) {
+          const t = ctx.shops?.supplyOf(p);
+          return this.say(`Будка берёт только рационы. В коробке ${cargoText(p.load)} — несите ${!t ? 'в лавку или столовую' : 'shop' in t ? `в «${t.shop.name}»` : 'в общую столовую'}.`);
+        }
         if (!labor.deliverBox(p)) this.say('Склад будки полон — подождите раздачи.');
         return;
       }

@@ -73,7 +73,7 @@ const CP_RANKS: readonly CpUnitDef[] = [
   { id: 'pcu2', unit: 'pcu2', name: 'Старший патрульный', short: 'Ст. патрульный', color: '#62acf3', outline: '#2f6396', group: 'pcu', hp: 100, kit: 'cp', command: 2, skills: [], desc: 'Ведёт патрульную группу, указания младшим. Пистолет.' },
   { id: 'pcu1', unit: 'pcu1', name: 'Сержант', short: 'Сержант', color: '#4290e6', outline: '#23548c', group: 'pcu', hp: 110, kit: 'cp_sgt', command: 3, skills: [], desc: 'Сержант: ведёт группу, указания всем ниже. MP7 и пистолет.' },
   { id: 'ofc', unit: 'ofc', name: 'Офицер', short: 'Офицер', color: '#2e73d2', outline: '#19437d', group: 'pcu', hp: 150, kit: 'cp_sgt', command: 4, skills: [], desc: 'Построения на плацу Управы, надзор за всей городской полицией. Терминал кодов.' },
-  { id: 'su3', unit: 'su3', name: 'Спецназовец', short: 'Спецназ', color: '#5fc4b0', outline: '#27685c', group: 'su', hp: 120, kit: 'cp_su', command: 2, skills: ['barrier'], desc: 'Держит КПП вместе с Легионом. MP7 и пистолет, G — бетонный блок.' },
+  { id: 'su3', unit: 'su3', name: 'Спецназовец', short: 'Спецназ', color: '#5fc4b0', outline: '#27685c', group: 'su', hp: 120, kit: 'cp_su', command: 2, skills: ['barrier'], desc: 'Держит КПП вместе с Легионом. M4A4 и пистолет, G — бетонный блок.' },
   { id: 'su2', unit: 'su2', name: 'Медик-техник', short: 'Медик', color: '#48b4d0', outline: '#1f5f70', group: 'su', hp: 125, kit: 'cp_su_medic', command: 2, skills: ['medic', 'drone'], desc: 'Лечит своих на КПП (G), запускает сканер (G в городе). MP7 и пистолет.' },
   { id: 'su1', unit: 'su1', name: 'Следователь', short: 'Следователь', color: '#a08ae0', outline: '#4d3f7d', group: 'su', hp: 115, kit: 'cp', command: 3, skills: ['investigate'], desc: 'В штатском: ходит с патрулями, осматривает тела (E) и находит убийц. Проверка документов быстрее.', plainclothes: true },
   { id: 'guard', unit: 'guard', name: 'Охранник', short: 'Охранник', color: '#3f9c86', outline: '#1d4d42', group: 'su', hp: 140, kit: 'cp_guard', command: 2, skills: [], desc: 'Охраняет инспекторов, Коменданта, начальника стражи и лоялистов — по очереди. MP7.' },
@@ -122,24 +122,24 @@ const RED = { color: '#ff5a48', outline: '#6e1a12' };
 
 /**
  * Сопротивление — юниты как на сервере. Номер в списке — Character.rank у фракции rebel (по
- * профессии, rebelUnitOf): армия — новобранец 75 HP (пистолет), солдат 90 (пистолет, MP7), ветеран
- * 110 (MP7, пистолет), ветеран-медик 100 (лечит всех нуждающихся, на рожон не лезет), подрывник и
+ * профессии, rebelUnitOf): армия — новобранец 75 HP (пистолет), солдат 90 (АК-74, пистолет), ветеран
+ * 110 (АК-74, пистолет), ветеран-медик 100 (лечит всех нуждающихся, на рожон не лезет), подрывник и
  * пиротехник 130; глава восстания Патрик 250 (броня как у OTA, без шлема, красный берет).
- * HYDRA (красные ники): RCT 150 (MP7, пистолет, гранат больше), сержант 170 (импульсная винтовка,
- * пистолеты), снайпер 110 (оружие — после обновления боевой системы), коммандос 200 (один на
+ * HYDRA (красные ники): RCT 150 (M4A4, пистолет, гранат больше), сержант 170 (импульсная винтовка,
+ * пистолеты), снайпер 110 (снайперская винтовка, пистолет), коммандос 200 (один на
  * сервер, при Патрике — ответ OTA). Партизаны (2) и спецагент (1) — под личиной, ники скрыты.
  */
 export const REBEL_RANKS: readonly RebelUnitDef[] = [
   { id: 'recruit', unit: 'recruit', profession: 'rebel_recruit', name: 'Новобранец', short: 'Новобранец', hp: 75, elite: false, ...YELLOW, desc: 'Пистолет. Учится воевать.' },
-  { id: 'soldier', unit: 'soldier', profession: 'rebel_soldier', name: 'Солдат', short: 'Солдат', hp: 90, elite: false, ...YELLOW, desc: 'Пистолет и MP7.' },
-  { id: 'veteran', unit: 'veteran', profession: 'veteran', name: 'Ветеран', short: 'Ветеран', hp: 110, elite: false, ...YELLOW, desc: 'MP7 и пистолет, опыт.' },
+  { id: 'soldier', unit: 'soldier', profession: 'rebel_soldier', name: 'Солдат', short: 'Солдат', hp: 90, elite: false, ...YELLOW, desc: 'АК-74 и пистолет.' },
+  { id: 'veteran', unit: 'veteran', profession: 'veteran', name: 'Ветеран', short: 'Ветеран', hp: 110, elite: false, ...YELLOW, desc: 'АК-74 и пистолет, опыт.' },
   { id: 'medic', unit: 'medic', profession: 'rebel_medic', name: 'Ветеран-медик', short: 'Медик', hp: 100, elite: false, ...YELLOW, desc: 'Лечит всех нуждающихся, на рожон не лезет.' },
   { id: 'demo', unit: 'demo', profession: 'demolitionist', name: 'Подрывник', short: 'Подрывник', hp: 130, elite: false, ...YELLOW, desc: 'Много гранат.' },
   { id: 'pyro', unit: 'pyro', profession: 'pyro', name: 'Пиротехник', short: 'Пиро', hp: 130, elite: false, ...YELLOW, desc: 'Огонь: поджигающие гранаты и болты.' },
   { id: 'leader', unit: 'leader', profession: 'rebel_leader', name: 'Глава восстания', short: 'Глава', hp: 250, elite: true, ...RED, desc: 'Патрик: броня как у Легиона, красный берет.' },
-  { id: 'hydra_rct', unit: 'hydra_rct', profession: 'hydra_rct', name: 'Боец «Грозы»', short: 'Боец «Грозы»', hp: 150, elite: true, ...RED, desc: 'MP7, пистолет, гранат больше, чем у бойцов.' },
+  { id: 'hydra_rct', unit: 'hydra_rct', profession: 'hydra_rct', name: 'Боец «Грозы»', short: 'Боец «Грозы»', hp: 150, elite: true, ...RED, desc: 'M4A4, пистолет, гранат больше, чем у бойцов.' },
   { id: 'hydra_sergeant', unit: 'hydra_sergeant', profession: 'hydra_sergeant', name: 'Сержант «Грозы»', short: 'Сержант «Грозы»', hp: 170, elite: true, ...RED, desc: 'Импульсная винтовка и пистолеты.' },
-  { id: 'hydra_sniper', unit: 'hydra_sniper', profession: 'hydra_sniper', name: 'Снайпер «Грозы»', short: 'Снайпер «Грозы»', hp: 110, elite: true, ...RED, desc: 'Пока с пистолетом: винтовка — после обновления боевой системы.' },
+  { id: 'hydra_sniper', unit: 'hydra_sniper', profession: 'hydra_sniper', name: 'Снайпер «Грозы»', short: 'Снайпер «Грозы»', hp: 110, elite: true, ...RED, desc: 'Снайперская винтовка и пистолет.' },
   { id: 'commando', unit: 'commando', profession: 'commando', name: 'Коммандос «Грозы»', short: 'Коммандос', hp: 200, elite: true, ...RED, desc: 'Один на сервер: при Патрике, ответ Легиону.' },
   { id: 'partisan', unit: 'partisan', profession: 'partisan', name: 'Партизан', short: 'Партизан', hp: 100, elite: false, ...YELLOW, desc: 'Под видом гражданина или ТС.' },
   { id: 'agent', unit: 'agent', profession: 'spec_agent', name: 'Спецагент', short: 'Спецагент', hp: 120, elite: false, ...YELLOW, desc: 'Переодевается в убитых стражников.' },

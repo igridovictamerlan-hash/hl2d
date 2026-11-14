@@ -296,6 +296,12 @@ export class StreetShops {
     else this.soupSupplier = c;
   }
 
+  /** Куда курьер c несёт коробку (за ним забронирована доставка), или null. */
+  supplyOf(c: Character): SupplyTarget | null {
+    const shop = this.shops.find((s) => s.supplier === c);
+    return shop ? { shop } : this.soupSupplier === c ? { canteen: true } : null;
+  }
+
   releaseSupply(c: Character): void {
     for (const s of this.shops) if (s.supplier === c) s.supplier = null;
     if (this.soupSupplier === c) this.soupSupplier = null;

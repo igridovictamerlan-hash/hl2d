@@ -78,10 +78,18 @@ export class LaborSystem {
 
   // ——— Доставка к будке раздачи ———
 
-  /** Курьер сдаёт коробку у будки: рационы на склад будки, оплата. */
+  /** В коробке есть рационы — её ждут у будки раздачи (остальной товар несут в лавки и столовую). */
+  boothCargo(c: Character): boolean {
+    return c.carrying && c.load.some((r) => r.item === 'ration');
+  }
+
+  /**
+   * Курьер сдаёт коробку у будки: рационы на склад будки, оплата. Коробку без рационов (товар лавки,
+   * продукты столовой) будка не берёт — иначе платили бы за доставку не по адресу.
+   */
   deliverBox(c: Character): boolean {
     const eco = this.ctx.economy;
-    if (!c.carrying || (c.load.some((r) => r.item === 'ration') && eco.rationStock >= LABOR.booth.maxStock)) return false;
+    if (!this.boothCargo(c) || eco.rationStock >= LABOR.booth.maxStock) return false;
     c.carrying = false;
     // Рационы — в будку (что не влезло — обратно на склад ТС), прочее из коробки — тоже на склад.
     const port = this.ctx.supply;
