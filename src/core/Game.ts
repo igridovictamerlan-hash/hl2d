@@ -51,6 +51,11 @@ import { Locks } from '../systems/Locks';
 import { LawSystem } from '../systems/LawSystem';
 import { spawnPopulation, roleSpawn, poiWorld, equipKit, cpKit, workplaceOf } from '../systems/Population';
 import { EconomySystem } from '../systems/EconomySystem';
+import { Ledger } from '../systems/Ledger';
+import { Needs } from '../systems/Needs';
+import { Commerce } from '../systems/Commerce';
+import { Rations } from '../systems/Rations';
+import { Barracks } from '../systems/Barracks';
 import { CombatSystem } from '../systems/CombatSystem';
 import { WarSystem, type AlertCode } from '../systems/WarSystem';
 import { UndergroundSystem } from '../systems/UndergroundSystem';
@@ -81,7 +86,7 @@ import { CrowdMap } from '../systems/Crowd';
 import { Talk } from '../systems/Talk';
 import { Relations, type PersonInfo } from '../systems/Relations';
 import { serviceHint } from '../systems/Staffing';
-import { StreetShops } from '../systems/StreetShops';
+import { StreetShops, type StreetShop } from '../systems/StreetShops';
 import { Housing } from '../systems/Housing';
 import { Fence } from '../systems/Fence';
 import { Routine } from '../systems/Routine';
@@ -473,8 +478,10 @@ export class Game {
       return !g ? 'closed' : g.broken ? 'broken' : g.closed ? 'closed' : 'open';
     };
     this.entityRenderer.roofAlpha = this.roofs.enabled ? (x, y) => this.roofs.roofAlpha(x, y) : null;
-    this.law = new LawSystem(map, this.nav, this.doors, this.entities, this.bus, this.rng);
-    this.economy = new EconomySystem(map, this.entities, this.bus, this.rng);
+    // Счета — раньше всех систем, что платят: каждый токен — перевод со счёта на счёт (docs/ledger.md).
+    const ledger = new Ledger(this.entities, this.bus);
+    this.law = new LawSystem(map, this.nav, this.doors, this.entities, this.bus, this.rng, ledger);
+    this.economy = new EconomySystem(map, this.entities, this.bus, this.rng, ledger);
     this.combat = new CombatSystem(map, this.entities, this.bus, this.rng, this.law);
     this.placedBarriers = [];
     this.ai = {
@@ -490,6 +497,7 @@ export class Game {
       doors: this.doors,
       bus: this.bus,
       economy: this.economy,
+      ledger,
       combat: this.combat,
       underground: new UndergroundSystem(map, this.nav, this.entities),
       war: null as unknown as WarSystem,
@@ -551,6 +559,8 @@ export class Game {
     this.ai.prison = new PrisonSystem(this.ai);
     this.ai.shops = new StreetShops(this.ai);
     this.ai.supply = new SupplySystem(this.ai);
+    // Река перекрыта — дотация Державы в казну не приходит.
+    ledger.blocked = () => !!this.ai.supply.blockade;
     this.ai.housing = new Housing(this.ai);
     this.ai.wardrobe = new Wardrobe(this.ai);
     this.ai.fence = new Fence(this.ai);
@@ -570,6 +580,14 @@ export class Game {
     this.ai.escalation = new Escalation(this.ai);
     this.ai.memorials = new Memorials(this.ai);
     this.ai.senses = new Senses(this.ai);
+    // Нужды и бюджет жителей — после лавок, жилья, семей и отношений (docs/needs.md).
+    this.ai.needs = new Needs(this.ai);
+    // Торговля — после лавок, склада, счетов и нужд (docs/commerce.md).
+    this.ai.commerce = new Commerce(this.ai);
+    // Паёк по карточке — после раздачи, лавок и нужд (docs/rations.md).
+    this.ai.rations = new Rations(this.ai);
+    // Казарма — после раздачи, склада и лавок (docs/barracks.md).
+    this.ai.barracks = new Barracks(this.ai);
     this.entityRenderer.relations = this.ai.relations;
     this.entityRenderer.families = this.ai.families;
     this.entityRenderer.gangs = this.ai.gangs;
@@ -690,7 +708,7 @@ export class Game {
     this.ai.staffing?.vacate(p);
     p.merit = 0;
     p.serviceSince = this.law.now;
-    p.money = CHARACTER.roleMoney[faction] ?? CHARACTER.startMoney;
+    this.ai.ledger.set(p, CHARACTER.roleMoney[faction] ?? CHARACTER.startMoney, 'role');
     p.brain = null;
     Object.assign(law, {
       hasCid: true, wanted: faction === 'rebel' && !underground, phase: 'none', handler: null, reason: null,
@@ -913,7 +931,11 @@ export class Game {
     const cadet = ai.academy?.hint(p);
     if (cadet) out.push(cadet.text);
     else if (p.faction === 'cp' && ai.staffing) out.push(serviceHint(p, ai.staffing));
-    if (p.faction === 'cwu' && ai.supply) out.push(ai.supply.summary());
+    const rent = ai.needs?.rentLine(p);
+    if (rent) out.push(rent);
+    const card = ai.rations?.cardLine(p);
+    if (card) out.push(card);
+    if (p.faction === 'cwu' && ai.supply) out.push(`${ai.supply.summary()} · ${ai.ledger.summary()}`);
     return out.join('\n');
   }
 
@@ -987,7 +1009,9 @@ export class Game {
     this.role = { ...save.role };
     this.civilName = save.civilName || this.civilName;
     this.applyRole(save.role.faction, save.role.rank, save.role.division, false, save.role.profession ?? null);
+    const m0 = this.player.money;
     applyToPlayer(this.player, save);
+    this.ai.ledger.resync(this.player, m0, 'role');
     // Знакомства и память отношений — тем же людям (карта та же, имена сверяются).
     this.ai.relations.restore(save.social);
     const p = this.player;
@@ -1126,7 +1150,13 @@ export class Game {
     const street = this.ui.shop.kind === 'street' ? this.ui.shop.street : null;
     const v = street && street.sub !== 'cwu' && street.vendor?.alive ? street.vendor : null;
     const mul = v && this.ai.relations?.enabled ? this.ai.relations.priceMul(v, this.player) : 1;
-    return this.economy.shopPrice(this.player, id, mul);
+    // Частная лавка ставит свою цену (systems/Commerce).
+    return this.economy.shopPrice(this.player, id, mul * (street ? this.ai.shops.mulOf(street, id) : 1));
+  }
+
+  /** Чья лавка (панель лавки): казённая точка ТС или частная — с подсказкой; без торговли — ничего. */
+  shopOwner(street: StreetShop): { title: string; hint: string } | null {
+    return this.ai.commerce?.enabled ? this.ai.commerce.ownerOf(street) : null;
   }
 
   buyBlack(k: number): string | null {
@@ -1171,7 +1201,7 @@ export class Game {
     const money = Math.floor(p.money * (1 - ECONOMY.deathTokenLoss));
     const r = this.role ?? { faction: 'citizen' as FactionId, rank: 0, division: null };
     this.applyRole(r.faction, r.rank, r.division, false);
-    p.money = money;
+    this.ai.ledger.set(p, money, 'death');
     this.bus.emit('log', { text: `Вы очнулись. Потеряно ${Math.round(ECONOMY.deathTokenLoss * 100)}% токенов.`, kind: 'system' });
   }
 
@@ -1324,6 +1354,11 @@ export class Game {
     if (this.ai.crowd) this.ai.crowd.enabled = false;
     if (this.ai.hospital) this.ai.hospital.enabled = false;
     if (this.ai.response) this.ai.response.enabled = false;
+    this.ai.ledger.enabled = false;
+    if (this.ai.needs) this.ai.needs.enabled = false;
+    if (this.ai.commerce) this.ai.commerce.enabled = false;
+    if (this.ai.rations) this.ai.rations.enabled = false;
+    if (this.ai.barracks) this.ai.barracks.enabled = false;
     this.ui.roles.close();
     // Учения — все рядом: без упрощённой симуляции.
     this.ai.lod = null;
@@ -1401,6 +1436,10 @@ export class Game {
     this.ai.access.update();
     this.law.update(dt, this.player);
     this.economy.update(dt);
+    this.ai.ledger.update(dt);
+    this.ai.needs?.update(dt);
+    this.ai.commerce?.update(dt);
+    this.ai.rations?.update(dt);
     this.combat.update(dt);
     this.ai.senses?.update(dt);
     this.particles.update(this.combat, this.player, dt);

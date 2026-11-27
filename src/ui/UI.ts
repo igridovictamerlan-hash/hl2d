@@ -9,6 +9,7 @@ import type { CombatSystem } from '../systems/CombatSystem';
 import type { Suspects } from '../systems/Suspects';
 import type { Escalation } from '../systems/Escalation';
 import type { LawSystem } from '../systems/LawSystem';
+import type { StreetShop } from '../systems/StreetShops';
 import { Hud } from './Hud';
 import type { PawnLook } from '../entities/PawnRenderer';
 import { ZoneBanner } from './ZoneBanner';
@@ -86,6 +87,8 @@ export interface UIHost extends DevPanelHost, MapViewHost, GameMenuHost {
   buyBlack(k: number): string | null;
   blackInStock(k: number): boolean;
   shopPrice(id: ItemId): number | undefined;
+  /** Чья лавка проспекта (казённая или частная) — подпись в панели лавки; null — не показывать. */
+  shopOwner?(street: StreetShop): { title: string; hint: string } | null;
   sellItem(id: ItemId): string | null;
   /** Сообщение или команда чата от игрока. */
   say(text: string): void;
@@ -147,7 +150,7 @@ export class UI {
     this.pauseEl.innerHTML = '<div>ПАУЗА</div><small>P — продолжить · игра сохраняется автоматически</small>';
     root.appendChild(this.pauseEl);
     this.chat = new ChatBox(root, (t) => host.say(t), () => host.focusGame());
-    this.shop = new ShopPanel(root, { price: (id) => host.shopPrice(id), buy: (id) => host.buyItem(id), buyBlack: (k) => host.buyBlack(k), blackInStock: (k) => host.blackInStock(k), sell: (id) => host.sellItem(id) });
+    this.shop = new ShopPanel(root, { price: (id) => host.shopPrice(id), buy: (id) => host.buyItem(id), buyBlack: (k) => host.buyBlack(k), blackInStock: (k) => host.blackInStock(k), sell: (id) => host.sellItem(id), owner: (s) => host.shopOwner?.(s) ?? null });
     this.alert = new AlertBar(root, bus);
     this.death = new DeathScreen(root);
     this.help = new HelpBar(root);

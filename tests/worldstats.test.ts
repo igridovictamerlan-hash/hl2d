@@ -39,7 +39,8 @@ test.skipIf(!RUN)('аудит живого мира', { timeout: 3_600_000 }, ()
   const minutes = Number(process.env.MINUTES ?? 30);
   // Как в игре: типы КПП по сиду и позиционная линия армии (CP=classic — прежняя карта аудитов, LINE=0 — без линии).
   // Как в игре — с городской больницей (HOSPITAL=0 выключает медслужбу, здание остаётся).
-  const sim = makeSim(Number(process.env.SEED ?? 12345), { checkpoints: process.env.CP === 'classic' ? ['classic'] : null, line: process.env.LINE !== '0', hospital: true });
+  // Счета как в игре (LEDGER=0 — без дна у казны и фонда ТС, без дотаций и оплаты привоза).
+  const sim = makeSim(Number(process.env.SEED ?? 12345), { checkpoints: process.env.CP === 'classic' ? ['classic'] : null, line: process.env.LINE !== '0', hospital: true, ledger: process.env.LEDGER !== '0', needs: process.env.NEEDS !== '0', commerce: process.env.COMMERCE !== '0', rations: process.env.RATIONS !== '0', barracks: process.env.BARRACKS !== '0' });
   // WARCFG="dugout.sortie.chance=0,dugout.reserve=0" — подмена чисел WAR на прогон (подбор настроек без правки конфига).
   for (const kv of (process.env.WARCFG ?? '').split(',').filter(Boolean)) {
     const [path, val] = kv.split('=');
@@ -240,12 +241,17 @@ test.skipIf(!RUN)('аудит живого мира', { timeout: 3_600_000 }, ()
         hunger.set(g, h);
       }
       const hung = [...hunger].map(([g, h]) => `${g} ${Math.round(h.reduce((a, b) => a + b, 0) / h.length)}`).join(', ');
-      const starving = sim.entities.list.filter((c) => c.alive && c.hunger <= 0).length;
+      // Голодающие (сытость 0) — и по группам: кто именно не ест (горожане, банды, воры, ВС…).
+      const starvingBy = new Map<string, number>();
+      for (const c of sim.entities.list) if (c.alive && c.hunger <= 0) inc(starvingBy, group(c));
+      const starvingN = [...starvingBy.values()].reduce((a, b) => a + b, 0);
+      const starving = starvingN ? `${starvingN} (${top(starvingBy, 6)})` : '0';
       out.push(
         `— ${t / 3600} мин · ${sim.ctx.routine.phase()} ${Math.floor(sim.ctx.routine.hour())}ч · код ${sim.war.code} · живых ${[...alive].reduce((a, [, n]) => a + n, 0)} · тел ${sim.combat.corpses.length} · в КПЗ/тюрьме ${sim.entities.list.filter((c) => c.law.phase === 'jailed').length}`,
         `   деньги: ${top(money, 20)}`,
         `   сытость (ср.): ${hung}; голодают (0): ${starving}; паёк на раздаче ${sim.economy.rationStock}`,
         `   барыга: ${sim.ctx.fence.wares.slots.length} позиций, ${sim.ctx.fence.money} ток.; общак: ${sim.ctx.gangs.gangs.map((g) => g.bank).join('/')}`,
+        `   счета: ${sim.ledger.summary()} · кассы лавок ${Math.round(sim.ledger.held('till'))} · подполье ${Math.round(sim.ctx.insurgency.funds)} · всего в городе ${Math.round(sim.ledger.total())} (пришло ${Math.round(sim.ledger.minted)}, ушло ${Math.round(sim.ledger.burned)}, расхождение ${sim.ledger.drift.toFixed(2)})`,
         `   штат ВС: ${Math.round(sim.staffing.staffed * 100)}% (${sim.staffing.slots.filter((x) => x.holder).length}/${sim.staffing.slots.length}), вакансий RCT ${sim.staffing.vacancies('rct').length}, резерв ${sim.staffing.reserve.length}; курсантов ${sim.academy.cadets.length}, заявителей ${sim.academy.applicants.size}; граждан ${sim.entities.list.filter((c) => c.alive && c.faction === 'citizen').length}`,
       );
     }
@@ -287,7 +293,20 @@ test.skipIf(!RUN)('аудит живого мира', { timeout: 3_600_000 }, ()
   out.push(`Война: ${JSON.stringify(sim.war.stats)}; места преступлений: ${JSON.stringify(sim.war.scenes.stats)}`);
   out.push(`Труд: ${JSON.stringify(sim.labor.stats)}; склад: ${JSON.stringify(sim.arsenal.stats)}`);
   out.push(`Экономика: баржи ${JSON.stringify(sim.ctx.supply.stats)}; лавки ${JSON.stringify(sim.ctx.shops.stats)}; ${sim.ctx.supply.summary()}`);
+  // Пирсы: что лежит в штабелях и что баржи увезли обратно (штабель полон) — по товару, ящиков.
+  out.push(`Пирсы: в штабелях ${top(sim.ctx.supply.pilesBy() as Map<string, number>, 8) || '—'}; увезено обратно ${top(sim.ctx.supply.returnedBy as Map<string, number>, 8) || '—'}`);
   out.push(`Барыга: ${JSON.stringify(sim.ctx.fence.stats)}`);
+  const L = sim.ledger;
+  out.push(`Счета: ${L.summary()} (норма ${L.treasuryNorm}/${L.cwuNorm}); пустая казна ${L.stats.dryTreasury} раз, пустой фонд ТС ${L.stats.dryCwu}; расхождение ${L.drift.toFixed(2)}`);
+  out.push(`Потоки денег: ${L.flowLines().join('; ')}`);
+  // Торговля (COMMERCE=0 — лавки как до этапа 3): заказы, доставки, опт, долг, налог, прибыль, цены частников.
+  if (sim.ctx.commerce?.enabled) out.push(`Торговля: ${sim.ctx.commerce.summary()}`);
+  // Паёк по карточке (RATIONS=0 — раздача как до этапа 4): выдано, кто получил за сутки, очередь, повар у окна.
+  if (sim.ctx.rations?.enabled) out.push(`Паёк: ${sim.ctx.rations.summary()}`);
+  // Казарма (BARRACKS=0 — как до этапа 5): довольствие со склада, удержано из жалованья, увольнительные и траты стражи.
+  if (sim.ctx.barracks?.enabled) out.push(`Казарма: ${sim.ctx.barracks.summary()}`);
+  const Nd = sim.ctx.needs!;
+  out.push(`Нужды: ${JSON.stringify(Nd.stats)}; куплено: ${[...Nd.boughtBy].sort((a, b) => b[1] - a[1]).map(([id, n]) => `${id} ${n}`).join(', ')}`);
   out.push(`Рация: ${JSON.stringify(sim.ctx.radio.stats)}`);
   const T = sim.ctx.talk.stats;
   out.push(`Разговоры: бесед ${T.convos} (договорили ${T.done}, разошлись ${T.cut}, прервали ${T.stopped}), реплик ${T.lines}, слухов ${T.news}, пересказано ${T.told}; темы: ${top(new Map(Object.entries(T.topics)), 25)}`);

@@ -20,6 +20,10 @@ import { FACTIONS } from '../../config/factions';
 import { apparentFaction } from '../../entities/cover';
 import { ECONOMY } from '../../config/economy';
 import { ARBAT } from '../../config/arbat';
+import { NEEDS } from '../../config/needs';
+import type { Want } from '../../systems/Needs';
+import type { Rations } from '../../systems/Rations';
+import { RATIONS } from '../../config/rations';
 import { goodsOf, type CanteenSeat, type StreetShop, type SupplyTarget } from '../../systems/StreetShops';
 import { ROUTINE } from '../../config/routine';
 import { BRAWL } from '../../config/brawl';
@@ -129,6 +133,10 @@ export class CitizenBrain implements Brain {
   /** В какой раздаче уже решали, идти ли в очередь. */
   consideredCycle = 0;
   lastSlot = -1;
+  /** Паёк по карточке (systems/Rations): к очереди без места — до какого времени, когда снова пробовать встать, ждёт ли у хвоста. */
+  queueUntil = 0;
+  queueRetry = 0;
+  queueWait = false;
   panicFrom: Vec2 | null = null;
   private cpCheck = 0;
   /** Уличная жизнь: собеседник (ведущий заговорил первым), время беседы, реплики. */
@@ -149,6 +157,8 @@ export class CitizenBrain implements Brain {
   /** Место за столом общей столовой и лавка, куда идёт за покупкой. */
   seat: CanteenSeat | null = null;
   shopGo: StreetShop | null = null;
+  /** За чем идёт в лавку (нужды, systems/Needs); null — просто посмотреть. */
+  shopFor: ItemId | null = null;
   board: NoticeBoard | null = null;
   stayUntil = 0;
   /** На какое обращение Коменданта уже решали, идти ли. */
@@ -330,7 +340,7 @@ export class CitizenBrain implements Brain {
         }
       } else if (!curfew && cur === 'shelter') {
         this.endShelter();
-      } else if (self.profession === 'cook' && ctx.economy.open && !ctx.economy.dispenser && (cur === 'idle' || cur === 'walk')) {
+      } else if (self.profession === 'cook' && !ctx.economy.dispenser && ((ctx.economy.open && (cur === 'idle' || cur === 'walk')) || this.cookCalled(cur))) {
         if (ctx.economy.claimDispenser(self)) {
           this.job = { kind: 'dispense' };
           this.fsm.change('work');
@@ -495,10 +505,18 @@ export class CitizenBrain implements Brain {
   private foodReachable(): boolean {
     const { self, ctx } = this;
     const eco = ctx.economy;
-    if (eco.open && !eco.hasBeenServed(self) && self.faction !== 'rebel') return true;
+    if ((eco.open || (ctx.rations?.enabled && ctx.rations.soon)) && !eco.hasBeenServed(self) && self.faction !== 'rebel') return true;
     const hustler = self.profession === 'thief' || self.profession === 'bandit' || self.gang >= 0;
     if (self.faction === 'citizen' && !hustler && ctx.shops?.wantsMeal(self)) return true;
     return this.shopSells() && self.money >= (ITEMS.bread.price ?? 6);
+  }
+
+  /** Паёк по карточке (systems/Rations): повара зовут к окну заранее — с досуга и из дома (не из ночного сна). */
+  private cookCalled(cur: string): boolean {
+    const R = this.ctx.rations;
+    if (!R?.enabled || !R.windowUp || this.nightSleep || !LEISURE.has(cur)) return false;
+    R.stats.cookCalls++;
+    return true;
   }
 
   /** Голоден и нечего съесть (поднадзорных кормит Протекторат; при красном коде — не до еды). */
@@ -660,7 +678,9 @@ export class CitizenBrain implements Brain {
     const chat = W.chat * m('chat') * out;
     const barrel = W.barrel * m('barrel') * out;
     const homeW = W.home * m('home') * homeMul;
-    const smoke = W.smoke * m('smoke') * out;
+    // Нужды: курят только курильщики; курево есть, а давно не курил — тянет сильнее.
+    const nd = ctx.needs?.enabled ? ctx.needs : null;
+    const smoke = nd && !nd.smoker(this.self) ? 0 : W.smoke * m('smoke') * out * (nd && nd.of(this.self).tobacco < NEEDS.tobacco.want && this.self.inventory.has('cigarettes') ? 2 : 1);
     // Друзья (не родня): в гости, чем общительнее и одиночнее — тем охотнее.
     const friend = rel?.enabled && rel.circle(this.self, 'friends', false).length ? RELATIONS.friends.weight * m('family') * (0.4 + rel.persona(this.self).social) * lonely * out : 0;
     // Памятные места: близкие погибшего идут охотно, чужие — изредка, если мемориал рядом.
@@ -1087,10 +1107,33 @@ export class CitizenBrain implements Brain {
     return ctx.routine.asleepTime(self);
   }
 
+  /**
+   * Торговля (docs/commerce.md): курьер с коробкой или докер с гружёной тележкой — работа прервалась (проверка ВС,
+   * тревога, конец смены) — сперва доносит груз, а не идёт домой, в лавку или гулять с ним до утра.
+   */
+  private resumeHaul(): Job | null {
+    const { ctx, self } = this;
+    if (!ctx.commerce?.enabled || self.isPlayer || self.law.phase !== 'none') return null;
+    if (self.profession === 'packer' && self.cart && self.load.length && ctx.supply.store) {
+      return { kind: 'dock', until: ctx.law.now + SUPPLY.cart.giveUp, dock: null, t: 0 };
+    }
+    if (self.profession !== 'courier' || !self.carrying || !self.load.length) return null;
+    if (self.load.some((r) => r.item === 'ration')) return { kind: 'deliver', carry: true };
+    const t = ctx.shops?.supplyNeed(self.load);
+    if (!t) return null;
+    ctx.shops.claimSupply(self, t);
+    return { kind: 'supply', target: t, carry: true };
+  }
+
   /** Что делать после паузы: работа, очередь, магазин или прогулка. */
   decide(): string {
     const { ctx, self } = this;
     const eco = ctx.economy;
+    const haul = this.resumeHaul();
+    if (haul) {
+      this.job = haul;
+      return 'work';
+    }
     // Распорядок: пора спать — домой, в кровать (до утра).
     if (this.bedtime()) {
       this.nightSleep = true;
@@ -1106,13 +1149,19 @@ export class CitizenBrain implements Brain {
     if (ctx.relations?.mourning(self) && ctx.housing?.of(self) && this.mournTurn++ % 2 === 0) return 'home';
     // Голод важнее дел: без еды и голоднее seekBelow — в очередь за пайком, в столовую за супом или в лавку.
     if (this.starving()) {
-      if (eco.open && !eco.hasBeenServed(self) && self.faction !== 'rebel' && this.pairedFor(eco.window)) {
-        this.consideredCycle = eco.cycle;
+      // Паёк по карточке (systems/Rations): и к окну, которое вот-вот откроется.
+      const R = ctx.rations?.enabled ? ctx.rations : null;
+      if ((eco.open || (R !== null && R.soon)) && !eco.hasBeenServed(self) && self.faction !== 'rebel' && this.pairedFor(eco.window)) {
+        this.consideredCycle = R ? R.cycleKey : eco.cycle;
         return 'queue';
       }
       const hustler = self.profession === 'thief' || self.profession === 'bandit' || self.gang >= 0;
       if (self.faction === 'citizen' && !hustler && ctx.shops?.wantsMeal(self)) return 'canteen';
-      if (this.shopSells() && self.money >= (ITEMS.bread.price ?? 6) && this.pairedFor(eco.shopCounter!)) return 'shop';
+      if (ctx.needs?.enabled) {
+        // Нужды: за едой — в ближайшую открытую лавку, где она есть (булочная, кафе, ларёк, магазин ТС).
+        const w = ctx.needs.want(self, true);
+        if (w && this.pairedFor(w.shop.front)) return this.goShopping(w);
+      } else if (this.shopSells() && self.money >= (ITEMS.bread.price ?? 6) && this.pairedFor(eco.shopCounter!)) return 'shop';
     }
     const job = this.pickJob();
     if (job) {
@@ -1123,7 +1172,19 @@ export class CitizenBrain implements Brain {
     const home = ctx.housing?.of(self);
     if (home && ctx.law.now >= this.nextHome && Math.hypot(home.at.x - self.x, home.at.y - self.y) < HOUSING.visit.seek) return 'home';
     if (self.faction === 'vort') return 'walk';
-    if (eco.open && eco.cycle !== this.consideredCycle && !eco.hasBeenServed(self) && self.faction !== 'rebel') {
+    // Нужды: кончилось курево, мыло, газета, проголодался, ранен — в лавку, где это есть (а не по жребию).
+    if (ctx.needs?.enabled && !this.inCrew) {
+      const w = ctx.needs.want(self);
+      if (w && this.pairedFor(w.shop.front)) return this.goShopping(w);
+    }
+    const rations = ctx.rations?.enabled ? ctx.rations : null;
+    if (rations) {
+      // Паёк по карточке: к окну, которое открыто или вот-вот откроется, — по нужде (Rations.wants), раз за раздачу.
+      if (rations.windowUp && rations.cycleKey !== this.consideredCycle && !eco.hasBeenServed(self) && self.faction !== 'rebel') {
+        this.consideredCycle = rations.cycleKey;
+        if (rations.wants(self) && this.pairedFor(eco.window)) return 'queue';
+      }
+    } else if (eco.open && eco.cycle !== this.consideredCycle && !eco.hasBeenServed(self) && self.faction !== 'rebel') {
       this.consideredCycle = eco.cycle;
       if (ctx.rng.chance(ECONOMY.rations.npcJoinChance) && this.pairedFor(eco.window)) return 'queue';
     }
@@ -1131,8 +1192,15 @@ export class CitizenBrain implements Brain {
     // своя столовая в штабе).
     const hustler = self.profession === 'thief' || self.profession === 'bandit' || self.gang >= 0;
     if (self.faction === 'citizen' && !hustler && ctx.war.code !== 'red' && ctx.shops?.wantsMeal(self) && ctx.rng.chance(ctx.shops.foodOf(self) ? ARBAT.meal.chance : ARBAT.meal.soupChance)) return 'canteen';
-    if (eco.shopCounter && self.money >= 6 && self.hunger < 75 && ctx.rng.chance(ECONOMY.shop.npcVisitChance) && this.shopSells() && this.pairedFor(eco.shopCounter)) return 'shop';
+    if (!ctx.needs?.enabled && eco.shopCounter && self.money >= 6 && self.hunger < 75 && ctx.rng.chance(ECONOMY.shop.npcVisitChance) && this.shopSells() && this.pairedFor(eco.shopCounter)) return 'shop';
     return this.streetActivity() ?? 'walk';
+  }
+
+  /** В лавку за нужным (systems/Needs): лавка и товар выбраны заранее. */
+  private goShopping(w: Want): string {
+    this.shopGo = w.shop;
+    this.shopFor = w.item;
+    return 'shopping';
   }
 
   /**
@@ -1194,7 +1262,8 @@ export class CitizenBrain implements Brain {
         return { kind: 'office', until: ctx.law.now + ctx.rng.range(H.desk[0], H.desk[1]) };
       }
       case 'cook': {
-        if (eco.open && (!eco.dispenser || eco.dispenser === self) && eco.claimDispenser(self)) return { kind: 'dispense' };
+        // Паёк по карточке (systems/Rations): к окну — и заранее, пока оно вот-вот откроется.
+        if ((eco.open || (ctx.rations?.enabled && ctx.rations.soon)) && (!eco.dispenser || eco.dispenser === self) && eco.claimDispenser(self)) return { kind: 'dispense' };
         // Магазин ТС на проспекте — со своим продавцом: повар только на раздаче.
         if (eco.shopCounter && !ctx.shops?.staffed.length && ctx.rng.chance(0.5)) {
           const busy = ctx.entities.near(eco.shopCounter.x, eco.shopCounter.y, 40).some((o) => o.profession === 'cook' && o !== self);
@@ -1239,10 +1308,11 @@ export class CitizenBrain implements Brain {
         // всего; им ничего не нужно — снова будка, пока есть место.
         // Коробки — со склада штаба ТС (товар с барж): рационы в будку, остальное — по полкам лавок.
         const P = ctx.supply;
-        const boothUrgent = eco.rationStock < LABOR.booth.maxStock * LABOR.booth.urgent;
+        const boothUrgent = eco.rationStock < labor.boothMax * LABOR.booth.urgent;
         if (self.carrying) {
           if (self.load.some((r) => r.item === 'ration')) return { kind: 'deliver', carry: true };
-          const t = ctx.shops?.supplyNeed();
+          // С торговлей — туда, где ждут что-то из коробки в руках (прерванная доставка).
+          const t = ctx.shops?.supplyNeed(self.load);
           if (t) {
             ctx.shops.claimSupply(self, t);
             return { kind: 'supply', target: t, carry: true };
@@ -1887,18 +1957,70 @@ const FLEE: State<CitizenBrain> = {
 };
 
 /** Очередь за рационом: встать на своё место, продвигаться, получить паёк. */
+/**
+ * Паёк по карточке (systems/Rations): к окну — без места в очереди, пока не ближе RATIONS.queue.join; мест нет — ждать
+ * у хвоста (своя точка) и пробовать встать раз в retry с. Окно закрылось, паёк выдан или не встал за giveUp с — уйти.
+ */
+function approachQueue(b: CitizenBrain, R: Rations): string | void {
+  const eco = b.ctx.economy;
+  const self = b.self;
+  const Q = RATIONS.queue;
+  const now = b.ctx.law.now;
+  if (!R.windowUp || eco.hasBeenServed(self)) {
+    b.idleLeft = eco.hasBeenServed(self) ? 2 : 0.5;
+    return 'idle';
+  }
+  if (now > b.queueUntil) {
+    R.stats.gaveUp++;
+    b.idleLeft = 0.5;
+    return 'idle';
+  }
+  if (Math.hypot(eco.window.x - self.x, eco.window.y - self.y) <= Q.join) {
+    if (now < b.queueRetry) return;
+    b.queueRetry = now + Q.retry;
+    if (eco.joinQueue(self) >= 0) {
+      if (!eco.open) R.stats.early++;
+      b.lastSlot = -1;
+      return;
+    }
+    // Мест нет — к своему месту у хвоста, ждать.
+    if (!b.queueWait) {
+      b.queueWait = true;
+      R.stats.waited++;
+      if (!b.goToPoint(R.waitSpot(self))) b.mover.stop();
+    }
+    return;
+  }
+  // Идёт к хвосту очереди (без места); не пройти — уйти.
+  const st = b.mover.status;
+  if (st === 'failed') {
+    b.idleLeft = 0.5;
+    return 'idle';
+  }
+  if (st !== 'moving' && st !== 'pending') b.goToPoint(R.tailSpot());
+}
+
 const QUEUE: State<CitizenBrain> = {
   name: 'queue',
   enter(b) {
     b.mover.speed = b.walkSpeed;
     b.mover.avoidZones = b.avoid;
     b.lastSlot = -1;
+    // Паёк по карточке: место — только у окна (approachQueue), пока идёт — без места.
+    if (b.ctx.rations?.enabled) {
+      b.queueUntil = b.ctx.law.now + RATIONS.queue.giveUp;
+      b.queueRetry = 0;
+      b.queueWait = false;
+      return;
+    }
     if (b.ctx.economy.joinQueue(b.self) < 0) b.idleLeft = 0.5;
   },
   update(b, dt) {
     const eco = b.ctx.economy;
+    const R = b.ctx.rations?.enabled ? b.ctx.rations : null;
     const idx = eco.queue.indexOf(b.self);
-    if (idx < 0 || !eco.open) {
+    if (R && idx < 0) return approachQueue(b, R);
+    if (idx < 0 || !(eco.open || (R !== null && R.soon))) {
       b.idleLeft = eco.hasBeenServed(b.self) ? 2 : 0.5;
       eco.leaveQueue(b.self);
       return 'idle';
@@ -2047,7 +2169,9 @@ const WORK: State<CitizenBrain> = {
     }
     switch (job.kind) {
       case 'dispense': {
-        if (!eco.open || (eco.dispenser && eco.dispenser !== b.self)) return done();
+        // Паёк по карточке: повар приходит заранее и ждёт у окна, пока оно откроется.
+        const up = eco.open || (b.ctx.rations?.enabled && b.ctx.rations.soon);
+        if (!up || (eco.dispenser && eco.dispenser !== b.self)) return done();
         const d = Math.hypot(eco.dispenserSpot.x - b.self.x, eco.dispenserSpot.y - b.self.y);
         if (d < 24) {
           b.mover.stop();
@@ -2068,7 +2192,7 @@ const WORK: State<CitizenBrain> = {
       }
       case 'clerk': {
         // Открылась раздача, а у окна никого — повар бросает прилавок и идёт выдавать.
-        const toWindow = b.self.profession === 'cook' && eco.open && !eco.dispenser;
+        const toWindow = b.self.profession === 'cook' && (eco.open || (b.ctx.rations?.enabled && b.ctx.rations.soon)) && !eco.dispenser;
         if (b.ctx.law.now > job.until || !eco.shopCounter || toWindow) return done();
         if (st === 'arrived') b.mover.stop();
         if (b.fsm.time % 10 < dt) eco.markWorked(b.self);
@@ -3052,6 +3176,8 @@ const HOME: State<CitizenBrain> = {
       if (st === 'arrived') {
         // Пришёл в свой дом — переоделся: кровь с одежды уже не видна (Senses, Suspects).
         if (ctx.housing?.of(self)) self.bloodyUntil = 0;
+        // Нужды: дома — помыться с мылом, почитать газету.
+        ctx.needs?.atHome(self);
         const H = HOUSING;
         const [lo, hi] = b.sleeping ? H.sleep : H.stay;
         // Ночью — до утра (свой час подъёма), а не на пару минут.
@@ -3217,10 +3343,15 @@ const CANTEEN: State<CitizenBrain> = {
 const SHOPPING: State<CitizenBrain> = {
   name: 'shopping',
   enter(b) {
-    b.leisureRoute();
     b.stayUntil = 0;
     b.meetUntil = b.ctx.law.now + 90;
-    b.shopGo = b.ctx.shops.pickShop(b.self, b.ctx.rng);
+    // За нужным (systems/Needs) — лавка уже выбрана; иначе — посмотреть в ближайшей.
+    if (b.shopFor && b.shopGo) b.errandRoute();
+    else {
+      b.leisureRoute();
+      b.shopFor = null;
+      b.shopGo = b.ctx.shops.pickShop(b.self, b.ctx.rng);
+    }
     if (!b.shopGo || !b.goToPoint(b.shopGo.front)) b.idleLeft = 0.5;
     else b.ctx.shops.stats.visits++;
   },
@@ -3252,15 +3383,24 @@ const SHOPPING: State<CitizenBrain> = {
         b.idleLeft = ctx.rng.range(1, 3);
         return 'idle';
       }
-      const bought = s.stock.length && self.money >= V.minMoney ? ctx.shops.npcBuy(self, s, ctx.rng) : null;
-      const line = bought ? L.buy : s.stock.length && self.money < V.minMoney ? L.broke : L.browse;
-      if (ctx.rng.chance(0.5)) self.say(ctx.rng.pick(line), now, 2);
+      if (ctx.needs?.enabled) {
+        // Нужды: купить нужное по бюджету; ничего не нужно — в ателье можно приодеться (как раньше).
+        const got = ctx.needs.shop(self, s, b.shopFor);
+        const clothes = got !== '' && !got.length && !b.shopFor && s.stock.some((id) => ITEMS[id].gear?.cloth) ? ctx.shops.npcBuy(self, s, ctx.rng) : null;
+        const line = got === '' ? NEEDS.lines.noMoney : got.length ? NEEDS.lines.buy : clothes ? L.buy : L.browse;
+        if (ctx.rng.chance(0.5)) self.say(ctx.rng.pick(line), now, 2);
+      } else {
+        const bought = s.stock.length && self.money >= V.minMoney ? ctx.shops.npcBuy(self, s, ctx.rng) : null;
+        const line = bought ? L.buy : s.stock.length && self.money < V.minMoney ? L.broke : L.browse;
+        if (ctx.rng.chance(0.5)) self.say(ctx.rng.pick(line), now, 2);
+      }
       b.idleLeft = ctx.rng.range(1, 3);
       return 'idle';
     }
   },
   exit(b) {
     b.shopGo = null;
+    b.shopFor = null;
     b.stayUntil = 0;
   },
 };
@@ -3284,6 +3424,13 @@ const SMOKE: State<CitizenBrain> = {
     if (!b.stayUntil) {
       if (st === 'failed' || st === 'idle') return 'idle';
       if (st === 'arrived') {
+        // Нужды: перекур — это сигарета из кармана; нет её — только тянет.
+        if (ctx.needs?.enabled && !ctx.needs.smoke(self)) {
+          self.say(ctx.rng.pick(NEEDS.lines.craving), now, 2);
+          ctx.relations?.think(self, 'craving');
+          b.idleLeft = ctx.rng.range(0.5, 2);
+          return 'idle';
+        }
         b.stayUntil = now + ctx.rng.range(S.time[0], S.time[1]);
         b.nextLine = now + ctx.rng.range(2, 5);
         b.glanceDir = ctx.rng.range(0, Math.PI * 2);

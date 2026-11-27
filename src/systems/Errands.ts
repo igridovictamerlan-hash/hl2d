@@ -98,8 +98,9 @@ export class Errands {
     p.inventory.remove(item, 1);
     const E = ERRANDS;
     const [lo, hi] = a.secret ? E.secret.pay : E.parcel.pay;
-    const pay = Math.round(ctx.rng.range(lo, hi));
-    p.money += pay;
+    // Посылку оплачивает фонд ТС (доски объявлений — его), свёрток — подполье (не хватает — поддержка извне).
+    const due = Math.round(ctx.rng.range(lo, hi));
+    const pay = a.secret ? ctx.ledger.fromAbroad(ctx.insurgency.purse, p, due, 'errand') : ctx.ledger.fromCwu(p, due, 'errand');
     if (!a.secret) adjustLoyalty(p, E.parcel.loyalty, 'поручение', ctx.bus);
     // Адресат запомнит, кто принёс (знакомство и доброе слово).
     if (a.who.alive) ctx.relations?.event('gift', p, a.who);

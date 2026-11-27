@@ -14,6 +14,7 @@ import { GANGS, FENCE, type GangDef } from '../config/gangs';
 import { ITEMS, WEAPONS, type ItemId, type WeaponId } from '../config/items';
 import { ECONOMY } from '../config/economy';
 import { RESPONSE } from '../config/response';
+import type { Wallet } from './Ledger';
 import { lineOfSight } from '../world/visibility';
 import { spawnRole } from './Roster';
 import { GangOpBrain } from '../ai/brains/GangOpBrain';
@@ -176,6 +177,8 @@ export class GangSystem {
         stats: { racket: 0, raids: 0, hits: 0, convoys: 0, buys: 0, sells: 0, feuds: 0, looted: 0, storms: 0, hunts: 0, revenges: 0, defends: 0, rescues: 0 },
       });
     });
+    // Общак каждой банды — счёт города (systems/Ledger): дань, сбыт барыге, покупки, кормёжка — переводы.
+    for (const g of this.gangs) ctx.ledger.register(this.purse(g), `общак «${g.def.name}»`, 'shadow');
     // Бойцы разных банд в стычке — враги друг другу (CombatSystem.isHostile).
     ctx.combat.gangHostile = (a, b) => this.feuding(a.gang, b.gang);
     ctx.combat.deathListeners.push((c, k) => this.onDeath(c, k));
@@ -449,6 +452,25 @@ export class GangSystem {
 
   // ——— Общак ———
 
+  private readonly purses = new Map<Gang, Wallet>();
+
+  /** Общак банды как кошелёк для счетов (деньги — в Gang.bank). */
+  purse(g: Gang): Wallet {
+    let w = this.purses.get(g);
+    if (!w) {
+      w = {
+        get money() {
+          return g.bank;
+        },
+        set money(v: number) {
+          g.bank = v;
+        },
+      };
+      this.purses.set(g, w);
+    }
+    return w;
+  }
+
   /** Лучший ствол из общака — бойцу у общаги, если у него хуже. */
   private armAtHq(g: Gang): void {
     for (const c of this.members(g)) {
@@ -456,7 +478,7 @@ export class GangSystem {
       // Кормёжка в общаге — за счёт общака.
       const M = GANGS.meal;
       if (c.hunger < M.below && g.bank >= M.cost && !this.ctx.economy.hasFood(c)) {
-        g.bank -= M.cost;
+        this.ctx.ledger.pay(this.purse(g), this.ctx.ledger.cwu, M.cost, 'gangMeal');
         c.hunger = Math.min(ECONOMY.hunger.max, c.hunger + (ITEMS[M.item].food ?? 0));
       }
       const rank = (id: string) => {
@@ -494,12 +516,14 @@ export class GangSystem {
     const R = GANGS.ops.racket;
     const take = ctx.rng.int(R.take[0], R.take[1]);
     const v = op.shop.vendor;
-    const paid = v && v.alive ? Math.min(take, Math.max(0, v.money)) || take : take;
+    // Платит продавец, сколько при нём; пустой карман или продавца нет — из кассы лавки.
+    const L = ctx.ledger;
+    const bank = this.purse(op.gang);
+    let paid = v && v.alive ? L.pay(v, bank, take, 'racket') : 0;
+    if (!paid) paid = L.pay(op.shop.till, bank, take, 'racket');
     if (v && v.alive) {
-      v.money = Math.max(0, v.money - paid);
       v.say(ctx.rng.pick(GANGS.lines.pay), ctx.law.now + 0.8, 2.2);
     }
-    op.gang.bank += paid;
     op.gang.stats.racket++;
     by.say(ctx.rng.pick(GANGS.lines.racket), ctx.law.now, 2.2);
     ctx.bus.emit('log', { text: `${op.gang.def.name} собрали дань с «${op.shop.name}» (${paid} ток.).`, kind: 'world' });
@@ -514,9 +538,8 @@ export class GangSystem {
     const g = op.gang;
     const deal = F.bestGunFor(g.bank, GANGS.arms);
     if (!deal) return;
-    const id = F.sellToGang(deal.k);
+    const id = F.sellToGang(deal.k, this.purse(g));
     if (!id) return;
-    g.bank -= deal.price;
     g.stash.add(id, 1);
     g.stats.buys++;
     by.say(ctx.rng.pick(GANGS.lines.buy), ctx.law.now, 2);
@@ -557,8 +580,7 @@ export class GangSystem {
     const g = op.gang;
     const bag = this.surplus(g).filter((q) => g.stash.remove(q.id, q.qty));
     if (!bag.length) return;
-    const pay = F.takeIn(bag);
-    g.bank += pay;
+    const pay = F.takeIn(bag, this.purse(g));
     g.stats.sells++;
     by.say(ctx.rng.pick(GANGS.lines.sell), ctx.law.now, 2);
     if (F.trader) F.trader.say(ctx.rng.pick(FENCE.lines.deal), ctx.law.now + 1, 2);
@@ -652,7 +674,8 @@ export class GangSystem {
         op.team = pickN(O.hit.size);
         op.until = this.time + O.hit.time;
         g.nextHit = this.time + ctx.rng.range(O.hit.cooldown[0], O.hit.cooldown[1]);
-        if (paid) g.bank += FENCE.deal.order;
+        // Заказ оплатило подполье — деньги у барыги, он передаёт их банде.
+        if (paid && ctx.fence) ctx.ledger.pay(ctx.fence, this.purse(g), FENCE.deal.order, 'order');
         break;
       case 'convoy':
         if (!convoy) return null;

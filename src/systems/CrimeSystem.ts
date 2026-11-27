@@ -79,8 +79,7 @@ export class CrimeSystem {
     if (!this.victimOk(thief, victim)) return 0;
     const mul = thief.profession === 'thief' ? P.thiefMul : 1;
     const amount = Math.min(victim.money, Math.round(rng.range(P.amount[0], P.amount[1]) * mul));
-    victim.money -= amount;
-    thief.money += amount;
+    this.ctx.ledger.pay(victim, thief, amount, 'theft');
     this.stats.pickpockets++;
     this.stats.stolen += amount;
     this.flag(thief);
@@ -111,8 +110,7 @@ export class CrimeSystem {
     const rng = this.ctx.rng;
     if (!this.victimOk(bandit, victim)) return 0;
     const amount = Math.min(victim.money, Math.round(rng.range(R.amount[0], R.amount[1])));
-    victim.money -= amount;
-    bandit.money += amount;
+    this.ctx.ledger.pay(victim, bandit, amount, 'robbery');
     this.stats.robberies++;
     this.stats.stolen += amount;
     this.flag(bandit);

@@ -1348,7 +1348,7 @@ export class ArsenalSystem {
         pay = W.payShelf;
       }
     }
-    c.money += pay;
+    this.ctx.ledger.fromTreasury(c, pay, 'depot');
     this.ctx.economy.markWorked(c);
     adjustLoyalty(c, LOYALTY.points.cwuWork * 0.25, 'работа на складе', c.isPlayer ? this.ctx.bus : undefined);
     return true;
@@ -1468,8 +1468,8 @@ export class ArsenalSystem {
         this.ledger.grenades--;
       }
       this.stats.convoyCrates++;
-      p.money += from === 'hall' || from === 'vault' ? W.payConvoy : 0;
-      return `Сдано на пункт боепитания: ${point.kits} компл. патронов, ${point.grenades} гранат. +${W.payConvoy} токенов.`;
+      const got = from === 'hall' || from === 'vault' ? this.ctx.ledger.fromTreasury(p, W.payConvoy, 'depot') : 0;
+      return `Сдано на пункт боепитания: ${point.kits} компл. патронов, ${point.grenades} гранат. +${got} токенов.`;
     }
     const kind = crate.kind;
     const home: SlotArea[] = kind === 'ammo' ? ['hall', 'shelf'] : kind === 'grenades' ? ['vault', 'shelf'] : kind === 'weapons' ? ['repair'] : crate.broken ? ['repair'] : ['rack', 'shelf'];
@@ -1482,7 +1482,7 @@ export class ArsenalSystem {
     s.crate = crate;
     const pay = s.area === 'shelf' ? (from !== 'shelf' && from !== 'ground' ? W.payShelf : 0) : from === 'ground' ? W.payStore : 0;
     if (pay) {
-      p.money += pay;
+      this.ctx.ledger.fromTreasury(p, pay, 'depot');
       this.ctx.economy.markWorked(p);
     }
     if (s.area === 'shelf') this.stats.restocked++;
@@ -1536,7 +1536,7 @@ export class ArsenalSystem {
     this.beaconProgress = 0;
     this.beaconBy = null;
     this.stats.repairedBeacon++;
-    c.money += ARSENAL.work.payStore * 2;
+    this.ctx.ledger.fromTreasury(c, ARSENAL.work.payStore * 2, 'depot');
     this.ctx.law.log(`${c.name} (ТС) починил маяк крыльца склада.`, 'world');
     return true;
   }
@@ -1588,7 +1588,7 @@ export class ArsenalSystem {
     this.ledger.parts--;
     this.ledger.weapons++;
     this.stats.repaired++;
-    c.money += ARSENAL.armorer.pay;
+    this.ctx.ledger.fromTreasury(c, ARSENAL.armorer.pay, 'depot');
     this.ctx.economy.markWorked(c);
     return true;
   }
@@ -1620,7 +1620,7 @@ export class ArsenalSystem {
     task.slot.reserved = null;
     cr.checked = true;
     this.stats.checked++;
-    c.money += ARSENAL.armorer.checkPay;
+    this.ctx.ledger.fromTreasury(c, ARSENAL.armorer.checkPay, 'depot');
     this.ctx.economy.markWorked(c);
     if (cr.tainted && this.ctx.rng.chance(ARSENAL.armorer.findTaint)) {
       task.slot.crate = null;

@@ -26,6 +26,8 @@ import { SUSPECTS } from '../config/suspects';
 import { ITEMS, type ItemId } from '../config/items';
 import { foreignPassport } from './Passports';
 import type { Vec2 } from '../core/math';
+import type { Ledger } from './Ledger';
+import { LEDGER } from '../config/ledger';
 
 const PRISONER_MASS = 0.4;
 
@@ -129,6 +131,8 @@ export class LawSystem {
     private readonly entities: EntityManager,
     private readonly bus: EventBus,
     private readonly rng: Rng,
+    /** Счета: штраф — в казну, доля — проверявшему (systems/Ledger). */
+    private readonly ledger: Ledger,
   ) {
     this.buildCells();
   }
@@ -448,8 +452,10 @@ export class LawSystem {
     if (verdict.kind === 'fine') {
       if (cpHas(handler, 'investigate')) verdict = { ...verdict, fine: verdict.fine * LAW.juryFineMul };
       const paid = Math.min(target.money, verdict.fine);
-      target.money -= paid;
-      handler.money += Math.floor(paid / 2);
+      // Доля проверявшему, остальное — в казну.
+      const cut = Math.floor(paid * LEDGER.fineCut);
+      this.ledger.pay(target, handler, cut, 'fineCut');
+      this.ledger.pay(target, this.ledger.treasury, paid - cut, 'fine');
       // Комендантский час в квартале — штраф и «по домам».
       handler.say(fill(phrase(this.rng, handler, verdict.reason === 'zone_curfew' ? LINES.cpGoHome : LINES.cpFine, target), { n: verdict.fine }), this.time);
       if (verdict.reason === 'zone_curfew') this.zoneCurfewFined.set(target, this.time);
@@ -629,8 +635,7 @@ export class LawSystem {
   /** Отпустить без камеры (КПЗ переполнены). */
   releaseNoCell(handler: Character, prisoner: Character): void {
     handler.say(this.rng.pick(LINES.noCellFree), this.time);
-    const paid = Math.min(prisoner.money, LAW.fines.restricted);
-    prisoner.money -= paid;
+    this.ledger.pay(prisoner, this.ledger.treasury, Math.min(prisoner.money, LAW.fines.restricted), 'fine');
     this.restoreBrain(prisoner);
     this.clear(prisoner);
   }

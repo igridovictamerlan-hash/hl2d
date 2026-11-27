@@ -14,6 +14,7 @@ import { ITEMS, WEAPONS, AMMO_ITEM, type ItemId, type WeaponId } from '../config
 import { T } from '../world/tiles';
 import { jobLine } from './Passports';
 import type { Vec2 } from '../core/math';
+import type { Ledger, Wallet } from './Ledger';
 
 /**
  * Точка поломки — чинит ТС. fuse — щиток в переулке (ломается сам), node — узел Протектората
@@ -53,6 +54,23 @@ export class EconomySystem {
   rationStock: number = LABOR.booth.startStock;
   /** Задаёт LaborSystem: склад будки пуст. */
   onEmpty: () => void = () => {};
+  /**
+   * Паёк по карточке (systems/Rations): можно ли выдать по карточке (по умолчанию — да), отметка о выдаче, окно вот-вот
+   * откроется (очередь занимают заранее), карточный режим (отметки «получил в эту раздачу» снимаются при закрытии —
+   * к следующей встают заранее) и время выдачи одного пайка, с.
+   */
+  cardGate: (c: Character) => boolean = () => true;
+  onRation: (c: Character) => void = () => {};
+  preOpen: () => boolean = () => false;
+  cardMode: () => boolean = () => false;
+  serveTime: () => number = () => ECONOMY.rations.serveTime;
+  /**
+   * Казарма (systems/Barracks): довольствие — со склада ТС (false — склад пуст, не выдано; по умолчанию — «из
+   * воздуха»), удержание из жалованья, ток., и приписка к сообщению игроку о жалованье.
+   */
+  allowanceFrom: (c: Character, food: ItemId) => boolean = () => true;
+  withhold: (c: Character, pay: number) => number = () => 0;
+  payNote: (c: Character) => string = () => '';
   readonly repairs: RepairSpot[] = [];
   private served = new Set<number>();
   private serveProgress = 0;
@@ -73,6 +91,8 @@ export class EconomySystem {
     private readonly entities: EntityManager,
     private readonly bus: EventBus,
     private readonly rng: Rng,
+    /** Счета: токены к пайку и жалованье — из казны, работа ТС — из фонда ТС, покупки — в кассу. */
+    readonly ledger: Ledger,
   ) {
     const ts = map.tileSize;
     const w = map.poisOf('ration_window')[0];
@@ -161,8 +181,9 @@ export class EconomySystem {
     return { x: this.window.x + this.queueDir.x * d, y: this.window.y + this.queueDir.y * d };
   }
 
+  /** Получил паёк в эту раздачу — или (паёк по карточке) на сегодня по карточке всё выдано. */
   hasBeenServed(c: Character): boolean {
-    return this.served.has(c.id);
+    return this.served.has(c.id) || !this.cardGate(c);
   }
 
   /** Закрыть раздачу досрочно (тревога): следующая — через обычный перерыв. */
@@ -174,9 +195,9 @@ export class EconomySystem {
     this.bus.emit('log', { text: 'Раздача рационов прервана.', kind: 'world' });
   }
 
-  /** Встать в очередь. Возвращает номер (0 — первый) или -1. */
+  /** Встать в очередь (паёк по карточке — и заранее, пока окно вот-вот откроется). Возвращает номер (0 — первый) или -1. */
   joinQueue(c: Character): number {
-    if (!this.open || this.served.has(c.id)) return -1;
+    if ((!this.open && !this.preOpen()) || this.hasBeenServed(c)) return -1;
     const i = this.queue.indexOf(c);
     if (i >= 0) return i;
     if (this.queue.length >= ECONOMY.rations.queueSlots) return -1;
@@ -248,14 +269,16 @@ export class EconomySystem {
     this.rationStock--;
     this.queue.shift();
     this.served.add(c.id);
+    this.onRation(c);
     const R = ECONOMY.rations;
     c.inventory.add(R.item, 1);
     // Лоялистам — надбавка к рациону.
     const tokens = R.tokens + (hasLoyalty(c) ? loyaltyTier(c).rationBonus : 0);
-    c.money += tokens;
-    worker.money += ECONOMY.cwuPay.rationServed;
+    // Токены к пайку — из казны, выдавшему — из фонда ТС.
+    const got = this.ledger.fromTreasury(c, tokens, 'ration');
+    this.ledger.fromCwu(worker, ECONOMY.cwuPay.rationServed, 'piece');
     this.markWorked(worker);
-    if (c.isPlayer) this.bus.emit('log', { text: `Вы получили рацион и ${tokens} токенов.`, kind: 'world' });
+    if (c.isPlayer) this.bus.emit('log', { text: `Вы получили рацион и ${got} токенов${this.ledger.shortNote(got, tokens, 'treasury')}.`, kind: 'world' });
     adjustLoyalty(c, LOYALTY.points.ration, 'рацион получен', this.bus);
     adjustLoyalty(worker, LOYALTY.points.cwuWork, 'работа ТС', this.bus);
     return c;
@@ -293,7 +316,15 @@ export class EconomySystem {
     return true;
   }
 
-  /** Купить в магазине. */
+  /** Выплачено жалованье (systems/Needs: стражник шлёт часть родне). */
+  onPaid: ((c: Character, paid: number) => void) | null = null;
+
+  /** Без оклада ТС (частный лавочник — systems/Commerce: его доход — прибыль лавки). */
+  wageless: ((c: Character) => boolean) | null = null;
+
+  /** Касса магазина ТС (StreetShops) — туда выручка прилавка, если лавку не назвали. */
+  cwuTill: Wallet | null = null;
+
   /** Цена в магазине ТС для персонажа (лоялистам — скидка). */
   shopPrice(c: Character, id: ItemId, mul = 1): number | undefined {
     const base = ITEMS[id].price;
@@ -301,18 +332,21 @@ export class EconomySystem {
     return Math.max(1, Math.round(base * (1 - (hasLoyalty(c) ? loyaltyTier(c).discount : 0)) * mul));
   }
 
-  /** mul — цена у этого продавца (своим — скидка, недругам — надбавка: Relations.priceMul). */
-  buy(c: Character, id: ItemId, mul = 1): string | null {
+  /**
+   * mul — цена у этого продавца (своим — скидка, недругам — надбавка: Relations.priceMul). Деньги — в кассу лавки
+   * till (без неё — прямо в фонд ТС); counter — доля с продажи работнику ТС у прилавка магазина ТС.
+   */
+  buy(c: Character, id: ItemId, mul = 1, till: Wallet = this.cwuTill ?? this.ledger.cwu, counter = true): string | null {
     const price = this.shopPrice(c, id, mul);
     if (price === undefined) return 'Этого в магазине нет.';
     if (c.money < price) return `Не хватает токенов: нужно ${price}.`;
     if (c.inventory.add(id, 1) === 0) return 'Инвентарь полон.';
-    c.money -= price;
-    // Продавец ТС у прилавка получает процент.
-    if (this.shopCounter) {
+    this.ledger.pay(c, till, price, 'purchase');
+    // Продавец ТС у прилавка получает процент — из выручки.
+    if (counter && this.shopCounter) {
       for (const o of this.entities.near(this.shopCounter.x, this.shopCounter.y, 48)) {
         if (o.faction === 'cwu' && o !== c) {
-          o.money += ECONOMY.cwuPay.sale;
+          this.ledger.pay(till, o, ECONOMY.cwuPay.sale, 'commission');
           this.markWorked(o);
           break;
         }
@@ -331,7 +365,8 @@ export class EconomySystem {
       if (got > 0) c.inventory.remove(s.id, got);
       return 'Инвентарь полон.';
     }
-    c.money -= s.price;
+    // Барыги на карте нет — торгуют «со стороны»: деньги уходят из города и приходят в него.
+    this.ledger.burn(c, s.price, 'black');
     return null;
   }
 
@@ -341,7 +376,7 @@ export class EconomySystem {
     if (price === undefined) return 'Это здесь не берут.';
     if (!c.inventory.remove(id, 1)) return 'Нечего продавать.';
     if (c.weapon === id && !c.inventory.has(id)) c.equip(null);
-    c.money += price;
+    this.ledger.mint(c, price, 'black');
     return null;
   }
 
@@ -371,8 +406,8 @@ export class EconomySystem {
     spot.broken = false;
     spot.worker = null;
     spot.progress = 0;
-    const pay = spot.kind === 'node' ? ECONOMY.cwuPay.node : ECONOMY.cwuPay.repair;
-    worker.money += pay;
+    const due = spot.kind === 'node' ? ECONOMY.cwuPay.node : ECONOMY.cwuPay.repair;
+    const pay = this.ledger.fromCwu(worker, due, 'piece');
     adjustLoyalty(worker, LOYALTY.points.cwuWork, 'ремонт', this.bus);
     const what = spot.kind === 'node' ? 'узел Протектората' : 'неисправность';
     this.bus.emit('log', { text: `${worker.isPlayer ? 'Вы починили' : `${worker.name} (ТС) починил`} ${what}. +${pay} токенов`, kind: 'world' });
@@ -400,6 +435,7 @@ export class EconomySystem {
       } else {
         this.timer = R.interval - R.duration;
         this.queue.length = 0;
+        if (this.cardMode()) this.served.clear();
         this.bus.emit('log', { text: 'Раздача рационов окончена.', kind: 'world' });
       }
     }
@@ -414,7 +450,7 @@ export class EconomySystem {
     if (d && (!d.alive || d.law.phase !== 'none')) this.dispenser = null;
     if (this.open && d && !d.isPlayer && this.dispenserBusy(d) && this.queue.length > 0) {
       this.serveProgress += dt;
-      if (this.serveProgress >= R.serveTime) {
+      if (this.serveProgress >= this.serveTime()) {
         this.serveProgress = 0;
         this.serveNext(d);
       }
@@ -449,21 +485,37 @@ export class EconomySystem {
     if (this.salaryTimer <= 0) {
       this.salaryTimer = ECONOMY.salary.interval;
       const S = ECONOMY.salary;
+      const L = this.ledger;
+      const state: [Character, number][] = [];
+      const union: [Character, number][] = [];
       for (const c of this.entities.list) {
         if (!c.alive) continue;
         let pay = 0;
         if (c.faction === 'cp') pay = S.cp + S.cpPerRank * cpUnit(c.rank).command;
         else if (c.faction === 'admin') pay = S.admin;
-        else if (c.faction === 'cwu' && this.worked.has(c.id)) pay = S.cwu + (c.profession === 'cwu_head' ? CWU_HQ.head.salaryBonus : 0);
+        else if (c.faction === 'cwu' && this.worked.has(c.id) && !this.wageless?.(c)) pay = S.cwu + (c.profession === 'cwu_head' ? CWU_HQ.head.salaryBonus : 0);
         // Довольствие: кому положено и у кого нет еды — паёк (рабочему ТС — если работал).
         const food = ECONOMY.meals.allowance[c.faction];
         if (food && c.hunger < ECONOMY.meals.below && !this.hasFood(c) && (c.faction !== 'cwu' || this.worked.has(c.id))) {
-          c.inventory.add(food, 1);
-          if (c.isPlayer) this.bus.emit('log', { text: `Довольствие: ${ITEMS[food].name.toLowerCase()}.`, kind: 'world' });
+          if (this.allowanceFrom(c, food)) {
+            c.inventory.add(food, 1);
+            if (c.isPlayer) this.bus.emit('log', { text: `Довольствие: ${ITEMS[food].name.toLowerCase()}.`, kind: 'world' });
+          } else if (c.isPlayer) this.bus.emit('log', { text: 'Довольствие не выдано: склад ТС пуст.', kind: 'world' });
         }
-        if (pay <= 0) continue;
-        c.money += pay;
-        if (c.isPlayer) this.bus.emit('log', { text: `Зарплата: +${pay} токенов.`, kind: 'world' });
+        // Казарма: за жильё и паёк по довольствию — удержание из жалованья ВС (остаётся в казне).
+        if (pay > 0) pay -= Math.min(pay, this.withhold(c, pay));
+        if (pay > 0) (c.faction === 'cwu' ? union : state).push([c, pay]);
+      }
+      // Перед выплатами: инкассация касс, дотация казне, содержание ТС — с учётом предстоящего жалованья (Ledger.settle).
+      const sum = (list: [Character, number][]) => list.reduce((s, [, pay]) => s + pay, 0);
+      L.settle({ treasury: sum(state), cwu: sum(union) });
+      // ВС и Коменданту платит казна, рабочим ТС — фонд ТС; счёт пуст — всем поровну меньше.
+      for (const [who, due, why] of [['treasury', state, 'salary'], ['cwu', union, 'wage']] as const) {
+        const paid = L.payroll(who, due, why);
+        due.forEach(([c, pay], i) => {
+          if (c.isPlayer) this.bus.emit('log', { text: `Зарплата: +${paid[i]} токенов${L.shortNote(paid[i], pay, who)}${this.payNote(c)}.`, kind: 'world' });
+          this.onPaid?.(c, paid[i]);
+        });
       }
       this.worked.clear();
     }

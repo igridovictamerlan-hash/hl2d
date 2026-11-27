@@ -4,6 +4,7 @@ import type { AiContext } from '../ai/AiContext';
 import type { Vec2 } from '../core/math';
 import type { ItemId } from '../config/items';
 import { LABOR } from '../config/labor';
+import { RATIONS } from '../config/rations';
 import { LOYALTY } from '../config/loyalty';
 import { FACTIONS } from '../config/factions';
 import { T } from '../world/tiles';
@@ -89,33 +90,43 @@ export class LaborSystem {
    */
   deliverBox(c: Character): boolean {
     const eco = this.ctx.economy;
-    if (!this.boothCargo(c) || eco.rationStock >= LABOR.booth.maxStock) return false;
+    if (!this.boothCargo(c) || eco.rationStock >= this.boothMax) return false;
     c.carrying = false;
     // Рационы — в будку (что не влезло — обратно на склад ТС), прочее из коробки — тоже на склад.
     const port = this.ctx.supply;
     for (const cr of c.load) {
-      const put = cr.item === 'ration' ? Math.min(cr.qty, LABOR.booth.maxStock - eco.rationStock) : 0;
+      const put = cr.item === 'ration' ? Math.min(cr.qty, this.boothMax - eco.rationStock) : 0;
       eco.rationStock += put;
       if (cr.qty > put) port.giveBack(cr.item, cr.qty - put);
     }
     c.load = [];
     this.stats.delivered++;
-    c.money += LABOR.booth.pay;
+    const paid = this.ctx.ledger.fromCwu(c, LABOR.booth.pay, 'piece');
     eco.markWorked(c);
     adjustLoyalty(c, LOYALTY.points.cwuWork, 'работа ТС', this.ctx.bus);
-    if (c.isPlayer) this.say(`Коробка сдана: на складе будки ${eco.rationStock} рационов. +${LABOR.booth.pay} токенов`);
+    if (c.isPlayer) this.say(`Коробка сдана: на складе будки ${eco.rationStock} рационов. +${paid} токенов${this.ctx.ledger.shortNote(paid, LABOR.booth.pay, 'cwu')}`);
     return true;
+  }
+
+  /** Предел склада будки, рационов: с пайком по карточке (systems/Rations) — RATIONS.booth.max. */
+  get boothMax(): number {
+    return this.ctx.rations?.enabled ? RATIONS.booth.max : LABOR.booth.maxStock;
+  }
+
+  /** Рационов в коробке курьера для будки: с пайком по карточке — RATIONS.booth.box. */
+  get boothBoxSize(): number {
+    return this.ctx.rations?.enabled ? RATIONS.booth.box : LABOR.booth.boxRations;
   }
 
   /** Нужна ли доставка (в будке есть место под коробку и на складе ТС есть рационы). */
   get deliveryNeeded(): boolean {
-    return this.ctx.supply.count('ration') > 0 && this.ctx.economy.rationStock + LABOR.booth.boxRations <= LABOR.booth.maxStock;
+    return this.ctx.supply.count('ration') > 0 && this.ctx.economy.rationStock + this.boothBoxSize <= this.boothMax;
   }
 
-  /** Коробка рационов для будки: сколько влезет, не больше boxRations. */
+  /** Коробка рационов для будки: сколько влезет, не больше boothBoxSize. */
   boothBox(): { item: 'ration'; qty: number }[] {
-    const room = LABOR.booth.maxStock - this.ctx.economy.rationStock;
-    return [{ item: 'ration', qty: Math.max(1, Math.min(LABOR.booth.boxRations, room)) }];
+    const room = this.boothMax - this.ctx.economy.rationStock;
+    return [{ item: 'ration', qty: Math.max(1, Math.min(this.boothBoxSize, room)) }];
   }
 
   /** Сообщение: рационы на складе будки кончились (не чаще emptyNoticeEvery). */
@@ -170,9 +181,12 @@ export class LaborSystem {
     if (pile.progress < LABOR.trash.cleanTime) return false;
     this.trash.splice(this.trash.indexOf(pile), 1);
     this.stats.cleaned++;
-    c.money += LABOR.trash.pay;
-    if (c.faction === 'cwu') adjustLoyalty(c, LOYALTY.points.cwuWork, 'уборка улиц', this.ctx.bus);
-    if (c.isPlayer) this.say(`Мусор убран. +${LABOR.trash.pay} токенов`);
+    // Уборщику ТС платит фонд ТС, поднадзорному — казна Протектората.
+    const L = this.ctx.ledger;
+    const union = c.faction === 'cwu';
+    const paid = union ? L.fromCwu(c, LABOR.trash.pay, 'piece') : L.fromTreasury(c, LABOR.trash.pay, 'piece');
+    if (union) adjustLoyalty(c, LOYALTY.points.cwuWork, 'уборка улиц', this.ctx.bus);
+    if (c.isPlayer) this.say(`Мусор убран. +${paid} токенов${L.shortNote(paid, LABOR.trash.pay, union ? 'cwu' : 'treasury')}`);
     return true;
   }
 
@@ -210,8 +224,7 @@ export class LaborSystem {
     this.ctx.combat.heal(patient, M.heal);
     this.ctx.relations?.event('help', medic, patient);
     if (!free) {
-      patient.money -= M.fee;
-      medic.money += M.fee;
+      this.ctx.ledger.pay(patient, medic, M.fee, 'medicine');
     }
     this.ctx.economy.markWorked(medic);
     this.stats.healed++;
@@ -280,7 +293,7 @@ export class LaborSystem {
   /** Отработал очередной отрезок бумажной работы: оплата и лояльность. */
   payPaperwork(c: Character): void {
     const P = LABOR.paperwork;
-    c.money += P.pay;
+    this.ctx.ledger.fromTreasury(c, P.pay, 'paperwork');
     adjustLoyalty(c, P.loyalty, 'бумажная работа для Администрации', c.isPlayer ? this.ctx.bus : undefined);
     this.stats.paperwork++;
   }

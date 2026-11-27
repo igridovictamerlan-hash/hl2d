@@ -24,6 +24,7 @@ import { CpBrain } from '../ai/brains/CpBrain';
 import { OtaBrain } from '../ai/brains/OtaBrain';
 import { RebelBrain } from '../ai/brains/RebelBrain';
 import { PRISON } from '../config/prison';
+import type { Wallet } from './Ledger';
 import { isArmy } from './Prison';
 import { cpCoverOf, dressPieces, wear } from './Gear';
 import { randomAnchorAround, zoneIds } from '../ai/destinations';
@@ -127,8 +128,17 @@ export class InsurgencySystem {
   private musterUntil = -1;
   private stormHold = 0;
   stats = { armed: 0, interrogations: 0, broke: 0, raids: 0, riots: 0, jailbreaks: 0, groups: 0, ambushes: 0, hunts: 0, recruits: 0, looted: 0, alarms: 0, stashed: 0, fromStash: 0, fenced: 0 };
-  /** Деньги подполья (выручка у барыги) — на заказы бандам. */
+  /** Деньги подполья (выручка у барыги) — на заказы бандам, награды за диверсии, свёртки. */
   funds = 0;
+  /** Касса подполья как кошелёк для счетов (деньги — в funds). */
+  readonly purse: Wallet = ((self: InsurgencySystem): Wallet => ({
+    get money() {
+      return self.funds;
+    },
+    set money(v: number) {
+      self.funds = v;
+    },
+  }))(this);
   /** Добыча, которую подпольщик несёт на явку. */
   private hauls = new Map<Character, { id: ItemId; qty: number }[]>();
   /** Кому и когда отдали ствол (не вооружать одного и того же подряд). */
@@ -137,6 +147,7 @@ export class InsurgencySystem {
   private questioning = new Map<Character, { t: number; next: number; broke: boolean }>();
 
   constructor(private readonly ctx: AiContext) {
+    ctx.ledger.register(this.purse, 'касса подполья', 'shadow');
     this.base = poiWorld(ctx, 'rebel_base');
     this.cache = poiWorld(ctx, 'rebel_cache');
     this.sewerMarket = poiWorld(ctx, 'black_market');
@@ -463,11 +474,10 @@ export class InsurgencySystem {
     const F = ctx.fence;
     if (!F) return 0;
     c.say(ctx.rng.pick(FENCE.lines.bring), ctx.law.now, 2.2);
-    const pay = F.takeIn(bag);
-    this.funds += pay;
+    const pay = F.takeIn(bag, this.purse);
     const D = FENCE.deal;
     if (this.funds >= D.order && ctx.rng.chance(D.orderChance)) {
-      this.funds -= D.order;
+      ctx.ledger.pay(this.purse, F, D.order, 'order');
       F.placeOrder();
       if (F.trader) F.trader.say(ctx.rng.pick(FENCE.lines.order), ctx.law.now + 1, 2.5);
       this.say('барыга передаст заказ банде — удар по ВС.');

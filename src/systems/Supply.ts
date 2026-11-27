@@ -9,6 +9,19 @@ import { ARBAT } from '../config/arbat';
 import { ITEMS, type ItemId } from '../config/items';
 import { LOYALTY } from '../config/loyalty';
 import { adjustLoyalty } from './Loyalty';
+import { LEDGER } from '../config/ledger';
+import { COMMERCE } from '../config/commerce';
+import { RATIONS } from '../config/rations';
+
+/** Сколько стоит привоз (фонд ТС платит наружу): доля розничной цены, за непродажное — perUnit за штуку. */
+function importCost(crates: readonly Crate[]): number {
+  let s = 0;
+  for (const cr of crates) {
+    const price = ITEMS[cr.item].price;
+    s += cr.qty * (price !== undefined ? price * LEDGER.import.share : LEDGER.import.perUnit);
+  }
+  return Math.round(s);
+}
 
 /** Ящик товара: что и сколько штук. */
 /** Вещи ателье, которые привозят баржи (ассортимент обоих ателье без повторов). */
@@ -64,7 +77,10 @@ export class SupplySystem {
   private noticeAt = -1e9;
   /** Своя случайность (докеры тоже берут её — общая случайность мира не сдвигается). */
   readonly rng: Rng;
-  readonly stats = { barges: 0, crates: 0, unloaded: 0, taken: 0, halts: 0 };
+  /** returned — ящиков, которые баржа увезла обратно (штабель у пирса полон): за них фонд ТС не платит. */
+  readonly stats = { barges: 0, crates: 0, unloaded: 0, taken: 0, halts: 0, returned: 0 };
+  /** Увезено обратно по товару, ящиков (для замера). */
+  readonly returnedBy = new Map<ItemId, number>();
 
   constructor(private readonly ctx: AiContext) {
     const { map, nav } = ctx;
@@ -147,6 +163,13 @@ export class SupplySystem {
     this.stock.set(id, this.count(id) + qty);
   }
 
+  /** Взять со склада без курьера (довольствие, systems/Barracks): сколько взято, не больше, чем лежит. */
+  withdraw(id: ItemId, qty: number): number {
+    const n = Math.min(qty, this.count(id));
+    if (n > 0) this.stock.set(id, this.count(id) - n);
+    return n;
+  }
+
   /** Вернуть на склад нераспроданное из коробки (не списывая сверх предела). */
   giveBack(id: ItemId, qty: number): void {
     this.stock.set(id, this.count(id) + qty);
@@ -204,7 +227,9 @@ export class SupplySystem {
   loadCart(c: Character, k: Dock): boolean {
     if (c.load.length) return true;
     const got: Crate[] = [];
-    for (let i = 0; i < k.crates.length && got.length < SUPPLY.cart.crates; ) {
+    // Торговля (systems/Commerce): тележка побольше — склад ТС не должен быть узким местом после курьеров.
+    const max = this.ctx.commerce?.enabled ? COMMERCE.cart.crates : SUPPLY.cart.crates;
+    for (let i = 0; i < k.crates.length && got.length < max; ) {
       const cr = k.crates[i];
       if (this.count(cr.item) >= this.cap(cr.item)) {
         i++;
@@ -228,10 +253,10 @@ export class SupplySystem {
     c.load = [];
     c.cart = false;
     this.stats.unloaded += n;
-    c.money += SUPPLY.cart.pay * n;
+    const paid = this.ctx.ledger.fromCwu(c, SUPPLY.cart.pay * n, 'piece');
     this.ctx.economy.markWorked(c);
     adjustLoyalty(c, LOYALTY.points.cwuWork, 'работа ТС', this.ctx.bus);
-    if (c.isPlayer) this.log(`Склад ТС: сдано ${n} ящ. +${SUPPLY.cart.pay * n} токенов`);
+    if (c.isPlayer) this.log(`Склад ТС: сдано ${n} ящ. +${paid} токенов${this.ctx.ledger.shortNote(paid, SUPPLY.cart.pay * n, 'cwu')}`);
     return n;
   }
 
@@ -243,7 +268,12 @@ export class SupplySystem {
   // ——— Баржи ———
 
   private crate(): Crate {
-    const total = SUPPLY.manifest.reduce((s, [, w]) => s + w, 0) + (CLOTHES_POOL.length ? CLOTHES.supply.weight : 0);
+    // Паёк по карточке (systems/Rations, этап 4): привоз по заявке ТС — товара, которого на складе вместе со штабелями
+    // у пирсов под завязку (не меньше предела склада), в баржах в RATIONS.order.glut раз меньше. Раньше пайки (треть
+    // ящиков) забивали штабели у пирсов, и вода с хлебом уплывали обратно. Без пайка по карточке веса прежние.
+    const order = !!this.ctx.rations?.enabled;
+    const weight = (id: ItemId, w: number) => (order && this.stocked(id) >= this.cap(id) ? w * RATIONS.order.glut : w);
+    const total = SUPPLY.manifest.reduce((s, [id, w]) => s + weight(id, w), 0) + (CLOTHES_POOL.length ? CLOTHES.supply.weight : 0);
     let r = this.rng.next() * total;
     // Ящик одежды: вещь из ассортимента ателье — та, которой на складе меньше всего (из нескольких наугад).
     if (r >= total - (CLOTHES_POOL.length ? CLOTHES.supply.weight : 0)) {
@@ -256,13 +286,27 @@ export class SupplySystem {
     }
     let id = SUPPLY.manifest[0][0];
     for (const [m, w] of SUPPLY.manifest) {
-      r -= w;
+      r -= weight(m, w);
       if (r <= 0) {
         id = m;
         break;
       }
     }
     return { item: id, qty: crateSize(id) };
+  }
+
+  /** Что лежит в штабелях у пирсов: товар → ящиков (для замера). */
+  pilesBy(): Map<ItemId, number> {
+    const m = new Map<ItemId, number>();
+    for (const k of this.docks) for (const cr of k.crates) m.set(cr.item, (m.get(cr.item) ?? 0) + 1);
+    return m;
+  }
+
+  /** Сколько товара на складе и в штабелях у пирсов, штук (заявка на привоз). */
+  stocked(id: ItemId): number {
+    let n = this.count(id);
+    for (const k of this.docks) for (const cr of k.crates) if (cr.item === id) n += cr.qty;
+    return n;
   }
 
   private cargo(): Crate[] {
@@ -324,13 +368,26 @@ export class SupplySystem {
         continue;
       }
       this.craneT.set(k, 0);
-      if (k.crates.length < SUPPLY.cargo.pile) k.crates.push(k.hold.shift()!);
-      else k.hold = [];
+      if (k.crates.length < SUPPLY.cargo.pile) {
+        // Привоз оплачивает фонд ТС — за выгруженный ящик (токены уходят из города). Раньше платили за весь трюм при
+        // приходе баржи, и ящики, уплывшие обратно (штабель полон), тоже были оплачены.
+        const cr = k.hold.shift()!;
+        this.ctx.ledger.cargo(importCost([cr]));
+        k.crates.push(cr);
+      } else {
+        this.stats.returned += k.hold.length;
+        for (const cr of k.hold) this.returnedBy.set(cr.item, (this.returnedBy.get(cr.item) ?? 0) + 1);
+        k.hold = [];
+      }
     }
     // Без порта — груз прямо на склад.
     if (!this.present && this.time >= this.directAt) {
       this.directAt = this.time + SUPPLY.cargo.every;
-      if (!why) for (const cr of this.cargo()) this.put(cr.item, cr.qty);
+      if (!why) {
+        const load = this.cargo();
+        this.ctx.ledger.cargo(importCost(load));
+        for (const cr of load) this.put(cr.item, cr.qty);
+      }
     }
     // Склад пустеет — сообщение в журнал.
     if (this.time - this.noticeAt > SUPPLY.notice) {

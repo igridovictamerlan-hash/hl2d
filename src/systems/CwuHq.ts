@@ -7,6 +7,7 @@ import { PROFESSIONS, type ProfessionId } from '../config/professions';
 import { KITS } from '../config/items';
 import { stampJob } from './Passports';
 import { adjustLoyalty } from './Loyalty';
+import { COMMERCE } from '../config/commerce';
 
 /**
  * Штаб ТС у главного проспекта. Приёмная: граждане приходят устраиваться — встают в очередь у
@@ -87,7 +88,10 @@ export class CwuHqSystem {
     if (workers >= this.maxWorkers || citizens <= this.citizensAtStart * H.minCitizenShare) return null;
     let best: ProfessionId | null = null;
     let bestGap = 0;
-    for (const [prof, need] of Object.entries(H.needs) as [ProfessionId, number][]) {
+    for (const [prof, need0] of Object.entries(H.needs) as [ProfessionId, number][]) {
+      // Торговля (systems/Commerce): курьеров нужно по числу точек снабжения.
+      const com = this.ctx.commerce?.enabled ? this.ctx.commerce : null;
+      const need = !com ? need0 : prof === 'courier' ? Math.max(need0, com.couriers) : prof === 'packer' ? Math.max(need0, COMMERCE.packers) : need0;
       const gap = need - (count[prof] ?? 0);
       if (gap > bestGap) {
         bestGap = gap;

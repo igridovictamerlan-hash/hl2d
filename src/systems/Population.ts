@@ -23,6 +23,7 @@ import { CWU_HQ } from '../config/cwuHq';
 import { spawnRole, type RoleKind, type RoleSpec } from './Roster';
 import { isUniform, refreshClothes } from './Gear';
 import { CLOTH_SLOTS } from '../config/clothes';
+import { COMMERCE } from '../config/commerce';
 
 /** Выдать набор предметов роли; первое оружие из набора — в руки, магазин заряжен. */
 export function equipKit(c: Character, kit: string, ctx: Pick<AiContext, 'combat'>): void {
@@ -139,7 +140,17 @@ export function spawnPopulation(ctx: AiContext, citizens: number, scale = 1): vo
   }
   const dock = ctx.supply?.shift;
   const none0 = new Set<number>();
-  for (const prof of scaledList(P.cwuProfessions, scale)) {
+  const cwuList = scaledList(P.cwuProfessions, scale);
+  // Торговля (systems/Commerce): курьеров — по числу точек, куда возят товар, докеров — сколько нужно складу ТС
+  // (не меньше, чем в списке).
+  const com = ctx.commerce?.enabled ? ctx.commerce : null;
+  if (com) {
+    for (const [prof, need] of [['courier', com.couriers], ['packer', COMMERCE.packers]] as const) {
+      const have = cwuList.filter((p) => p === prof).length;
+      for (let k = have; k < sc(need); k++) cwuList.push(prof);
+    }
+  }
+  for (const prof of cwuList) {
     const depot = (prof === 'loader' || prof === 'armorer') && ctx.arsenal?.waitSpot;
     const at = prof === 'packer' && dock ? freeSpot(ctx, dock, 0, 8, civAvoid) : depot ? freeSpot(ctx, depot, 0, 4, none0, 20) : freeSpot(ctx, plaza, 3, 30, civAvoid);
     put({ kind: 'cwu', faction: 'cwu', profession: prof, division: null, rank: 0, kit: PROFESSIONS[prof].kit ?? 'cwu' }, at);

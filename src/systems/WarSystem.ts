@@ -1224,7 +1224,7 @@ export class WarSystem {
     this.ctx.bus.emit('announce', { text: 'Победа восстания · город пал' });
     for (const c of this.ctx.entities.list) {
       if (!c.alive || c.faction !== 'rebel') continue;
-      if (c.isPlayer) c.money += WAR.nexus.reward;
+      if (c.isPlayer) this.ctx.ledger.mint(c, WAR.nexus.reward, 'reward');
       rebelBrain(c)?.withdraw();
     }
     for (const f of this.fronts) {

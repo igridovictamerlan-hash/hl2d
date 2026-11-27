@@ -6,6 +6,8 @@ import type { Dwelling } from './Housing';
 import { Inventory } from '../entities/Inventory';
 import { ECONOMY } from '../config/economy';
 import { FENCE } from '../config/gangs';
+import { LEDGER } from '../config/ledger';
+import type { Wallet } from './Ledger';
 import { ITEMS, WEAPONS, type ItemId, type WeaponId } from '../config/items';
 import { GRENADE_KINDS } from './CombatSystem';
 import { T } from '../world/tiles';
@@ -71,6 +73,9 @@ export class Fence {
       this.spot = this.counter = null;
     }
     for (const [id, n] of FENCE.start) this.wares.add(id, n);
+    // Своя касса: скупает краденое на свои, выручку копит (systems/Ledger).
+    this.money = LEDGER.fence.start;
+    ctx.ledger.register(this, 'барыга', 'shadow');
   }
 
   /** Контрабанда со стороны (FENCE.smuggle): раз в every с — несколько стволов и гранат, до cap каждого. */
@@ -133,8 +138,7 @@ export class Fence {
       return 'Инвентарь полон.';
     }
     if (handGoods(s.id)) this.wares.remove(s.id, s.qty);
-    c.money -= s.price;
-    this.money += s.price;
+    this.ctx.ledger.pay(c, this, s.price, 'fenceSale');
     this.stats.sold++;
     return null;
   }
@@ -144,26 +148,28 @@ export class Fence {
     const price = ECONOMY.blackMarket.sell[id];
     if (price === undefined) return 'Это здесь не берут.';
     if (!this.open) return 'Барыги нет на месте.';
-    if (!c.inventory.remove(id, 1)) return 'Нечего продавать.';
+    if (!c.inventory.has(id)) return 'Нечего продавать.';
+    if (this.ctx.ledger.afford(this, price) < price) return 'Барыге нечем платить — зайдите позже.';
+    c.inventory.remove(id, 1);
     if (c.weapon === id && !c.inventory.has(id)) c.equip(null);
-    c.money += price;
+    this.ctx.ledger.pay(this, c, price, 'fenceBuy');
     if (handGoods(id)) this.wares.add(id, 1);
     this.stats.boughtIn++;
     return null;
   }
 
   /**
-   * Партизан сдаёт краденое (стволы, гранаты, патроны из тайника явки и что при нём помечено как
-   * добыча): товар — барыге, деньги — сопротивлению. Возвращает выручку.
+   * Партизан или банда сдаёт краденое (стволы, гранаты, патроны из тайника явки и что при нём помечено как
+   * добыча): товар — барыге, деньги из его кассы — на счёт to (не хватает — сколько есть). Возвращает выручку.
    */
-  takeIn(items: { id: ItemId; qty: number }[]): number {
+  takeIn(items: { id: ItemId; qty: number }[], to: Wallet): number {
     let pay = 0;
     for (const q of items) {
       const got = this.wares.add(q.id, q.qty);
       pay += Math.round((ECONOMY.blackMarket.sell[q.id] ?? 2) * FENCE.buyBack) * got;
       this.stats.boughtIn += got;
     }
-    return pay;
+    return this.ctx.ledger.pay(this, to, pay, 'fenceBuy');
   }
 
   /** Лучший ствол, который банда может купить на bank токенов (или null). */
@@ -182,12 +188,12 @@ export class Fence {
     return null;
   }
 
-  /** Банда купила ствол (из товара) на деньги общака. */
-  sellToGang(k: number): ItemId | null {
+  /** Банда купила ствол (из товара) на деньги общака bank. */
+  sellToGang(k: number, bank: Wallet): ItemId | null {
     const s = ECONOMY.blackMarket.stock[k];
-    if (!s || !this.inStock(k)) return null;
+    if (!s || !this.inStock(k) || this.ctx.ledger.afford(bank, s.price) < s.price) return null;
     if (handGoods(s.id)) this.wares.remove(s.id, s.qty);
-    this.money += s.price;
+    this.ctx.ledger.pay(bank, this, s.price, 'fenceSale');
     this.stats.gangBuys++;
     return s.id;
   }

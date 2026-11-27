@@ -14,6 +14,8 @@ export interface ShopHandlers {
   /** Есть ли у барыги позиция чёрного рынка (стволы и гранаты — только принесённые). */
   blackInStock(k: number): boolean;
   sell(id: ItemId): string | null;
+  /** Чья лавка проспекта: казённая точка ТС или частная (подпись и подсказка); null — без подписи. */
+  owner?(street: StreetShop): { title: string; hint: string } | null;
 }
 
 /**
@@ -80,7 +82,9 @@ export class ShopPanel {
     this.sellSig = '';
     this.el.classList.toggle('black', kind === 'black');
     if (kind === 'cwu' || kind === 'street') {
-      this.title.textContent = kind === 'street' && street ? street.name.toUpperCase() : 'МАГАЗИН ТС';
+      const owner = kind === 'street' && street ? this.h.owner?.(street) ?? null : null;
+      this.title.textContent = kind === 'street' && street ? `${street.name.toUpperCase()}${owner ? ` · ${owner.title}` : ''}` : 'МАГАЗИН ТС';
+      this.title.title = owner?.hint ?? '';
       // Лавка проспекта — что лежит на полках (в ателье — только то, что висит сейчас: вещей много).
       const atelier = !!street && street.stock.some((id) => ITEMS[id].gear?.cloth);
       const ids = kind === 'street' && street ? street.stock.filter((id) => !atelier || (street.shelf.get(id) ?? 0) > 0) : ECONOMY.shop.stock;
@@ -88,12 +92,14 @@ export class ShopPanel {
         .map((id) => {
           const d = ITEMS[id];
           const price = this.h.price(id) ?? d.price;
-          const sale = price !== d.price ? ` <s>${d.price}</s>` : '';
+          // Зачёркнутая цена — только если дешевле обычной (скидка); дороже — просто цена лавки.
+          const sale = price !== undefined && d.price !== undefined && price < d.price ? ` <s>${d.price}</s>` : '';
           const left = kind === 'street' && street ? ` · на полке ${street.shelf.get(id) ?? 0}` : '';
           return `<div class="inv-row"><div><b>${d.name}</b><div class="inv-desc">${d.desc}${left}</div></div><button data-buy="${id}">${price}${sale} ток.</button></div>`;
         })
         .join('') || '<div class="inv-desc">Полки пусты — ждут привоза со склада ТС.</div>';
     } else {
+      this.title.title = '';
       this.title.textContent = 'БАРЫГА · ЧЁРНЫЙ РЫНОК';
       this.list.innerHTML = ECONOMY.blackMarket.stock
         .map((s, k) => {

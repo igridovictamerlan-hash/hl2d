@@ -4,6 +4,7 @@ import type { EventBus } from './EventBus';
 import type { Character } from '../entities/Character';
 import { goodsOf, type StreetShop } from '../systems/StreetShops';
 import { SUPPLY } from '../config/port';
+import { COMMERCE } from '../config/commerce';
 import type { AiContext } from '../ai/AiContext';
 import type { CheckChoice } from '../ui/CheckPanel';
 import type { AlertCode } from '../systems/WarSystem';
@@ -32,7 +33,6 @@ import { ACADEMY } from '../config/academy';
 import { CRIME } from '../config/crime';
 import { CP_UNITS } from '../config/cpUnits';
 import { ARSENAL } from '../config/arsenal';
-import { ARBAT } from '../config/arbat';
 import { GANGS } from '../config/gangs';
 import { isQuartermaster, type DepotAct, type Slot } from '../systems/Arsenal';
 import { coverAuthority } from '../entities/cover';
@@ -297,7 +297,7 @@ export class PlayerController {
       } else if ((sb.progress += dt) >= INSURGENCY.sabotageTime) {
         this.sabotaging = null;
         ctx.economy.sabotage(sb.spot, p);
-        p.money += INSURGENCY.sabotageReward;
+        ctx.ledger.fromAbroad(ctx.insurgency.purse, p, INSURGENCY.sabotageReward, 'reward');
         this.say(`Узел Протектората выведен из строя. Сопротивление платит: +${INSURGENCY.sabotageReward} токенов. Уходите!`, 'world');
       }
     }
@@ -460,8 +460,13 @@ export class PlayerController {
     if (p.faction === 'cwu' && p.carrying && ctx.shops) {
       const t = ctx.shops.dropAt(p, REACH + 8);
       if (t) {
+        const m0 = p.money;
         ctx.shops.deliver(p, t);
-        return this.say(`Коробка из штаба ТС сдана${'shop' in t ? ` в «${t.shop.name}»: на полках ${goodsOf(t.shop)}/${t.shop.cap}` : ` в столовую: супа ${ctx.shops.soup}/${ctx.shops.soupCap}`}. +${ARBAT.supply.pay} токенов`);
+        // Частная лавка платит фонду ТС оптом (systems/Commerce) — курьеру платит фонд ТС, как прежде.
+        const com = ctx.commerce?.enabled && 'shop' in t && ctx.commerce.isPrivate(t.shop) ? ctx.commerce.last : null;
+        const C = COMMERCE.lines;
+        const opt = com ? `${com.paid + com.debt > 0 ? C.wholesale.replace('{n}', String(com.paid + com.debt)) + (com.debt > 0 ? C.debt.replace('{n}', String(com.debt)) : '') : ''}${com.returned > 0 ? C.returned.replace('{n}', String(com.returned)) : ''}` : '';
+        return this.say(`Коробка из штаба ТС сдана${'shop' in t ? ` в «${t.shop.name}»: на полках ${goodsOf(t.shop)}/${t.shop.cap}` : ` в столовую: супа ${ctx.shops.soup}/${ctx.shops.soupCap}`}. +${p.money - m0} токенов.${opt}`);
       }
     }
     if (d(ctx.insurgency.market) < REACH + 8) {
@@ -685,7 +690,7 @@ export class PlayerController {
     }
     if (p.profession === 'courier') {
       if (!p.carrying && d(port.store) < REACH) {
-        const urgent = eco.rationStock < LABOR.booth.maxStock * LABOR.booth.urgent;
+        const urgent = eco.rationStock < ctx.labor.boothMax * LABOR.booth.urgent;
         const t = !urgent ? ctx.shops?.supplyNeed() : null;
         if (t && port.take(p, ctx.shops.boxFor(t))) {
           ctx.shops.claimSupply(p, t);
@@ -744,9 +749,10 @@ export class PlayerController {
     if (this.door(p, ctx)) return;
     // Человек перед вами: поговорить (раньше очереди за рационом — у окна раздачи всегда кто-то стоит).
     if (this.talkToFront(p, ctx)) return;
-    // Очередь за рационом.
-    if (eco.open && d(eco.window) < 200 && p.faction !== 'cp') {
-      if (eco.hasBeenServed(p)) return this.say('Вы уже получили рацион в эту раздачу.');
+    // Очередь за рационом (паёк по карточке — и заранее, пока окно вот-вот откроется; systems/Rations).
+    const cards = ctx.rations?.enabled ? ctx.rations : null;
+    if ((eco.open || (cards !== null && cards.soon)) && d(eco.window) < 200 && p.faction !== 'cp') {
+      if (eco.hasBeenServed(p)) return this.say(cards && cards.left(p) <= 0 ? cards.cardDoneLine() : 'Вы уже получили рацион в эту раздачу.');
       const n = eco.joinQueue(p);
       return this.say(n >= 0 ? `Вы в очереди за рационом: ${n + 1}-й. Подойдите к отметке у окна.` : 'Очередь заполнена — подождите.', 'world');
     }
@@ -855,8 +861,7 @@ export class PlayerController {
     const S = LAW.wanted.surrender;
     const def = chargeDef(p);
     if (def.level === 1) {
-      const paid = Math.min(Math.floor(p.money), S.fine);
-      p.money -= paid;
+      const paid = ctx.ledger.pay(p, ctx.ledger.treasury, Math.min(Math.floor(p.money), S.fine), 'fine');
       ctx.law.pardon(p);
       return this.say(`Дежурный: «${def.name}… Явка с повинной — учтём. Штраф ${paid} токенов, и свободны». Розыск снят.`, 'law');
     }

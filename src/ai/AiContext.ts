@@ -24,6 +24,11 @@ import type { AnchorBfs } from './yieldSearch';
 import type { LawSystem } from '../systems/LawSystem';
 import type { DoorSystem } from '../systems/DoorSystem';
 import type { EconomySystem } from '../systems/EconomySystem';
+import type { Ledger } from '../systems/Ledger';
+import type { Needs } from '../systems/Needs';
+import type { Commerce } from '../systems/Commerce';
+import type { Rations } from '../systems/Rations';
+import type { Barracks } from '../systems/Barracks';
 import type { CombatSystem } from '../systems/CombatSystem';
 import type { WarSystem } from '../systems/WarSystem';
 import type { EventBus } from '../core/EventBus';
@@ -85,6 +90,16 @@ export interface AiContext {
   doors: DoorSystem;
   bus: EventBus;
   economy: EconomySystem;
+  /** Счета и оборот денег: казна, фонд ТС, кассы; все выплаты — переводы (systems/Ledger). */
+  ledger: Ledger;
+  /** Нужды и бюджет жителей: курево, гигиена, новости, покупки по нужде, квартплата (systems/Needs). */
+  needs?: Needs;
+  /** Торговля: частные лавки, опт, цены по спросу, заказы курьерам по товару (systems/Commerce). */
+  commerce?: Commerce;
+  /** Паёк по карточке: до двух пайков в сутки, живая очередь у окна, повар заранее (systems/Rations). */
+  rations?: Rations;
+  /** Казарма: довольствие со склада ТС, вычет из жалованья ВС, увольнительные стражи (systems/Barracks). */
+  barracks?: Barracks;
   combat: CombatSystem;
   /** Канализация и люки. */
   underground: UndergroundSystem;

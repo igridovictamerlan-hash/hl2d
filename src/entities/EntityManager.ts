@@ -7,6 +7,9 @@ export class EntityManager {
   private readonly byIdMap = new Map<number, Character>();
   private readonly hash = new SpatialHash<Character>(64);
   private nextId = 1;
+  /** Появился и убран из мира (systems/Ledger: его токены пришли в город и ушли из него). */
+  onAdd: ((c: Character) => void) | null = null;
+  onRemove: ((c: Character) => void) | null = null;
 
   allocId(): number {
     return this.nextId++;
@@ -17,12 +20,16 @@ export class EntityManager {
     this.byIdMap.set(c.id, c);
     // Сразу в хэш: иначе появившегося (подкрепление, новый отряд) до следующего шага физики не видно.
     if (c.alive) this.hash.insert(c);
+    this.onAdd?.(c);
     return c;
   }
 
   remove(c: Character): void {
     const i = this.list.indexOf(c);
-    if (i >= 0) this.list.splice(i, 1);
+    if (i >= 0) {
+      this.list.splice(i, 1);
+      this.onRemove?.(c);
+    }
     this.byIdMap.delete(c.id);
   }
 

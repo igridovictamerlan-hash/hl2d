@@ -17,6 +17,11 @@ import { DoorSystem } from '../src/systems/DoorSystem';
 import { LawSystem } from '../src/systems/LawSystem';
 import { GameMap } from '../src/world/GameMap';
 import { EconomySystem } from '../src/systems/EconomySystem';
+import { Ledger } from '../src/systems/Ledger';
+import { Needs } from '../src/systems/Needs';
+import { Commerce } from '../src/systems/Commerce';
+import { Rations } from '../src/systems/Rations';
+import { Barracks } from '../src/systems/Barracks';
 import { CombatSystem } from '../src/systems/CombatSystem';
 import { WarSystem } from '../src/systems/WarSystem';
 import { UndergroundSystem } from '../src/systems/UndergroundSystem';
@@ -78,6 +83,31 @@ export interface SimOptions {
    * свои тесты — tests/hospital.test.ts, замер — worldstats.
    */
   hospital?: boolean;
+  /**
+   * Счета как в игре (systems/Ledger): у казны и фонда ТС есть дно, дотации, инкассация касс, оплата привоза. По
+   * умолчанию в тестах выключено — старые тесты выверены на выплатах «из воздуха»; свой тест — tests/ledger.test.ts.
+   */
+  ledger?: boolean;
+  /**
+   * Нужды и бюджет жителей как в игре (systems/Needs): покупки по нужде, перекур с сигаретой, квартплата, стража в
+   * ларьках. По умолчанию выключено — мозги ведут себя как раньше; свой тест — tests/budget.test.ts.
+   */
+  needs?: boolean;
+  /**
+   * Торговля как в игре (systems/Commerce): частные лавки платят ТС оптом, цены по спросу, патент и прибыль, заказы
+   * курьерам по товару. По умолчанию выключено — лавки как раньше; свой тест — tests/commerce.test.ts.
+   */
+  commerce?: boolean;
+  /**
+   * Паёк по карточке как в игре (systems/Rations): до двух пайков в сутки, живая очередь у окна, повар заранее,
+   * большая коробка в будку. По умолчанию выключено — раздача как раньше; свой тест — tests/rations.test.ts.
+   */
+  rations?: boolean;
+  /**
+   * Казарма как в игре (systems/Barracks): довольствие со склада ТС, вычет из жалованья ВС, увольнительные стражи.
+   * По умолчанию выключено — довольствие из воздуха, жалованье целиком; свой тест — tests/barracks.test.ts.
+   */
+  barracks?: boolean;
 }
 
 /**
@@ -135,10 +165,14 @@ export function makeSim(seedOrMap: number | GameMap, opts: SimOptions = {}) {
   const bus = new EventBus();
   const rng = new Rng(777);
   const doors = new DoorSystem(map, nav);
-  const law = new LawSystem(map, nav, doors, entities, bus, rng);
+  // Счета: учёт идёт всегда (сумма токенов сходится), но в тестах прежнего поведения у казны и фонда ТС нет дна,
+  // нет дотаций, инкассации и оплаты привоза (opts.ledger — включить, как в игре).
+  const ledger = new Ledger(entities, bus);
+  ledger.enabled = !!opts.ledger;
+  const law = new LawSystem(map, nav, doors, entities, bus, rng, ledger);
   const log: string[] = [];
   bus.on('log', ({ text }) => log.push(text));
-  const economy = new EconomySystem(map, entities, bus, rng);
+  const economy = new EconomySystem(map, entities, bus, rng, ledger);
   const combat = new CombatSystem(map, entities, bus, rng, law);
   const ctx: AiContext = {
     map,
@@ -153,6 +187,7 @@ export function makeSim(seedOrMap: number | GameMap, opts: SimOptions = {}) {
     doors,
     bus,
     economy,
+    ledger,
     combat,
     underground: new UndergroundSystem(map, nav, entities),
     war: null as unknown as WarSystem,
@@ -222,6 +257,7 @@ export function makeSim(seedOrMap: number | GameMap, opts: SimOptions = {}) {
   ctx.shops = new StreetShops(ctx);
   ctx.port = new PortSystem(map, map.seed);
   ctx.supply = new SupplySystem(ctx);
+  ledger.blocked = () => !!ctx.supply.blockade;
   ctx.housing = new Housing(ctx);
   ctx.wardrobe = new Wardrobe(ctx);
   ctx.fence = new Fence(ctx);
@@ -254,9 +290,20 @@ export function makeSim(seedOrMap: number | GameMap, opts: SimOptions = {}) {
   ctx.crowd = new CrowdMap(ctx);
   ctx.crowd.enabled = false;
   ctx.senses = new Senses(ctx);
+  ctx.needs = new Needs(ctx);
+  ctx.needs.enabled = !!opts.needs;
+  ctx.commerce = new Commerce(ctx);
+  ctx.commerce.enabled = !!opts.commerce;
+  ctx.rations = new Rations(ctx);
+  ctx.rations.enabled = !!opts.rations;
+  ctx.barracks = new Barracks(ctx);
+  ctx.barracks.enabled = !!opts.barracks;
   // Случайные драки в тестах выключены (свой тест) — удары и братва работают.
   ctx.brawls.enabled = false;
   economy.onEmpty = () => labor.noticeEmpty();
+  // Раздача — только днём, как в игре (Game): при выключенном распорядке (почти все тесты) rationsHours() — всегда да.
+  const warPause = economy.paused;
+  economy.paused = () => warPause() || !ctx.routine.rationsHours();
   // Конвой «за локоть» в тестах выключен: задержанный идёт следом, как прежде (свой тест — tests/response.test.ts).
   law.escortHold = false;
   law.curfewCheck = (c) => war.curfewViolation(c);
@@ -275,6 +322,10 @@ export function makeSim(seedOrMap: number | GameMap, opts: SimOptions = {}) {
     ctx.access.update();
     law.update(dt, null);
     economy.update(dt);
+    ledger.update(dt);
+    ctx.needs!.update(dt);
+    ctx.commerce!.update(dt);
+    ctx.rations!.update(dt);
     combat.update(dt);
     ctx.senses!.update(dt);
     war.update(dt);
@@ -305,5 +356,5 @@ export function makeSim(seedOrMap: number | GameMap, opts: SimOptions = {}) {
     ctx.memorials.update();
     ctx.crowd.update(dt);
   };
-  return { map, nav, entities, ctx, step, bus, law, doors, log, economy, combat, war, insurgency, labor, crime, scanners, roster, elections, street, security, cwuHq, arsenal, prison, academy: ctx.academy, staffing: ctx.staffing, access: ctx.access, hospital: ctx.hospital, response: ctx.response };
+  return { map, nav, entities, ctx, step, bus, law, doors, log, economy, ledger, combat, war, insurgency, labor, crime, scanners, roster, elections, street, security, cwuHq, arsenal, prison, academy: ctx.academy, staffing: ctx.staffing, access: ctx.access, hospital: ctx.hospital, response: ctx.response };
 }

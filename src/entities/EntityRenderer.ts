@@ -318,8 +318,10 @@ export class EntityRenderer {
         ctx.fillRect(tx - 10 * ps, ty - 2 * ps, 20 * ps, 7 * ps);
         ctx.strokeRect(tx - 10 * ps, ty - 2 * ps, 20 * ps, 7 * ps);
         for (let k = 0; k < c.load.length; k++) {
-          const cx = tx - 6 * ps + (k % 2) * 12 * ps - (k >= 2 ? 6 * ps : 0);
-          const cy = ty - 4 * ps - (k >= 2 ? 6 * ps : 0);
+          // Ряды по два ящика друг на друге, пятый — сверху по центру тележки (не заслоняет лицо докера).
+          const row = Math.floor(k / 2);
+          const cx = row < 2 ? tx - 5.5 * ps + (k % 2) * 11 * ps : tx;
+          const cy = ty - 4 * ps - row * 5 * ps;
           ctx.fillStyle = G.crate;
           ctx.fillRect(cx - 4 * ps, cy - 3 * ps, 8 * ps, 6 * ps);
           ctx.strokeRect(cx - 4 * ps, cy - 3 * ps, 8 * ps, 6 * ps);

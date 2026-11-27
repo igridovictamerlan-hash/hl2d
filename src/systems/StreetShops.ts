@@ -8,6 +8,9 @@ import { ITEMS, type GearId, type ItemId } from '../config/items';
 import { CLOTHES } from '../config/clothes';
 import { dressIn, tierRank, wearsClothes } from './Gear';
 import { ECONOMY } from '../config/economy';
+import { LEDGER } from '../config/ledger';
+import { COMMERCE } from '../config/commerce';
+import type { Wallet } from './Ledger';
 import { LOYALTY } from '../config/loyalty';
 import { ESCALATION } from '../config/escalation';
 import { adjustLoyalty, hasLoyalty } from './Loyalty';
@@ -40,6 +43,8 @@ export interface StreetShop {
   /** Продавец этой лавки и курьер, который несёт сюда коробку. */
   vendor: Character | null;
   supplier: Character | null;
+  /** Касса: выручка; раз в период сверх разменных — в фонд ТС (systems/Ledger). */
+  till: Wallet;
 }
 
 /**
@@ -141,6 +146,7 @@ export class StreetShops {
           })),
         vendor: null,
         supplier: null,
+        till: { money: LEDGER.till.float },
       });
     }
     for (const k of map.poisOf('kiosk')) {
@@ -154,9 +160,12 @@ export class StreetShops {
       const stock = ARBAT.stock[k.sub ?? ''] ?? [];
       this.shops.push({
         id: -1, sub: k.sub ?? '', name: names.get(k.sub ?? '') ?? 'Ларёк', kind: 'kiosk', front: f, look: { x: cx, y: cy }, vendorSpot: null, stock,
-        shelf: shelfOf(stock, S.kioskPerItem), perItem: S.kioskPerItem, cap: S.kioskPerItem * stock.length, rack: [], rackDir: { x: -dx, y: -dy }, displays: [], vendor: null, supplier: null,
+        shelf: shelfOf(stock, S.kioskPerItem), perItem: S.kioskPerItem, cap: S.kioskPerItem * stock.length, rack: [], rackDir: { x: -dx, y: -dy }, displays: [], vendor: null, supplier: null, till: { money: LEDGER.till.float },
       });
     }
+    // Кассы — счета города; выручка магазина ТС с прилавка (EconomySystem.buy) — в его кассу.
+    for (const s of this.shops) ctx.ledger.register(s.till, s.name, 'till');
+    ctx.economy.cwuTill = this.shops.find((s) => s.sub === 'cwu')?.till ?? null;
     // Места за столами столовой: вдоль длинных сторон стола через тайл-якорь (2 тайла).
     const c = map.poisOf('canteen')[0];
     this.canteen = c ? { x: c.x * ts, y: c.y * ts, w: c.w! * ts, h: c.h! * ts } : null;
@@ -245,7 +254,9 @@ export class StreetShops {
    * Куда нужнее всего коробка: лавка (ниже доли low, никто уже не несёт, и на складе есть что ей нужно) или
    * столовая (продукты), или null.
    */
-  supplyNeed(): SupplyTarget | null {
+  supplyNeed(load?: readonly Crate[]): SupplyTarget | null {
+    // Торговля (systems/Commerce): заказы по товару — кончается хлеб, везут хлеб.
+    if (this.ctx.commerce?.enabled) return this.ctx.commerce.need(load);
     const L = ARBAT.supply.low;
     const port = this.ctx.supply;
     let best: StreetShop | null = null;
@@ -267,11 +278,13 @@ export class StreetShops {
   boxFor(t: SupplyTarget): Crate[] {
     const S = ARBAT.supply;
     const port = this.ctx.supply;
+    const commerce = this.ctx.commerce?.enabled ? this.ctx.commerce : null;
     if (!('shop' in t)) {
       const need = Math.ceil((this.soupCap - this.soup) / ARBAT.soup.perProvision);
-      return [{ item: 'provisions', qty: Math.max(1, Math.min(S.perBox, need)) }];
+      return [{ item: 'provisions', qty: Math.max(1, Math.min(commerce ? COMMERCE.box.perBox : S.perBox, need)) }];
     }
     const s = t.shop;
+    if (commerce) return commerce.boxFor(s);
     const ids = s.stock.filter((id) => port.count(id) > 0).sort((a, b) => (s.shelf.get(a) ?? 0) - (s.shelf.get(b) ?? 0));
     const out: Crate[] = [];
     let left = S.perBox;
@@ -286,12 +299,17 @@ export class StreetShops {
   }
 
   /** Курьер ещё занят этой доставкой (жив и не бросил работу). */
+  supplierBusy(c: Character): boolean {
+    return this.busySupplier(c);
+  }
+
   private busySupplier(c: Character): boolean {
     return c.alive && (c.isPlayer || c.profession === 'courier');
   }
 
   /** Забронировать доставку за курьером. */
   claimSupply(c: Character, t: SupplyTarget): void {
+    if (this.ctx.commerce?.enabled && this.supplyOf(c) === null) this.ctx.commerce.ordered();
     if ('shop' in t) t.shop.supplier = c;
     else this.soupSupplier = c;
   }
@@ -321,12 +339,16 @@ export class StreetShops {
     const S = ARBAT.supply;
     const port = this.ctx.supply;
     c.carrying = false;
+    const commerce = this.ctx.commerce?.enabled ? this.ctx.commerce : null;
+    commerce?.beginDelivery();
     for (const cr of c.load) {
       let left = cr.qty;
       if ('shop' in t) {
         const s = t.shop;
         if (s.stock.includes(cr.item)) {
-          const put = Math.min(left, s.perItem - (s.shelf.get(cr.item) ?? 0));
+          let put = Math.min(left, s.perItem - (s.shelf.get(cr.item) ?? 0));
+          // Частная лавка платит фонду ТС оптом; что не по карману — обратно на склад.
+          if (commerce) put = commerce.accept(s, cr.item, put);
           s.shelf.set(cr.item, (s.shelf.get(cr.item) ?? 0) + put);
           left -= put;
         }
@@ -341,7 +363,8 @@ export class StreetShops {
     c.load = [];
     this.releaseSupply(c);
     this.stats.delivered++;
-    c.money += S.pay;
+    if (commerce && 'shop' in t) commerce.delivered();
+    this.ctx.ledger.fromCwu(c, S.pay, 'piece');
     this.ctx.economy.markWorked(c);
     adjustLoyalty(c, LOYALTY.points.cwuWork, 'работа ТС', this.ctx.bus);
     return true;
@@ -378,6 +401,16 @@ export class StreetShops {
     return near.length ? rng.pick(near) : null;
   }
 
+  /** Множитель цены товара в лавке (частник ставит свою цену — systems/Commerce; казённые и без торговли — ×1). */
+  mulOf(s: StreetShop, id: ItemId): number {
+    return this.ctx.commerce?.enabled ? this.ctx.commerce.mul(s, id) : 1;
+  }
+
+  /** Цена товара в лавке для c (скидка лоялиста, цена лавки; без надбавки «по знакомству»). */
+  priceAt(c: Character, s: StreetShop, id: ItemId): number | undefined {
+    return this.ctx.economy.shopPrice(c, id, this.mulOf(s, id));
+  }
+
   /** Почему в лавке не купить: закрыто, пусто — или null. */
   refusal(s: StreetShop): 'closed' | 'empty' | null {
     if (!this.open(s)) return 'closed';
@@ -400,15 +433,19 @@ export class StreetShops {
       return `${s.name}: продавец не хочет вас обслуживать.`;
     }
     const mul = rel?.enabled && v0 ? rel.priceMul(v0, c) : 1;
-    const err = this.ctx.economy.buy(c, id, mul);
+    const m0 = c.money;
+    const err = this.ctx.economy.buy(c, id, mul * this.mulOf(s, id), s.till, s.sub === 'cwu');
     if (err) return err;
     if (rel?.enabled && v0) rel.traded(v0, c, mul);
     s.shelf.set(id, (s.shelf.get(id) ?? 0) - 1);
     this.stats.purchases++;
-    // Продавцу — за продажу (как у прилавка магазина ТС; там economy.buy уже заплатил тому, кто рядом).
+    const commerce = this.ctx.commerce?.enabled ? this.ctx.commerce : null;
+    commerce?.sold(s, id, m0 - c.money);
+    // Продавцу — за продажу (как у прилавка магазина ТС; там economy.buy уже заплатил тому, кто рядом). Частный
+    // лавочник доли не берёт — выручка и так его (Commerce: прибыль раз в сутки).
     const v = s.vendor;
-    if (v && v.alive && s.vendorSpot && s.sub !== 'cwu') {
-      v.money += ECONOMY.cwuPay.sale;
+    if (v && v.alive && s.vendorSpot && s.sub !== 'cwu' && !(commerce && commerce.isPrivate(s))) {
+      this.ctx.ledger.pay(s.till, v, ECONOMY.cwuPay.sale, 'commission');
       this.ctx.economy.markWorked(v);
     }
     return null;
@@ -420,16 +457,15 @@ export class StreetShops {
    */
   npcBuy(c: Character, s: StreetShop, rng: Rng): ItemId | null {
     if (this.refusal(s)) return null;
-    const eco = this.ctx.economy;
     const hungry = c.hunger < ECONOMY.hunger.npcEatBelow + 30;
-    const afford = s.stock.filter((id) => (s.shelf.get(id) ?? 0) > 0 && (eco.shopPrice(c, id) ?? Infinity) <= c.money);
+    const afford = s.stock.filter((id) => (s.shelf.get(id) ?? 0) > 0 && (this.priceAt(c, s, id) ?? Infinity) <= c.money);
     const want = hungry ? afford.filter((id) => ITEMS[id].food) : afford;
     const list = want.length ? want : afford;
     if (!list.length) return null;
     const id = rng.pick(list);
     // Одежда: только своего достатка или дешевле и чтобы осталось на еду (CLOTHES.npc.reserve); купил — надел.
     const g = ITEMS[id].gear;
-    if (g?.cloth && (!wearsClothes(c) || ((g.cloth.hat === 'hood' || g.cloth.neck === 'mask') && !CLOTHES.npc.crooks[c.profession ?? '']) || tierRank(g.tier) > tierRank(c.clothes?.tier) || (eco.shopPrice(c, id) ?? Infinity) > c.money - CLOTHES.npc.reserve)) return null;
+    if (g?.cloth && (!wearsClothes(c) || ((g.cloth.hat === 'hood' || g.cloth.neck === 'mask') && !CLOTHES.npc.crooks[c.profession ?? '']) || tierRank(g.tier) > tierRank(c.clothes?.tier) || (this.priceAt(c, s, id) ?? Infinity) > c.money - CLOTHES.npc.reserve)) return null;
     if (this.buy(c, s, id) !== null) return null;
     if (g?.cloth && c.inventory.remove(id, 1)) {
       dressIn(c, id as GearId);

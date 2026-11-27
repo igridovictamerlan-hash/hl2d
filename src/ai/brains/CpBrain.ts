@@ -6,6 +6,10 @@ import { BARKS } from '../../config/barks';
 import { streetBark } from '../streetBark';
 import type { AiContext } from '../AiContext';
 import type { Character } from '../../entities/Character';
+import type { Want } from '../../systems/Needs';
+import { NEEDS } from '../../config/needs';
+import { BARRACKS } from '../../config/barracks';
+import type { StreetShop } from '../../systems/StreetShops';
 import { isTalking } from '../../entities/poses';
 import type { Cell } from '../../systems/LawSystem';
 import { Mover } from '../Mover';
@@ -89,7 +93,10 @@ export interface FormationSlot {
 }
 
 /** Состояния, из которых можно сразу перейти в бой. */
-const CAN_FIGHT = new Set(['patrol', 'patrol-again', 'post', 'guard', 'hunt', 'approach', 'chase', 'medic', 'heal', 'check', 'bodyguard', 'follow', 'duty', 'formation', 'scene', 'resupply', 'convoy']);
+const CAN_FIGHT = new Set(['patrol', 'patrol-again', 'post', 'guard', 'hunt', 'approach', 'chase', 'medic', 'heal', 'check', 'bodyguard', 'follow', 'duty', 'formation', 'scene', 'resupply', 'convoy', 'break', 'leave']);
+
+/** Обязанности, с которых стражник не отлучается в лавку (тюрьма, склад, охрана лиц, конвой, штаб). */
+const NO_BREAK = new Set(['jailer', 'warden', 'bodyguard', 'convoy', 'qm', 'epu', 'inspector', 'officer', 'instructor', 'swat', 'hospital']);
 
 /** Из этих состояний юнит возвращается на место преступления, если ещё не закончил там. */
 const SCENE_RESUME = new Set(['patrol', 'patrol-again', 'post', 'follow', 'duty', 'hunt']);
@@ -132,6 +139,16 @@ export class CpBrain implements Brain {
   intakeT = 0;
   intakeWait = 0;
   postLeft = 0;
+  /** По пути патруля — в лавку за куревом или едой (systems/Needs). */
+  errand: Want | null = null;
+  /** Перерыв с поста в лавку (systems/Needs): когда проверить снова и до какого времени идти. */
+  breakCheck = 0;
+  breakUntil = 0;
+  /** Увольнительная (systems/Barracks): когда проверить, в какую лавку, до какого времени, дошёл ли до прилавка. */
+  leaveCheck = 0;
+  leaveShop: StreetShop | null = null;
+  leaveUntil = 0;
+  leaveAt = false;
   postFacing = 0;
   lostTime = 0;
   repath = 0;
@@ -254,7 +271,7 @@ export class CpBrain implements Brain {
     this.gunner = new Gunner(ctx.rng);
     this.fsm = new StateMachine<CpBrain>(
       this,
-      [PATROL, PATROL_AGAIN, POST, GUARD, APPROACH, CHECK, CHASE, ESCORT, FIGHT, RETREAT, MEDIC, HEAL, HUNT, BODYGUARD, SCAN, FOLLOW, DUTY, FORMATION, SCENE, RESUPPLY, CONVOY, SWAT],
+      [PATROL, PATROL_AGAIN, POST, GUARD, APPROACH, CHECK, CHASE, ESCORT, FIGHT, RETREAT, MEDIC, HEAL, HUNT, BODYGUARD, SCAN, FOLLOW, DUTY, FORMATION, SCENE, RESUPPLY, CONVOY, SWAT, BREAK, LEAVE],
       this.idleState,
     );
     this.scan = ctx.rng.range(0, LAW.scanInterval);
@@ -852,6 +869,34 @@ export class CpBrain implements Brain {
       }
     }
     cur = this.fsm.current;
+    // Нужды (systems/Needs): стражник на городском посту отлучается в лавку рядом — за куревом, едой, перекусом на
+    // свои. Не на пограничном КПП, не в тюрьме и охране, не в бою; своя случайность Needs (общая не сдвигается).
+    if (ctx.needs?.enabled && ctx.law.now >= this.breakCheck && (cur === 'guard' || cur === 'post')) {
+      this.breakCheck = ctx.law.now + NEEDS.cp.breakEvery;
+      const calm = !this.gunner.target && !this.target && !this.formation && !this.scene && !this.rally && !this.raidPost && !this.medicStation;
+      if (calm && this.front < 0 && !(this.duty && NO_BREAK.has(this.duty)) && ctx.combat.now - self.lastFired > ARSENAL.kpp.calm) {
+        const w = ctx.needs.cpBreak(self);
+        if (w) {
+          this.errand = w;
+          this.fsm.change('break');
+        }
+      }
+    }
+    cur = this.fsm.current;
+    // Казарма (systems/Barracks): увольнительная — с поста в городе или на КПП днём, при зелёном коде, когда тихо, в
+    // лавку или кафе; потом назад. Своя случайность Barracks (общая не сдвигается).
+    if (ctx.barracks?.enabled && ctx.law.now >= this.leaveCheck && LEAVE_FROM.has(cur)) {
+      this.leaveCheck = ctx.law.now + BARRACKS.leave.check;
+      const calm = !this.gunner.target && !this.target && !this.formation && !this.scene && !this.rally && !this.raidPost && !this.medicStation;
+      if (calm && ctx.combat.now - self.lastFired > ARSENAL.kpp.calm) {
+        const s = ctx.barracks.grant(self, this.front);
+        if (s) {
+          this.leaveShop = s;
+          this.fsm.change('leave');
+        }
+      }
+    }
+    cur = this.fsm.current;
     if (WATCHING.has(cur)) {
       this.scan -= dt;
       if (this.scan <= 0) {
@@ -1124,6 +1169,16 @@ const PATROL: State<CpBrain> = {
   enter(b) {
     b.mover.speed = LAW.cpWalkSpeed;
     const { ctx, self } = b;
+    // Нужды: маршрут — через ларёк или лавку, если кончилось курево или хочется есть (своя случайность Needs).
+    b.errand = ctx.needs?.cpErrand(self) ?? null;
+    if (b.errand) {
+      const a = ctx.nav.nearestWalkable(b.errand.shop.front.x, b.errand.shop.front.y, 3);
+      if (a >= 0) {
+        b.mover.goTo(self, ctx, a);
+        return;
+      }
+      b.errand = null;
+    }
     // Чаще всего — к узкому месту (там ставят посты), иначе — случайная точка.
     let goal = -1;
     for (let k = 0; k < 12 && goal < 0; k++) {
@@ -1134,8 +1189,109 @@ const PATROL: State<CpBrain> = {
   },
   update(b) {
     const st = b.mover.status;
+    const e = b.errand;
+    if (e) {
+      // У прилавка: купить и дальше по маршруту.
+      if (st === 'arrived' || Math.hypot(e.shop.front.x - b.self.x, e.shop.front.y - b.self.y) < 20) {
+        b.mover.stop();
+        b.errand = null;
+        const got = b.ctx.needs?.shop(b.self, e.shop, e.item);
+        if (got && got.length && b.ctx.needs!.rng.chance(0.5)) b.self.say(b.ctx.needs!.rng.pick(NEEDS.lines.cpBuy), b.ctx.law.now, 2);
+        return 'patrol-again';
+      }
+      if (st === 'failed' || st === 'idle') {
+        b.errand = null;
+        return 'patrol-again';
+      }
+      return;
+    }
     if (st === 'arrived') return b.ctx.rng.chance(LAW.postChance) ? 'post' : 'patrol-again';
     if (st === 'failed' || st === 'idle') return 'patrol-again';
+  },
+  exit(b) {
+    b.errand = null;
+  },
+};
+
+/**
+ * Перерыв с поста (systems/Needs): к прилавку лавки или окошку ларька рядом, купить нужное и назад к обязанностям
+ * (idleState — на пост). Не дошёл за NEEDS.cp.giveUp с или пути нет (заперто, затор) — назад ни с чем.
+ */
+const BREAK: State<CpBrain> = {
+  name: 'break',
+  enter(b) {
+    b.mover.speed = LAW.cpWalkSpeed;
+    b.breakUntil = b.ctx.law.now + NEEDS.cp.giveUp;
+    const e = b.errand;
+    const a = e ? b.ctx.nav.nearestWalkable(e.shop.front.x, e.shop.front.y, 3) : -1;
+    if (a >= 0) b.mover.goTo(b.self, b.ctx, a);
+    else b.errand = null;
+  },
+  update(b) {
+    const e = b.errand;
+    if (!e || b.ctx.law.now > b.breakUntil) return b.idleState;
+    const st = b.mover.status;
+    if (st === 'arrived' || Math.hypot(e.shop.front.x - b.self.x, e.shop.front.y - b.self.y) < 20) {
+      b.mover.stop();
+      const got = b.ctx.needs?.shop(b.self, e.shop, e.item);
+      if (got && got.length && b.ctx.needs!.rng.chance(0.5)) b.self.say(b.ctx.needs!.rng.pick(NEEDS.lines.cpBuy), b.ctx.law.now, 2);
+      return b.idleState;
+    }
+    // Без повторных поисков пути каждый тик: не вышло — назад на пост.
+    if (st === 'failed' || st === 'idle') return b.idleState;
+  },
+  exit(b) {
+    b.errand = null;
+  },
+};
+
+/** Из каких состояний отпускают в увольнительную (должность проверяет Barracks.grant). */
+const LEAVE_FROM = new Set(['guard', 'post', 'duty', 'medic', 'patrol']);
+
+/**
+ * Увольнительная (systems/Barracks): к прилавку лавки или кафе, купить (Barracks.spend: перекусить, газета, курево),
+ * постоять у прилавка BARRACKS.leave.linger с — и назад к обязанностям (idleState). Тревога, жёлтый код, вечер, не
+ * дошёл за giveUp с, нет пути — назад сразу.
+ */
+const LEAVE: State<CpBrain> = {
+  name: 'leave',
+  enter(b) {
+    b.mover.speed = LAW.cpWalkSpeed;
+    b.leaveUntil = b.ctx.law.now + BARRACKS.leave.giveUp;
+    b.leaveAt = false;
+    const s = b.leaveShop;
+    const a = s ? b.ctx.nav.nearestWalkable(s.front.x, s.front.y, 3) : -1;
+    if (a >= 0) b.mover.goTo(b.self, b.ctx, a);
+    else b.leaveShop = null;
+  },
+  update(b) {
+    const s = b.leaveShop;
+    const R = b.ctx.barracks;
+    const now = b.ctx.law.now;
+    if (!s || !R || !R.calm() || now > b.leaveUntil) return b.idleState;
+    if (b.leaveAt) {
+      faceTowards(b.self, s.front.x, s.front.y, 1 / 60);
+      return;
+    }
+    const st = b.mover.status;
+    if (st === 'arrived' || Math.hypot(s.front.x - b.self.x, s.front.y - b.self.y) < 20) {
+      b.mover.stop();
+      const got = R.spend(b.self, s);
+      if (got.length && R.rng.chance(0.5)) b.self.say(R.rng.pick(BARRACKS.lines.shop), now, 2);
+      b.leaveAt = true;
+      const L = BARRACKS.leave.linger;
+      b.leaveUntil = now + R.rng.range(L[0], L[1]);
+      return;
+    }
+    if (st === 'failed' || st === 'idle') return b.idleState;
+  },
+  exit(b) {
+    const R = b.ctx.barracks;
+    // Ушёл раньше срока (тревога, вечер, не дошёл) — прервано; отстоял у прилавка — вернулся.
+    R?.back(b.self, !(b.leaveAt && b.ctx.law.now > b.leaveUntil));
+    if (b.leaveAt && R && R.rng.chance(0.3)) b.self.say(R.rng.pick(BARRACKS.lines.back), b.ctx.law.now, 2);
+    b.leaveShop = null;
+    b.leaveAt = false;
   },
 };
 

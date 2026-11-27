@@ -115,6 +115,11 @@ export class OrgPanel {
         ${tile(s.reserve, 'в резерве академии')}
         ${tile(s.cadets, 'курсантов')}
         ${tile(s.lost, 'должностей освобождено (погибли, переведены)')}
+      </div>
+      <div class="org-sub">Казна Протектората</div>
+      <div class="org-tiles">
+        ${tile(s.treasury, `токенов · норма ${s.treasuryNorm}`, s.treasury < s.treasuryNorm / 3)}
+        ${tile(s.blockade ? 'нет' : 'идут', s.blockade ? 'дотации: река перекрыта — жалованье из остатка' : 'дотации Державы', s.blockade)}
       </div>`;
   }
 

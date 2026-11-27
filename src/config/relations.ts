@@ -36,7 +36,8 @@ export type MemKind =
 export type ThoughtKind =
   | 'chatFriend' | 'chat' | 'greeted' | 'argued' | 'insulted' | 'beaten' | 'robbed' | 'shotAt'
   | 'sawFight' | 'sawDeath' | 'friendDied' | 'kinDied' | 'friendHurt' | 'friendArrested'
-  | 'arrested' | 'fined' | 'helped' | 'gift' | 'shared' | 'comforted' | 'reconciled' | 'ration' | 'rested' | 'rebuffed';
+  | 'arrested' | 'fined' | 'helped' | 'gift' | 'shared' | 'comforted' | 'reconciled' | 'ration' | 'rested' | 'rebuffed'
+  | 'craving' | 'rentDebt';
 
 export interface EventDef {
   /** Как меняется мнение пострадавшего/адресата о виновнике (отрицательное — хуже). */
@@ -220,6 +221,9 @@ export const RELATIONS = {
     ration: { v: 2, time: 300, stack: 1, text: 'паёк получен' },
     rested: { v: 6, time: 600, stack: 1, text: 'хороший сон дома' },
     rebuffed: { v: -4, time: 120, stack: 2, text: 'грубость в ответ' },
+    // Нужды (systems/Needs): курильщик без курева, долг за жильё.
+    craving: { v: -6, time: 180, stack: 1, text: 'без курева' },
+    rentDebt: { v: -12, time: 1080, stack: 1, text: 'долг за жильё' },
   } as Record<ThoughtKind, { v: number; time: number; stack: number; text: string }>,
 
   /** Настроение −100..100: база от характера + потребности + мысли. Подписи — по порогам (от худшего). */

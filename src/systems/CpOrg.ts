@@ -32,6 +32,10 @@ export interface OrgSummary {
   reserve: number;
   cadets: number;
   lost: number;
+  /** Казна Протектората: на счету и норма запаса; река перекрыта — дотаций нет (systems/Ledger). */
+  treasury: number;
+  treasuryNorm: number;
+  blockade: boolean;
 }
 
 /** Преступление в списке: оцепление, вызов по рации или уголовное дело. */
@@ -112,6 +116,9 @@ export function orgSummary(ctx: AiContext): OrgSummary {
     reserve: S.reserve.length,
     cadets,
     lost: S.stats.vacated,
+    treasury: Math.round(ctx.ledger.treasury.money),
+    treasuryNorm: ctx.ledger.treasuryNorm,
+    blockade: ctx.ledger.blocked(),
   };
 }
 
