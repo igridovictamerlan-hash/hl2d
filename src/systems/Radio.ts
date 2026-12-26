@@ -3,6 +3,7 @@ import type { AiContext } from '../ai/AiContext';
 import type { Character } from '../entities/Character';
 import { CpBrain } from '../ai/brains/CpBrain';
 import { RADIO, type IncidentKind } from '../config/radio';
+import { PURSUIT } from '../config/pursuit';
 import { FACTIONS } from '../config/factions';
 import { WEAPONS } from '../config/items';
 import { isFemaleName } from '../config/names';
@@ -20,6 +21,8 @@ export interface RadioCall {
   until: number;
   urgent: boolean;
   prio: number;
+  /** Мирное дело (обыск у скупщика): боя там нет, ждать спецназ поодаль не нужно. */
+  calm?: boolean;
 }
 
 /** Происшествие в эфире: от доклада до отбоя. */
@@ -168,6 +171,11 @@ export class Radio {
     return this.queue.length;
   }
 
+  /** Новый персонаж (LawSystem.newPerson): прежние вызовы — не о нём. */
+  forget(c: Character): void {
+    for (const i of this.incidents) if (i.suspect === c) i.suspect = null;
+  }
+
   /** Открытые происшествия. */
   get open(): Incident[] {
     return this.incidents.filter((i) => !i.closed);
@@ -189,6 +197,8 @@ export class Radio {
   report(kind: IncidentKind, x: number, y: number, o: ReportOpts = {}): Incident | null {
     const { ctx } = this;
     if (!this.enabled || !this.onNet(x, y) || ctx.war?.code === 'red') return null;
+    // Горячие точки участков (systems/Beats): патрули потом чаще заходят туда.
+    ctx.beats?.incident(kind, x, y);
     const def = RADIO.kinds[kind];
     const now = this.now;
     const reporter = o.reporter && o.reporter.alive && !o.reporter.downed && FACTIONS[o.reporter.faction].authority ? o.reporter : null;
@@ -334,10 +344,29 @@ export class Radio {
       if (d <= RADIO.incident.seek) cands.push({ c, d });
     }
     cands.sort((a, b) => a.d - b.d);
-    return cands.slice(0, n).map((e) => e.c);
+    const out = cands.slice(0, n).map((e) => e.c);
+    // Бьют наших, а свободных не хватает — снимают ближних с постов района (systems/Headquarters).
+    if (out.length < n && RADIO.underFire.includes(inc.kind)) out.push(...this.ctx.hq.lend(inc.x, inc.y, n - out.length));
+    return out;
   }
 
   /** Дать юниту вызов (с прежнего вызова — снять). */
+  /**
+   * Код 7 (systems/CodeSeven): сюда уже бегут все свободные — вписать их в открытое происшествие рядом (бегом), рация
+   * ведёт их как своих. false — происшествия рядом нет.
+   */
+  adopt(units: readonly Character[], x: number, y: number): boolean {
+    if (!this.enabled) return false;
+    const inc = this.nearOpen(x, y);
+    if (!inc) return false;
+    for (const u of units) {
+      if (inc.responders.includes(u) || !(u.brain instanceof CpBrain)) continue;
+      this.assign(u, inc, true);
+      inc.responders.push(u);
+    }
+    return true;
+  }
+
   private assign(u: Character, inc: Incident, urgent: boolean): void {
     const b = u.brain as CpBrain;
     if (b.call && b.call.id !== inc.id) {
@@ -535,10 +564,19 @@ export class Radio {
   private trackFugitive(inc: Incident): void {
     const s = inc.suspect;
     if (!s || !s.alive || s.law.phase !== 'fleeing') return;
-    const sp = Math.hypot(s.vx, s.vy);
-    const k = sp > 1 ? RADIO.chase.ahead / sp : 0;
-    inc.x = s.x + s.vx * k * 0.5;
-    inc.y = s.y + s.vy * k * 0.5;
+    // Погоня по-настоящему (Pursuit): перехват — по последнему докладу сети ВС, а не по настоящему месту беглеца.
+    const P = this.ctx.pursuit;
+    if (P?.enabled) {
+      const p = P.interceptPoint(s);
+      if (!p) return;
+      inc.x = p.x;
+      inc.y = p.y;
+    } else {
+      const sp = Math.hypot(s.vx, s.vy);
+      const k = sp > 1 ? RADIO.chase.ahead / sp : 0;
+      inc.x = s.x + s.vx * k * 0.5;
+      inc.y = s.y + s.vy * k * 0.5;
+    }
     for (const c of inc.responders) {
       const call = Radio.callOf(c);
       if (call && call.id === inc.id) {
@@ -657,6 +695,19 @@ export class Radio {
     } else nad(F.otaOut);
   }
 
+  /**
+   * Приказ штаба (systems/Headquarters) на всю сеть. Важный (prio от RADIO.order) — вперёд мелочи, которая ждёт эфира: пока идёт бой,
+   * очередь длинная, и приказ закрыть район иначе залежался бы и выпал.
+   */
+  order(text: string, prio: number): void {
+    this.announce(text, prio);
+    if (!this.enabled || prio < RADIO.order) return;
+    const m = this.queue.pop();
+    if (!m) return;
+    const k = this.queue.findIndex((q) => q.prio < prio);
+    this.queue.splice(k < 0 ? this.queue.length : k, 0, m);
+  }
+
   /** Объявление Надзора на всю сеть (режим квартала, серия): строка в эфир и в журнал. */
   announce(text: string, prio: number): void {
     if (!this.enabled) {
@@ -761,7 +812,7 @@ export class Radio {
       vars.front = f ? frontName(f) : 'КПП';
       lines = f && this.ctx.war.active(f) ? S.frontHot : S.front;
     } else if (cur === 'fight') lines = S.fight;
-    else if (cur === 'chase') lines = S.chase;
+    else if (cur === 'chase' || cur === 'pursue') lines = S.chase;
     else if (cur === 'escort') lines = S.escort;
     else if (cur === 'check' || cur === 'approach') lines = S.check;
     else if (cur === 'scene' || cur === 'scan') lines = S.scene;
@@ -892,7 +943,9 @@ export class Radio {
     const near = !!p && (m.from ? Math.hypot(m.from.x - p.x, m.from.y - p.y) < RADIO.hear : !!this.listener(p.x, p.y));
     if (m.log || cpPlayer || near) {
       const who = m.from ? m.from.name : 'Надзор';
-      ctx.law.log(text.includes(who) ? text : `${who}: ${text}`, 'radio');
+      const signed = text.includes(who) || (!m.from && RADIO.signed.some((w) => text.startsWith(w)));
+      // Рядом рация юнита (или он сам) — игрок слышит эфир и без своей.
+      ctx.law.log(signed ? text : `${who}: ${text}`, 'radio', near ? { you: true } : {});
     }
     return true;
   }
@@ -951,17 +1004,48 @@ export class Radio {
     return s;
   }
 
+  /** Что о человеке известно эфиру: при погоне по-настоящему (Pursuit) — последний доклад сети ВС, иначе — он сам. */
+  private known(c: Character): { x: number; y: number; vx: number; vy: number } {
+    return (this.ctx.pursuit?.enabled && this.ctx.memory?.intelOf(c)) || c;
+  }
+
   /** Куда бежит: сторона света по скорости. */
-  private dirOf(c: Character | null): string {
+  private dirOf(c0: Character | null): string {
+    const c = c0 ? this.known(c0) : null;
     if (!c || Math.hypot(c.vx, c.vy) < 10) return 'дворами';
     const a = Math.atan2(c.vy, c.vx);
     const k = ((Math.round(a / (Math.PI / 4)) % 8) + 8) % 8;
     return RADIO.dirs[k];
   }
 
+  /** Погоня (Pursuit): юнит подхватил беглеца или снова его видит — в эфир с местом и направлением по сведениям. */
+  pursuitLine(unit: Character, t: Character, kind: 'assist' | 'sighted'): void {
+    if (!this.enabled || unit.isPlayer || !unit.alive || this.ctx.war?.code === 'red') return;
+    const k = this.known(t);
+    if (!this.onNet(k.x, k.y)) return;
+    const inc = this.incidents.find((i) => !i.closed && i.kind === 'fugitive' && i.suspect === t);
+    const vars = { ...this.vars(inc ?? this.pseudo(t, k.x, k.y), unit), where: whereOf(this.ctx.map.zoneAtWorld(k.x, k.y)), dir: this.dirOf(t) };
+    this.say(unit, this.pick(PURSUIT.radio[kind]), vars, 2, true, RADIO.reportDelay);
+    if (inc) inc.signal = this.now;
+  }
+
+  /**
+   * Поиск (systems/Search): Надзор открыл поиск, перекрытие, отбой (unit = null) или юнит докладывает (свидетель видел).
+   * desc — приметы вместо описания человека; dir — направление словами.
+   */
+  searchNews(tpl: string, at: { x: number; y: number }, suspect: Character | null, desc: string | null, units: Character[], unit: Character | null, dir?: string): void {
+    if (!this.enabled || this.ctx.war?.code === 'red' || !this.onNet(at.x, at.y)) return;
+    const vars: Record<string, string | number> = { ...this.vars(this.pseudo(suspect, at.x, at.y), unit, units) };
+    if (desc) vars.suspect = desc;
+    if (dir) vars.dir = dir;
+    if (unit) this.say(unit, tpl, vars, 2, true, RADIO.reportDelay);
+    else this.nadzor(tpl, vars, units, at, 2, true, RADIO.reply);
+  }
+
   /** Где перехватить: место впереди беглеца. */
-  private aheadOf(c: Character | null, fallback: string): string {
-    if (!c) return fallback;
+  private aheadOf(c0: Character | null, fallback: string): string {
+    if (!c0) return fallback;
+    const c = this.known(c0);
     const sp = Math.hypot(c.vx, c.vy);
     if (sp < 10) return fallback;
     const x = c.x + (c.vx / sp) * RADIO.chase.ahead;

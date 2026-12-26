@@ -20,13 +20,13 @@ const easeOut = (k: number): number => 1 - (1 - k) * (1 - k);
 const easeInOut = (k: number): number => (k < 0.5 ? 2 * k * k : 1 - 2 * (1 - k) * (1 - k));
 
 /** Где сейчас рука/оружие в ударе: замах → взмах за trail.sweep с → возврат за отход. */
-function attackPhase(c: Character, now: number): Phase | null {
+export function attackPhase(c: Character, now: number): Phase | null {
   const a = c.melee.attack;
   if (!a || a.broken || now >= a.end || now < a.start) return null;
   const s = a.strike;
   const sweep = MELEE_LOOK.trail.sweep;
   if (now < a.at) {
-    const k = easeOut(Math.min(1, (now - a.start) / Math.max(0.01, s.windup)));
+    const k = easeOut(Math.min(1, (now - a.start) / Math.max(0.01, a.at - a.start)));
     phase.u = -k;
     phase.e = s.motion === 'thrust' ? -k : -0.4 * k;
   } else if (now < a.at + sweep) {
@@ -58,7 +58,8 @@ const swing: MeleeSwing = { dAng: 0, dExt: 0 };
 export function meleeSwing(c: Character, now: number): MeleeSwing | null {
   const W = MELEE_LOOK.weapon;
   const p = attackPhase(c, now);
-  if (p) {
+  // Пинок с оружием в руке — оружие на месте.
+  if (p && !c.melee.attack!.strike.limb) {
     const s = c.melee.attack!.strike;
     swing.dAng = s.motion === 'slash' ? s.side * p.u * (p.u < 0 ? W.windupAng : W.swingAng) * DEG : 0;
     swing.dExt = (p.e < 0 ? p.e * W.pull : p.e * W.ext) * PAWN.scale;
@@ -82,11 +83,13 @@ export function fistsShown(c: Character, now: number): boolean {
  * Кулаки (px мира от центра пешки, y — с высотой): out[0..1] — левый, out[2..3] — правый. В стойке — у
  * груди, в блоке — у лица; бьющая рука — выпадом (джеб, прямой) или дугой сбоку (хук).
  */
-export function fistPositions(c: Character, now: number, out: Float32Array): void {
+export function fistPositions(c: Character, now: number, out: Float32Array, pixel = false): void {
   const F = MELEE_LOOK.fists;
   const g = guardAmount(c, now);
-  const p = attackPhase(c, now);
+  let p = attackPhase(c, now);
   const s = p ? c.melee.attack!.strike : null;
+  // Ногой, коленом, лбом — руки в стойке.
+  if (s && (s.limb === 'kick' || s.limb === 'knee' || s.limb === 'head')) p = null;
   const k = PAWN.scale;
   for (let i = 0; i < 2; i++) {
     const hand = i === 0 ? -1 : 1;
@@ -95,32 +98,40 @@ export function fistPositions(c: Character, now: number, out: Float32Array): voi
     const side = F.side + (F.guardSide - F.side) * g;
     let dist = Math.hypot(fwd, side);
     let phi = hand * Math.atan2(side, fwd);
-    let y = F.y + (F.guardY - F.y) * g;
-    if (p && s && s.hand === hand) {
+    const y0 = pixel ? F.raise : F.y;
+    let y = y0 + (F.guardY - y0) * g;
+    // Передняя рука (левая) чуть дальше и выше.
+    if (pixel) dist += F.ahead * (hand < 0 ? 2 : 1) * (1 - g * 0.5);
+    if (p && s && (s.both || s.hand === hand)) {
       if (s.motion === 'thrust') {
-        dist += p.e < 0 ? p.e * F.pull : p.e * F.ext;
+        dist += p.e < 0 ? p.e * F.pull : p.e * F.ext * (s.ext ?? (s.rise ? 0.7 : 1));
         phi *= 1 - Math.max(0, p.e) * 0.85;
         y += (F.guardY * 0.35 - y) * Math.max(0, p.e);
+        // Апперкот: из-под пояса вверх, к подбородку.
+        if (s.rise) y += p.e < 0 ? -p.e * F.riseLow : -p.e * F.riseUp;
       } else {
         // Хук: от бока (замах) поперёк перед собой.
         const t = (p.u + 1) / 2;
         phi = hand * (82 - 97 * t) * DEG;
-        dist = Math.hypot(F.fwd, F.hookSide) * (0.85 + 0.15 * t) + Math.max(0, p.e) * F.ext * 0.55 - Math.max(0, -p.u) * F.pull * 0.4;
+        dist = Math.hypot(F.fwd, F.hookSide) * (0.85 + 0.15 * t) + Math.max(0, p.e) * F.ext * 0.55 * (s.ext ?? 1) - Math.max(0, -p.u) * F.pull * 0.4;
         y += (F.guardY * 0.45 - y) * Math.max(0, p.e);
       }
     }
     const a = c.facing + phi;
     out[i * 2] = Math.cos(a) * dist * k;
-    out[i * 2 + 1] = Math.sin(a) * dist * k + y * k;
+    out[i * 2 + 1] = Math.sin(a) * dist * k * (pixel ? F.flat : 1) + y * k;
   }
 }
 
 const fists = new Float32Array(4);
 
 /** Кулаки пешки: ox, oy — экранный центр пешки, s — масштаб вида, hand — цвет (перчатки или кожа). */
-export function drawFists(ctx: CanvasRenderingContext2D, c: Character, ox: number, oy: number, s: number, now: number, hand: string): void {
-  fistPositions(c, now, fists);
+export function drawFists(ctx: CanvasRenderingContext2D, c: Character, ox: number, oy: number, s: number, now: number, hand: string, pixel = false): void {
+  fistPositions(c, now, fists, pixel);
   const r = MELEE_LOOK.fists.r * PAWN.scale * s;
+  // Удар на зрителя: кулак крупнее.
+  const p = pixel && Math.sin(c.facing) > 0.5 ? attackPhase(c, now) : null;
+  const near = p && p.e > 0.35 ? (c.melee.attack!.strike.hand < 0 ? 0 : 1) : -1;
   ctx.fillStyle = hand;
   ctx.strokeStyle = WEAPON_POSE.outline;
   ctx.lineWidth = Math.max(1, WEAPON_POSE.outlineWidth * PAWN.scale * s * 0.9);
@@ -128,8 +139,9 @@ export function drawFists(ctx: CanvasRenderingContext2D, c: Character, ox: numbe
   for (let i = 0; i < 2; i++) {
     const x = ox + fists[i * 2] * s;
     const y = oy + fists[i * 2 + 1] * s;
-    ctx.moveTo(x + r, y);
-    ctx.arc(x, y, r, 0, Math.PI * 2);
+    const q = i === near ? r * MELEE_LOOK.fists.near : r;
+    ctx.moveTo(x + q, y);
+    ctx.arc(x, y, q, 0, Math.PI * 2);
   }
   ctx.fill();
   ctx.stroke();

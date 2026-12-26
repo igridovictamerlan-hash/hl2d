@@ -1,9 +1,11 @@
+import { WAR } from '../src/config/war';
 import { ROSTER } from '../src/config/roster';
 import { PRISON } from '../src/config/prison';
 import { ACADEMY } from '../src/config/academy';
 import { ARSENAL } from '../src/config/arsenal';
 import { AI } from '../src/config/ai';
 import { LAW } from '../src/config/law';
+import { CHARACTER } from '../src/config/entities';
 import { describe, expect, test } from 'vitest';
 import { makeSim } from './simHarness';
 import { createCharacter } from '../src/entities/factory';
@@ -43,7 +45,7 @@ function run(sim: ReturnType<typeof makeSim>, seconds: number, until?: () => boo
 }
 
 describe('видимость и двери', () => {
-  const sim = makeSim(12345);
+  const sim = makeSim(12347);
   const { map, doors, entities, nav } = sim;
 
   test('стены перекрывают обзор, открытая дверь — нет, закрытая — да', () => {
@@ -82,7 +84,7 @@ describe('видимость и двери', () => {
 
 describe('ВС: проверка, арест, КПЗ', () => {
   test('проверка CID разыскиваемого → арест → конвой → камера → отпущен после срока', { timeout: 60_000 }, () => {
-    const sim = makeSim(12345);
+    const sim = makeSim(12347);
     const { entities, ctx, law, nav } = sim;
     const [a, b] = pairInSight(sim, 40);
     const cp = createCharacter(entities, ctx.rng, 'cp', nav.worldX(a), nav.worldY(a));
@@ -112,7 +114,7 @@ describe('ВС: проверка, арест, КПЗ', () => {
   });
 
   test('розыск по статьям: тяжесть, опознание в лицо по степени, срок ориентировки, беглый — бессрочно', { timeout: 60_000 }, () => {
-    const sim = makeSim(12345);
+    const sim = makeSim(12347);
     const { entities, ctx, law, nav } = sim;
     const C = LAW.wanted.charges;
     const [a, b] = pairInSight(sim, 80);
@@ -166,7 +168,7 @@ describe('ВС: проверка, арест, КПЗ', () => {
   });
 
   test('срок заключения по статье: мелкое — КПЗ, тяжкое — тюрьма на срок (не навсегда), повинная — вдвое меньше', { timeout: 60_000 }, () => {
-    const sim = makeSim(12345);
+    const sim = makeSim(12347);
     const { entities, ctx, law } = sim;
     const C = LAW.wanted.charges;
     const term = (c: Character, prison: boolean) => (law as unknown as { jailTerm(c: Character, p: boolean): number }).jailTerm(c, prison);
@@ -190,7 +192,7 @@ describe('ВС: проверка, арест, КПЗ', () => {
   });
 
   test('прохожий узнаёт разыскиваемого по тяжкой статье и зовёт ВС; по мелкой — нет', { timeout: 60_000 }, () => {
-    const sim = makeSim(12345);
+    const sim = makeSim(12347);
     const { entities, ctx, law, nav } = sim;
     sim.war.command.paused = true;
     sim.insurgency.paused = true;
@@ -232,7 +234,7 @@ describe('ВС: проверка, арест, КПЗ', () => {
   });
 
   test('беглец: ВС гонится и либо задерживает, либо объявляет в розыск', { timeout: 60_000 }, () => {
-    const sim = makeSim(12345);
+    const sim = makeSim(12347);
     const { entities, ctx, law, nav } = sim;
     const [a, b] = pairInSight(sim, 96);
     const cp = createCharacter(entities, ctx.rng, 'cp', nav.worldX(a), nav.worldY(a));
@@ -250,23 +252,44 @@ describe('ВС: проверка, арест, КПЗ', () => {
   });
 
   test('игрок, которому приказали стоять, но он ушёл, — «в бегах»', () => {
-    const sim = makeSim(12345);
+    const sim = makeSim(12347);
     const { entities, ctx, law, nav } = sim;
     const [a, b] = pairInSight(sim, 60);
     const cp = createCharacter(entities, ctx.rng, 'cp', nav.worldX(a), nav.worldY(a));
     const p = createCharacter(entities, ctx.rng, 'citizen', nav.worldX(b), nav.worldY(b), true);
     law.order(cp, p, 'running');
     expect(p.law.phase).toBe('ordered');
-    law.update(1, p);
+    law.update(LAW.complyGrace + 0.1, p);
     p.x += 60;
     law.update(0.1, p);
     expect(p.law.phase).toBe('fleeing');
+  });
+
+  test('приказ на бегу: остановился за complyGrace — не побег, бежит дальше — побег', () => {
+    const go = (react: number): string => {
+      const sim = makeSim(12347);
+      const { entities, ctx, law, nav } = sim;
+      const [a, b] = pairInSight(sim, 60);
+      const cp = createCharacter(entities, ctx.rng, 'cp', nav.worldX(a), nav.worldY(a));
+      const p = createCharacter(entities, ctx.rng, 'citizen', nav.worldX(b), nav.worldY(b), true);
+      law.order(cp, p, 'running');
+      expect(sim.log.at(-1)).toContain('Бег запрещён');
+      const dt = 1 / 60;
+      for (let t = 0; t < 4; t += dt) {
+        if (t < react) p.x += CHARACTER.runSpeed * dt;
+        law.update(dt, p);
+      }
+      return p.law.phase;
+    };
+    expect(go(0.4)).toBe('ordered');
+    expect(go(1.5)).toBe('ordered');
+    expect(go(3)).toBe('fleeing');
   });
 });
 
 describe('живой город со всеми фракциями', () => {
   test('3 минуты: проверки и задержания идут, никто не зависает', { timeout: 120_000 }, () => {
-    const sim = makeSim(12345);
+    const sim = makeSim(12347);
     spawnPopulation(sim.ctx, 20);
     const count = (f: string) => sim.entities.list.filter((c) => c.faction === f).length;
     // 20 граждан + барыга + бойцы и авторитеты банд.
@@ -275,7 +298,7 @@ describe('живой город со всеми фракциями', () => {
     expect(count('citizen')).toBe(21 + gangsters);
     // Силовой блок города (ROSTER.cp) + на каждом из двух КПП 5 спецназовцев SU.03 (2 во внешней
     // точке, 3 во внутренней), 2 RCT.PCU в проходной и медик SU.02; склад — кладовщик, охрана и экипаж конвоя;
-    // тюрьма — охрана и начальник.
+    // тюрьма — охрана и начальник; гарнизоны дворов КПП сверх постов (WAR.battle.garrison).
     const C = ROSTER.cp;
     const city = C.nexusPosts + C.publicPosts + C.squads * (1 + C.squadFollowers) + C.investigators + C.technicians + C.officers + C.inspectors + C.guards + C.epu;
     const depot = sim.arsenal.present ? 1 + ARSENAL.guards + ARSENAL.convoy.crew : 0;
@@ -285,11 +308,11 @@ describe('живой город со всеми фракциями', () => {
     const academy = sim.academy.present ? ACADEMY.vakhta + ACADEMY.instructors : 0;
     // Блок-посты стены Верхнего города (RCT и дежурные SU.03) и ворота ГЭС — по человеку на место.
     const border = sim.map.poisOf('border_post').length + sim.map.poisOf('border_duty').length + sim.map.poisOf('ges_post').length;
-    expect(count('cp')).toBe(city + 2 * (5 + 2 + 1) + depot + prison + academy + border);
+    expect(count('cp')).toBe(city + 2 * (5 + 2 + 1 + WAR.battle.garrison[0] + WAR.battle.garrison[1]) + depot + prison + academy + border);
     const divisions = new Set(sim.entities.list.filter((c) => c.faction === 'cp').map((c) => c.division));
     for (const d of ['pcu', 'su', 'cmd']) expect(divisions.has(d as never)).toBe(true);
     // Армия в лагере + HYDRA + подпольщики и спецагент в схроне.
-    const army = [...ROSTER.army, ...ROSTER.hydra].reduce((n, [, k]) => n + k, 0);
+    const army = [...ROSTER.army, ...ROSTER.armyExtra, ...ROSTER.hydra].reduce((n, [, k]) => n + k, 0);
     expect(count('rebel')).toBe(AI.population.rebels + ROSTER.partisans + ROSTER.agents + army);
     expect(count('admin')).toBe(1);
     // «Застрял»: одна и та же фаза процедуры (приказ, проверка, заведение) дольше 60 с, конвой — дольше 120 с (большая карта:

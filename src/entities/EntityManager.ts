@@ -10,12 +10,18 @@ export class EntityManager {
   /** Появился и убран из мира (systems/Ledger: его токены пришли в город и ушли из него). */
   onAdd: ((c: Character) => void) | null = null;
   onRemove: ((c: Character) => void) | null = null;
+  /** Тело по рисунку (часть мира footprint, CHARACTER.footprint): круг и сдвиг для стен — каждому появившемуся. */
+  body: { readonly radius: number; readonly wallDy: number } | null = null;
 
   allocId(): number {
     return this.nextId++;
   }
 
   add(c: Character): Character {
+    if (this.body) {
+      c.bodyRadius = this.body.radius;
+      c.wallDy = this.body.wallDy;
+    }
     this.list.push(c);
     this.byIdMap.set(c.id, c);
     // Сразу в хэш: иначе появившегося (подкрепление, новый отряд) до следующего шага физики не видно.
@@ -51,8 +57,11 @@ export class EntityManager {
   }
 
   rebuildHash(): void {
-    this.hash.clear();
-    for (const c of this.list) if (c.alive) this.hash.insert(c);
+    const hash = this.hash;
+    hash.reset();
+    const list = this.list;
+    for (let i = 0; i < list.length; i++) if (list[i].alive) hash.insert(list[i]);
+    hash.seal();
   }
 
   /** Персонажи в радиусе r от точки (точная проверка расстояния до центра). */

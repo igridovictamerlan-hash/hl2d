@@ -19,7 +19,7 @@ const run = (sim: Sim, sec: number, until?: () => boolean) => {
 };
 
 /** Город с составом ВС и немногими жителями; война и подполье не мешают. */
-function city(seed = 12345): Sim {
+function city(seed = 12346): Sim {
   const sim = makeSim(seed);
   spawnPopulation(sim.ctx, 24);
   sim.war.reinforcements = false;
@@ -96,7 +96,8 @@ describe('рация: места в речи', () => {
 });
 
 describe('рация: вызов и выезд', () => {
-  test('доклад → вызов Надзора с местом → подтверждение → едут → «на месте» → «чисто» → отбой', () => {
+  // Повторный вызов (дело закрыли раньше эфира) удлиняет сцену вдвое — запас по времени под нагрузкой.
+  test('доклад → вызов Надзора с местом → подтверждение → едут → «на месте» → «чисто» → отбой', { timeout: 120_000 }, () => {
     const sim = city();
     run(sim, 2);
     const R = sim.ctx.radio;

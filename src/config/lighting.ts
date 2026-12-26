@@ -68,11 +68,25 @@ export const LIGHTING = {
    * сильнее (day: тенью цвета shade обычным наложением), в лунную ночь слабее (night: в карте света); свет ламп облака
    * не трогают.
    */
-  clouds: { texture: 96, size: 900, speed: [7, 2.5] as const, day: 0.3, night: 0.2, octaves: 4, seed: 0xc10d, shade: [38, 48, 86] as Rgb },
+  clouds: { texture: 96, size: 900, speed: [7, 2.5] as const, day: 0.15, night: 0.2, octaves: 4, seed: 0xc10d, shade: [38, 48, 86] as Rgb },
   /** Виньетка — в карте света (без отдельного прохода): от доли inner радиуса к краю темнее до edge (тёплый). */
-  vignette: { inner: 0.45, edge: [168, 150, 136] as Rgb },
-  /** Туман войны по времени суток: днём — тёмный нейтральный, ночью — тёмно-синий, как ночное небо. */
-  fog: { day: [3, 5, 8, 0.74] as const, night: [8, 12, 30, 0.64] as const },
+  vignette: { inner: 0.45, edge: [192, 176, 162] as Rgb },
+  /**
+   * Туман войны по времени суток (Game.fogStyle; docs/rendering.md «Туман войны с памятью»): seen — где игрок уже
+   * бывал (блёклая сизая дымка: улицы видны, цвета приглушены), unknown — где не был ни разу (тёмный). Днём —
+   * нейтральный, ночью — тёмно-синий, как ночное небо. [r, g, b, непрозрачность]; полностью ночной — с темноты night.
+   */
+  fog: {
+    seen: { day: [38, 42, 52, 0.5] as const, night: [12, 16, 36, 0.48] as const },
+    unknown: { day: [4, 6, 10, 0.72] as const, night: [8, 12, 30, 0.64] as const },
+    night: 0.55,
+  },
+  /**
+   * Цветокоррекция дня (Lighting.drawGrade): тёплое наложение mode поверх картинки — свет теплее, тени глубже, день
+   * не серый. Сила alpha — на ярком свету, к темноте fade (Lighting.darkness) сходит на нет: на закате слабее, ночью
+   * нет. Только на высоком и среднем качестве (ATMOSPHERE.presets.grade).
+   */
+  grade: { color: 'rgb(255,226,186)', alpha: 0.2, fade: 0.4, mode: 'overlay' as GlobalCompositeOperation },
   /** Тени людей от солнца: длина — доля тени этажа, ширина px, прозрачность (× бледнения у восхода и заката). */
   pawnShadow: { len: 0.6, width: 4.2, alpha: 0.42 },
   /** Канализация — вечные сумерки. */
@@ -86,15 +100,36 @@ export const LIGHTING = {
   player: { color: [120, 112, 104] as Rgb, radius: 130, power: 0.7 },
   /** Узлы Протектората (терминалы у стен) — холодный голубой. */
   node: { color: [110, 180, 255] as Rgb, radius: 46, power: 0.8 },
-  /** Пламя на земле, взрыв, вспышка выстрела (живёт muzzleTime с), горящий человек. */
+  /**
+   * Пламя на земле, взрыв, вспышка выстрела (живёт time с; ИВЛ — голубая, pulse), горящий человек; рикошет от брони
+   * Легиона — короткая белая вспышка (ricochet).
+   */
   fire: { color: [255, 130, 50] as Rgb, radiusMul: 2.2, power: 1, flicker: 0.3 },
   blast: { color: [255, 170, 90] as Rgb, radiusMul: 3.2, power: 1.4 },
-  muzzle: { color: [255, 205, 130] as Rgb, radius: 90, power: 0.9, time: 0.07 },
+  muzzle: { color: [255, 205, 130] as Rgb, pulse: [120, 215, 255] as Rgb, radius: 90, power: 0.9, time: 0.07 },
+  ricochet: { color: [255, 240, 215] as Rgb, radius: 46, power: 0.8 },
   burning: { color: [255, 120, 40] as Rgb, radius: 70, power: 0.9 },
+  /**
+   * Светящееся снаряжение (PixelSpec.glow: визор и энергия брони Легиона, огни закрытых шлемов, линзы противогаза,
+   * маячок поднадзорного): пятно цвета огня у головы (dy — px мира от центра пешки), в темноте — ореол (bloomRadius,
+   * bloom — яркость при полной темноте). Только у тех, кого видно.
+   */
+  gear: { radius: 30, power: 0.45, dy: -10, bloomRadius: 9, bloom: 0.38 },
   /** Фонарь в передовом блиндаже повстанцев: тёплый, мерцает, горит ночью; разрушен — гаснет (Dugout.broken). */
   dugout: { color: [255, 186, 108] as Rgb, radius: 62, power: 0.75, flicker: 0.12 },
   /** Люк в канализации: свет сверху. */
   hatch: { color: [210, 205, 180] as Rgb, radius: 70, power: 0.6 },
+  /**
+   * Лампы комнат просторного города (Lighting.roomLights; в тесном — одна на жильё, pois.home): горит, пока светится окно этой
+   * комнаты (те же часы), и всегда — пока в ней игрок и не спит. Радиус — половина диагонали комнаты и pad, но не меньше min;
+   * fade — за сколько секунд разгорается; dark — доля тёмных комнат среди тех, что без окон.
+   */
+  rooms: {
+    pad: 36, min: 84, fade: 0.35, dark: 0.35, color: [255, 192, 118] as Rgb, power: 0.95,
+    kinds: {
+      kitchen: { color: [255, 214, 158] as Rgb, power: 1 }, bath: { color: [236, 236, 224] as Rgb, power: 0.9 }, corridor: { power: 0.7 }, hall: { power: 0.8 }, storage: { power: 0.6 }, bedroom: { power: 0.8 },
+    } as Readonly<Record<string, { color?: Rgb; power: number }>>,
+  },
   /**
    * Свет в окнах (world/windows.ts, lit): пятно на мостовой перед окном (spill — тайлов от середины стены наружу) и
    * само стекло — светится тёплым glass поверх ночи (MapRenderer.drawLitWindows, яркость glow × свет ламп суток).
@@ -126,6 +161,28 @@ export const LIGHTING = {
     code_terminal: { color: [255, 120, 90], radius: 40, power: 0.6, night: false },
     recruit_terminal: { color: [255, 215, 120], radius: 50, power: 0.7, night: false },
     nexus_gate: { color: [190, 215, 255], radius: 140, power: 0.9, night: true },
+    // Управа просторного города: помещения, прожекторы над гнёздами и у ворот — холодный свет, кабинеты и брифинг — тёплые лампы.
+    nexus_lobby: { color: [225, 232, 245], radius: 150, power: 0.85, night: true, bloom: true },
+    nexus_duty: { color: [255, 215, 160], radius: 90, power: 0.8, night: true, bloom: true },
+    nexus_reports: { color: [255, 208, 145], radius: 75, power: 0.8, night: true, bloom: true },
+    nexus_briefing: { color: [255, 215, 160], radius: 110, power: 0.8, night: true, bloom: true },
+    nexus_detectives: { color: [255, 205, 140], radius: 95, power: 0.85, night: true, bloom: true },
+    nexus_booking: { color: [220, 232, 255], radius: 85, power: 0.85, night: true, bloom: true },
+    nexus_sally: { color: [210, 226, 255], radius: 60, power: 0.6, night: true },
+    nexus_evidence: { color: [215, 230, 255], radius: 55, power: 0.55, night: true },
+    nexus_itable: { color: [255, 225, 160], radius: 45, power: 0.7, night: true, bloom: true },
+    nexus_armory: { color: [220, 232, 255], radius: 60, power: 0.65, night: true },
+    nexus_lockers: { color: [215, 230, 255], radius: 60, power: 0.6, night: true },
+    nexus_range: { color: [220, 232, 255], radius: 130, power: 0.8, night: true },
+    nexus_flag: { color: [215, 230, 255], radius: 170, power: 0.75, night: true },
+    // Въездной КПП: помещения будки и караулки.
+    entry_office: { color: [255, 208, 145], radius: 80, power: 0.85, night: true, bloom: true },
+    entry_hall: { color: [220, 232, 255], radius: 110, power: 0.85, night: true, bloom: true },
+    entry_search: { color: [220, 232, 255], radius: 70, power: 0.8, night: true },
+    entry_cell: { color: [200, 215, 240], radius: 45, power: 0.45, night: true },
+    entry_armory: { color: [220, 232, 255], radius: 50, power: 0.6, night: true },
+    entry_guardroom: { color: [255, 205, 140], radius: 80, power: 0.8, night: true, bloom: true },
+    entry_issue: { color: [255, 215, 160], radius: 90, power: 0.8, night: true, bloom: true },
     gate_post: { color: [205, 225, 255], radius: 120, power: 0.85, night: true },
     // ГЭС: прожекторы у ворот, машинный зал, турбины и трансформаторы — холодный свет.
     ges_post: { color: [205, 225, 255], radius: 130, power: 0.9, night: true, bloom: true },
@@ -150,6 +207,9 @@ export const LIGHTING = {
     // Улица старого города: лавки и кафе светят витринами, столовая — большим залом, ларёк — окошком.
     vendor_spot: { color: [255, 200, 125], radius: 95, power: 0.85, night: true, bloom: true },
     shop_front: { color: [255, 210, 140], radius: 70, power: 0.6, night: true, bloom: true },
+    // Бар «Перекат»: тёплые лампы над столами и стойкой, красноватая вывеска над дверью.
+    bar_lamp: { color: [255, 170, 84], radius: 112, power: 1, night: false, bloom: true, flicker: 0.05 },
+    bar_sign: { color: [255, 96, 58], radius: 78, power: 0.85, night: true, bloom: true, flicker: 0.12 },
     canteen: { color: [255, 205, 135], radius: 150, power: 0.9, night: true, bloom: true },
     kiosk: { color: [255, 215, 150], radius: 55, power: 0.7, night: true, bloom: true },
     rebel_camp: { color: [255, 140, 60], radius: 170, power: 1, night: false, flicker: 0.25 },
@@ -221,7 +281,7 @@ export const LIGHTING = {
     internal: 1,
     low: 1,
     /** Зоны казённых зданий (высота civic). */
-    civicZones: ['nexus', 'cells', 'prison', 'academy', 'arsenal', 'cwu_hq', 'hospital'] as readonly string[],
+    civicZones: ['nexus', 'cells', 'prison', 'academy', 'arsenal', 'cwu_hq', 'hospital', 'entry'] as readonly string[],
   },
   /**
    * Свечение (в мелком буфере, на экран — одним проходом сложения): плафоны и огонь (bloom: доля радиуса, яркость),
@@ -243,7 +303,7 @@ export const LIGHTING = {
  * grid px, перебираются только у экрана), пылинки в свете фонарей ночью.
  */
 export const COZY = {
-  grain: { alpha: 0.07, size: 128 },
+  grain: { alpha: 0.045, size: 128 },
   vignette: '26,15,6',
   smoke: { perSec: 0.9, life: [3.5, 6] as const, rise: 9, wind: [7, 3] as const, size: [5, 11] as const, color: '150,145,140', alpha: 0.28, max: 260, nightMul: 1.4, grid: 512 },
   motes: { perLamp: 3, color: '255,226,170', alpha: 0.7, size: 1.2, radius: 34 },
@@ -254,18 +314,21 @@ export const COZY = {
 /**
  * Настройки атмосферы (меню «Атмосфера: свет и сутки», world/atmosphere.ts): хранятся в браузере (storageKey;
  * прежний ключ «вкл/выкл» — legacyKey). Качество — разрешение карты света и набор эффектов: высокое — всё (дымка у
- * света, облака, светлячки, зерно), среднее — без облаков, дымки, светлячков и зерна, низкое — только свет суток и
- * тени. Ночь — светлее (+ доля до белого) или темнее. Слабая машина: кадров меньше fps дольше after с — качество на
- * ступень ниже (само не повышается; вернуть — в меню).
+ * света, облака, светлячки, зерно, цветокоррекция дня), среднее — без облаков, светлячков и зерна, низкое — только
+ * свет суток и тени (без цветокоррекции); погода — на всех, на низком без подробностей (брызг, ряби, отражений, клочьев
+ * тумана). Ночь — светлее (+ доля до белого) или темнее. Слабая машина: кадров меньше fps дольше after с — качество на
+ * ступень ниже (само не повышается; вернуть — в меню). rev — версия лучей: «выключено», записанное до неё, не читается
+ * (лучи тогда стоили трети кадров) — они включаются снова, один раз.
  */
 export const ATMOSPHERE = {
   storageKey: 'city17.atmosphere.v2',
+  rev: 2,
   legacyKey: 'city17.atmosphere',
   defaultQuality: 'high' as 'high' | 'medium' | 'low',
   presets: {
-    high: { lightScale: 0.28, glow: true, haze: true, clouds: true, shadows: true, pawnShadows: true, life: true, fireflies: true, film: true, grain: true },
-    medium: { lightScale: 0.22, glow: true, haze: true, clouds: false, shadows: true, pawnShadows: true, life: true, fireflies: false, film: true, grain: false },
-    low: { lightScale: 0.16, glow: false, haze: false, clouds: false, shadows: true, pawnShadows: false, life: false, fireflies: false, film: false, grain: false },
+    high: { lightScale: 0.28, rays: true, glow: true, haze: true, clouds: true, shadows: true, pawnShadows: true, life: true, fireflies: true, film: true, grain: true, grade: true, weather: true, weatherDetail: true },
+    medium: { lightScale: 0.22, rays: false, glow: true, haze: true, clouds: false, shadows: true, pawnShadows: true, life: true, fireflies: false, film: true, grain: false, grade: true, weather: true, weatherDetail: true },
+    low: { lightScale: 0.16, rays: false, glow: false, haze: false, clouds: false, shadows: true, pawnShadows: false, life: false, fireflies: false, film: false, grain: false, grade: false, weather: true, weatherDetail: false },
   },
   night: { bright: 0.16, normal: 0, dark: -0.16 },
   autoLite: { fps: 40, after: 6 },

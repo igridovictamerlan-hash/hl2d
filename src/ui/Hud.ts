@@ -10,8 +10,10 @@ import { PROFESSIONS, DEFAULT_PROFESSION } from '../config/professions';
 import { WEAPONS, type WeaponId, type GrenadeId } from '../config/items';
 import { hasLoyalty, loyaltyTier } from '../systems/Loyalty';
 import { SUPPRESS } from '../config/tactics';
+import { DASH } from '../config/dash';
 import { HUD } from '../config/hud';
-import { drawGunIcon, iconUrl } from './icons';
+import { CUFFS } from '../config/cuffs';
+import { drawGunIcon, iconElement } from './icons';
 
 /** Что показать о руках игрока (собирает UI). */
 export interface HudInfo {
@@ -24,14 +26,14 @@ export interface HudInfo {
   grenades: number;
   /** Раздача рационов, склад — мелкой строкой. */
   ration: string;
+  /** Выносливость (часть мира dash): только что не хватило сил на рывок; null — без неё. */
+  stamina: { denied: boolean } | null;
+  /** Ранг рукопашного боя и сколько до следующего, 0..1 (в драке, сразу после неё и при открытом инвентаре); null — не показывать. */
+  fight: { name: string; color: string; k: number } | null;
   /** До готовности клича главы восстания, с (-1 — не глава). */
   rally: number;
-  /** Ориентировка по игроку (Suspects.playerStatus): значок «ищут», текст — в подсказке; null — не ищут. */
-  suspect: string | null;
   /** Кровь на одежде (bloodyUntil по часам закона). */
   bloody: boolean;
-  /** Розыск игрока: статья, степень (1–3) и сколько до снятия, с (LawSystem.wantedLeft; Infinity — бессрочно); null — не в розыске. */
-  wanted: { name: string; level: number; left: number } | null;
 }
 
 /** Значок состояния (S1); hint — подсказка при наведении (полный текст). */
@@ -65,11 +67,17 @@ export class Hud {
   private readonly lawEl: HTMLElement;
   private readonly rationEl: HTMLElement;
   private readonly clockEl: HTMLElement;
+  private readonly stam: HTMLElement;
+  private readonly stamText: HTMLElement;
+  private readonly stamBar: HTMLElement;
   private lastRing = '';
   private lastGun = '';
   private lastStatus = '';
   private lastText = '';
   private lastClock = '';
+  private lastStam = '';
+  private readonly fight: HTMLElement;
+  private lastFight = '';
   /** Последние значения и когда менялись (цифры у кольца видны showFor с). */
   private hp = -1;
   private food = -1;
@@ -89,6 +97,8 @@ export class Hud {
           <div class="hud-name" data-name></div>
           <div class="hud-role" data-role></div>
           <div class="hud-meta"><span data-meta></span><span class="hud-clock" data-clock></span></div>
+          <div class="hud-stam" data-stam title="Выносливость: бег, рывок (Space), подкат (C на бегу), нырок (Space на бегу)"><span data-stamtext>силы</span><b><i></i></b></div>
+          <div class="hud-stam" data-fight hidden title="Рукопашный бой: ранг и сколько осталось до следующего. Растёт от драк, быстрее — с сильным соперником"><span></span><b><i></i></b></div>
           <div class="hud-gun" data-gunbox><canvas data-gun></canvas><div class="hud-ammo"><b data-mag></b><span data-res></span></div><div class="hud-nade" data-nade></div></div>
         </div>
       </div>
@@ -108,6 +118,10 @@ export class Hud {
     this.lawEl = q('law');
     this.rationEl = q('ration');
     this.clockEl = q('clock');
+    this.stam = q('stam');
+    this.stamText = q('stamtext');
+    this.fight = q('fight');
+    this.stamBar = this.stam.querySelector<HTMLElement>('i')!;
     const R = HUD.ring;
     this.ring.style.width = this.ring.style.height = `${R.size}px`;
     this.gun.style.width = `${HUD.weapon.len}px`;
@@ -124,8 +138,23 @@ export class Hud {
   update(p: Character, now: number, info: HudInfo): void {
     this.updateRing(p, now, info.look);
     this.updateStatus(p, now, info);
+    this.updateStamina(p, info);
+    this.updateFight(info);
     this.updateGun(info);
     this.updateText(p, now, info);
+  }
+
+  private updateFight({ fight }: HudInfo): void {
+    const key = fight ? `${fight.name}|${Math.round(fight.k * 200)}` : '';
+    if (key === this.lastFight) return;
+    this.lastFight = key;
+    this.fight.hidden = !fight;
+    if (!fight) return;
+    const [text, bar] = [this.fight.querySelector('span')!, this.fight.querySelector('i')!];
+    text.textContent = fight.name;
+    text.style.color = fight.color;
+    bar.style.width = `${Math.round(fight.k * 200) / 2}%`;
+    bar.style.background = fight.color;
   }
 
   private updateRing(p: Character, now: number, look: PawnLook): void {
@@ -184,7 +213,7 @@ export class Hud {
     ctx.clip();
     ctx.fillStyle = C.portrait;
     ctx.fillRect(0, 0, R.size, R.size);
-    if (isPixelStyle()) drawPixelSprite(ctx, look, c, c + R.pawnY - 12 + PIXEL.portrait.dy, R.pawnScale * PIXEL.portrait.scale, 'S');
+    if (isPixelStyle()) drawPixelSprite(ctx, look, c, c + R.pawnY - 12 + PIXEL.portrait.dy, R.pawnScale * PIXEL.portrait.scale, 'S', false, false);
     else drawPawn(ctx, look, c, c + R.pawnY - 12, R.pawnScale, 'S');
     ctx.restore();
     // Цифры в разрыве колец снизу.
@@ -202,6 +231,20 @@ export class Hud {
     if (showFood) num(String(food), c + 5, foodLow ? C.foodLow : C.foodText, 'left');
   }
 
+  /** Шкала сил: мало — рыжая, выдохся — красная, пока не отдышится; сил не хватило на рывок — дёргается. */
+  private updateStamina(p: Character, info: HudInfo): void {
+    const v = p.alive && !p.downed ? p.stamina : 0;
+    const key = info.stamina ? `${Math.round(v * 200)}|${p.spent}|${info.stamina.denied}` : '-';
+    if (key === this.lastStam) return;
+    this.lastStam = key;
+    this.stam.hidden = !info.stamina;
+    this.stamBar.style.width = `${Math.round(v * 200) / 2}%`;
+    this.stam.classList.toggle('low', v < DASH.stamina.warn);
+    this.stam.classList.toggle('spent', p.spent);
+    this.stam.classList.toggle('denied', !!info.stamina?.denied);
+    this.stamText.textContent = p.spent ? 'выдохся' : 'силы';
+  }
+
   private updateStatus(p: Character, now: number, info: HudInfo): void {
     const list = statusOf(p, now, info);
     const key = list.map((s) => `${s.icon}|${s.label}|${s.blink ? '!' : ''}|${s.hint ?? ''}`).join(',');
@@ -212,10 +255,7 @@ export class Hud {
         const d = document.createElement('div');
         d.className = `hud-st st-${s.tone}${s.blink ? ' blink' : ''}`;
         if (s.hint) d.title = s.hint;
-        const img = document.createElement('img');
-        img.src = iconUrl(s.icon, HUD.status.icon * 2);
-        img.width = img.height = HUD.status.icon;
-        d.appendChild(img);
+        d.appendChild(iconElement(s.icon, HUD.status.icon * 2));
         if (s.key) {
           const k = document.createElement('b');
           k.textContent = s.key;
@@ -263,12 +303,11 @@ export class Hud {
     this.mag.classList.toggle('empty', !!w?.ammo && info.mag === 0 && !info.reloading);
     if (info.grenade) {
       this.nade.replaceChildren();
-      const img = document.createElement('img');
-      img.src = iconUrl(info.grenade, W.grenade * 2);
-      img.width = img.height = W.grenade;
+      const icon = iconElement(info.grenade, W.grenade * 2);
+      icon.style.width = icon.style.height = `${W.grenade}px`;
       const n = document.createElement('span');
       n.textContent = `×${info.grenades}`;
-      this.nade.append(img, n);
+      this.nade.append(icon, n);
       this.nade.hidden = false;
     } else this.nade.hidden = true;
   }
@@ -311,19 +350,6 @@ function statusOf(p: Character, now: number, info: HudInfo): Status[] {
   if (p.suppress >= SUPPRESS.pinned) out.push({ icon: 'suppress', label: 'прижат', tone: 'amber' });
   if (p.crouch || p.trench) out.push({ icon: 'crouch', label: p.trench ? (p.crouch ? 'в окопе · присел' : 'в окопе') : 'присел', key: 'C', tone: 'dark' });
   if (p.hunger <= HUD.ring.low * 100) out.push({ icon: 'hunger', label: p.hunger <= 0 ? 'голод!' : 'голоден', tone: 'amber', blink: p.hunger <= 0 });
-  // Розыск и «ищут» не дублируют друг друга: в розыске одна плашка, приметы — в подсказке.
-  if (p.law.wanted) {
-    const w = info.wanted;
-    const left = w?.left ?? Infinity;
-    const stars = w ? '★'.repeat(w.level) : '';
-    const term = Number.isFinite(left)
-      ? `Снимут через ${Math.floor(left / 60)}:${String(Math.floor(left % 60)).padStart(2, '0')}, если не попадётесь ВС на глаза (узнают в лицо вблизи, при тяжкой статье — и прохожие).`
-      : 'Бессрочно.';
-    const how = 'Снять сразу — маскировка, поддельный паспорт у барыги или явка с повинной у стойки дежурного Управы (E).';
-    const head = w ? `Розыск ${stars}: ${w.name}.` : 'Розыск.';
-    out.push({ icon: 'wanted', label: `розыск ${stars}${Number.isFinite(left) ? ` ${Math.ceil(left / 60)} мин` : ''}`, tone: 'red', hint: [head, term, how, info.suspect].filter(Boolean).join('\n') });
-  }
-  else if (info.suspect) out.push({ icon: 'search', label: 'ищут', tone: 'amber', hint: info.suspect });
   if (info.bloody) out.push({ icon: 'bloody_shirt', label: 'в крови', tone: 'red', hint: 'Кровь на одежде: по ней узнают в ориентировке. Новая одежда на корпус (плащ, бронежилет) её снимает.' });
   if (p.disguised || p.cover) out.push({ icon: 'mask', label: 'личина', tone: 'blue' });
   return out;
@@ -335,6 +361,8 @@ function busyStatus(p: Character, now: number): string {
   if (p.downed) return `тяжело ранен · ${Math.max(0, Math.ceil(p.downedUntil - now))} с`;
   if (p.dragging) return `тащите ${p.dragging.name} · X — отпустить`;
   if (p.reviveUntil > now) return p.reviveArrest ? 'задержание…' : 'поднимаете раненого…';
+  if (p.cuffing) return p.cuffOff ? CUFFS.status.off : CUFFS.status.on;
+  if (p.leading) return CUFFS.status.lead.replace('{n}', p.leading.name);
   return '';
 }
 

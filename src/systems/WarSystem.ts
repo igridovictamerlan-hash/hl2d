@@ -4,7 +4,9 @@ import { COMBAT } from '../config/combat';
 import type { Character } from '../entities/Character';
 import type { AiContext } from '../ai/AiContext';
 import type { Vec2 } from '../core/math';
+import { MERCY } from '../config/mercy';
 import { WAR } from '../config/war';
+import { FIRETEAMS } from '../config/fireteams';
 import { ALARM } from '../config/underground';
 import { FACTIONS, cpUnit } from '../config/factions';
 import { T } from '../world/tiles';
@@ -18,13 +20,24 @@ import { DefectorBrain } from '../ai/brains/DefectorBrain';
 import { RebelCommand } from './RebelCommand';
 import { spawnRole } from './Roster';
 import { armySpec } from './Population';
-import type { Corpse } from './CombatSystem';
+import { isMedic, type Corpse } from './CombatSystem';
 import { CrimeScenes } from './CrimeScenes';
 import { Dugouts } from './Dugouts';
+import { StreetDefense } from './StreetDefense';
+import { StreetAssault } from './StreetAssault';
+import { refreshClothes } from './Gear';
 import { lineOfSight } from '../world/visibility';
 import { VISION } from '../config/vision';
 import type { IncidentKind } from '../config/radio';
 import { computeLinePositions, makeCoverCost, type LinePos } from './FrontLine';
+
+/** Соседи поста (postWait) — свой буфер: зовут из чужих обходов. */
+const postNear: Character[] = [];
+const mercyNear: Character[] = [];
+/** Чем занят горожанин, который подчинился ВС (MERCY.order): идёт в укрытие или домой, забился в угол от страха. */
+const OBEYING: ReadonlySet<string> = new Set(['shelter', 'home', 'hide', 'panic']);
+/** Под какой крышей игрок «ушёл с улицы»: жильё, лавка, цех — не Управа и не режимный объект. */
+const ROOFS: ReadonlySet<string> = new Set(['residential', 'shop', 'industrial']);
 
 /** Мозг бойца отряда — если он сейчас «свой» (задержанный ведёт себя как PrisonerBrain). */
 function rebelBrain(r: Character): RebelBrain | null {
@@ -32,7 +45,8 @@ function rebelBrain(r: Character): RebelBrain | null {
 }
 
 /**
- * Код тревоги: зелёный — спокойно; жёлтый — в городе нашли убитого патрульного; красный — КПП прорван,
+ * Код тревоги: зелёный — спокойно; жёлтый — серия убийств или приказ с терминала (убитый патрульный — нет: на него
+ * отвечают на месте, красится его участок улицы — systems/Sectors; без секторов — да); красный — КПП прорван,
  * повстанцы в городе штурмуют Управа (возрождения нет ни у кого).
  */
 export type AlertCode = 'green' | 'yellow' | 'red';
@@ -52,18 +66,22 @@ export interface AlarmInfo {
   sweep?: { x: number; y: number } | null;
 }
 
+/** Бой за двор КПП (WAR.battle): идёт, пока у двора есть штурмующие. */
 export interface Capture {
   since: number;
-  until: number;
   rebelKills: number;
-  /** Сколько секунд подряд двор у повстанцев, а Протектората в нём нет (WAR.capture.secure). */
-  secured: number;
-  /** Повстанцы во дворе штурмуемой точки (на последнем тике). */
-  inside: number;
   cpKills: number;
-  /** Гарнизон точки в начале капта: перебит — точка захвачена. */
+  /** Сколько секунд подряд во дворе повстанцы, а боеспособных ВС нет (WAR.battle.settle). */
+  secured: number;
+  /** Повстанцы и защитники во дворе (на последнем тике). */
+  inside: number;
+  guards: number;
+  /** Штурмующие в деле и хватает ли их, чтобы идти вперёд (WAR.battle.press). */
+  attackers: number;
+  press: boolean;
+  /** Гарнизон двора в начале боя. */
   defenders: Character[];
-  /** Какую точку тамбура штурмуют (индекс в Front.points). */
+  /** За какой двор бой (индекс в Front.points). */
   point: number;
 }
 
@@ -101,6 +119,8 @@ export interface Front {
   /** Проходная со стороны города (зона, -1 — нет) и её посты RCT. */
   gatehouse: number;
   gatePosts: Vec2[];
+  /** Где проходная открывается в город: двери на проспект и боковые выходы (POI city_exit). */
+  cityExits: Vec2[];
   /** Якоря пустоши у этого КПП и укрытия бункера. */
   outlands: number[];
   bunker: number[];
@@ -147,7 +167,7 @@ export class WarSystem {
   /** Точка тревоги: куда стягиваются патрули, пока нападавших не видно. */
   alarm: { x: number; y: number; until: number } | null = null;
   private yellowSince = 0;
-  /** Тела ВС в городе, которые уже заметили (код жёлтый поднимается один раз на тело). */
+  /** Тела в городе, которые уже заметили (тревога — один раз на тело). */
   private readonly seenCorpses = new Set<Corpse>();
   /** Тела, которые оцепят, когда рядом стихнет бой (CrimeScenes.quiet). */
   private readonly sceneQueue = new Set<Corpse>();
@@ -179,6 +199,12 @@ export class WarSystem {
   readonly gateGuards = new Set<Character>();
   private blockadeFront = -1;
   private blockSpots: Vec2[] = [];
+  /** Какой выход держит место заслона (нет — внутренние ворота). */
+  private readonly blockAt = new Map<Vec2, Vec2>();
+  /** Сколько бойцов волны уже послано через выход (КПП:выход). */
+  private readonly exitLoad = new Map<Vec2, number>();
+  /** Места сбора у взятого КПП (musterSpots), по фронтам. */
+  private readonly musterAt = new Map<number, Vec2[]>();
   private blockadeTimer = 0;
   private mobilizeTimer = 0;
   /** Подкрепления ВС с ГЭС на КПП (тесты отключают, чтобы они не шли через город). */
@@ -189,7 +215,29 @@ export class WarSystem {
   /** Сколько граждан ещё может уйти за текущий прорыв; граждан было в начале. */
   private defectLeft = 0;
   private citizensAtStart = -1;
-  readonly stats = { defected: 0, counterattacks: 0, nexusFalls: 0, victories: 0, otaDeployed: 0, gateHolders: 0 };
+  /**
+   * Вакханалия красного кода (WorldFeatures.chaos, WAR.defect.red): граждане бегут к повстанцам и при комендантском часе —
+   * до внешней точки прорванного КПП — и становятся солдатами или новобранцами. Выкл. — как раньше.
+   */
+  chaos = false;
+  /**
+   * defected — всего перешли к повстанцам (из них recruits — новобранцами, в лагерь); warned — окриков «в укрытие, или
+   * огонь» и marked — отмечено «огонь на поражение» при красном коде (вакханалия); warnShots — предупредительных выстрелов, heeded —
+   * послушались, pardoned — отметка снята: ушёл в укрытие (MERCY.order).
+   */
+  readonly stats = { defected: 0, recruits: 0, warned: 0, marked: 0, warnShots: 0, heeded: 0, pardoned: 0, counterattacks: 0, nexusFalls: 0, victories: 0, otaDeployed: 0, gateHolders: 0, postGroups: 0, yields: 0 };
+  /** Вакханалия: по ним ВС стреляет на поражение (не остановились на окрик, бегут, разыскиваются); отбой красного — снимается. */
+  readonly marked = new Set<Character>();
+  /** Вакханалия: кого окликнули «в укрытие, или огонь» и когда. */
+  private readonly warned = new Map<Character, number>();
+  /** Пощада (MERCY.order): до какой ступени дошло с нарушителем — 1 окрик, 2 выстрел вверх — и когда. */
+  private readonly orders = new Map<Character, { step: 1 | 2; at: number }>();
+  /** Мобилизованный с постов спецназ: собирается в ударные звенья (systems/Vanguard). */
+  readonly vanguardPool = new Set<Character>();
+  /** Вакханалия: уличные звенья ВС при красном коде (WAR.streets). */
+  readonly streets: StreetDefense;
+  /** Уличный штурм: прорвавшиеся идут к Управе звеньями от угла к углу (WAR.assault). */
+  readonly assault: StreetAssault;
   /** Штурм Управы: накопленный захват (с), захвачен ли и когда, объявлен ли штурм. */
   readonly nexus = { progress: 0, fallen: false, fallenAt: 0, rebels: 0, defenders: 0, wave: false, waveSince: 0, stagedSince: -1 };
   /** Командование сопротивления: армия в лагере, цель главы, клич. */
@@ -204,9 +252,43 @@ export class WarSystem {
     this.scenes = new CrimeScenes(ctx);
     this.buildFronts();
     this.dugouts = new Dugouts(ctx, this);
+    this.streets = new StreetDefense(
+      ctx,
+      () => poiWorld(ctx, 'nexus_gate'),
+      () => {
+        const out: Vec2[] = [];
+        for (const [c, p] of this.lastKnown) if (c.alive && this.infiltrators.has(c)) out.push(p);
+        return out;
+      },
+      () => this.fronts.filter((f) => f.owner === 'rebels').map((f) => f.apron),
+    );
+    this.assault = new StreetAssault(
+      ctx,
+      () => poiWorld(ctx, 'nexus_gate'),
+      () => {
+        // Выручают своих из тюрьмы — уличный штурм стоит.
+        if (ctx.prison?.rescue) return null;
+        const out: Character[] = [];
+        for (const c of this.infiltrators) if (c.alive && c.law.phase === 'none' && rebelBrain(c)?.mode === 'storm') out.push(c);
+        return out;
+      },
+    );
+    ctx.combat.shootOnSight = (b) => this.shootsAt(b);
     ctx.economy.paused = () => this.curfew;
     ctx.economy.onSabotage = (spot) => this.raiseAlarm(spot.x, spot.y, 'саботаж узла Протектората', false, { kind: 'sabotage' });
     ctx.combat.onDamage = (target, attacker, killed) => this.onDamage(target, attacker, killed);
+    ctx.combat.trade = (c, tx, ty) => this.tradeSpread(c, tx, ty);
+    ctx.combat.tradeHurt = (a, t) => this.tradeHurt(a, t);
+    ctx.combat.lieSpared = (t, a) => !a.isPlayer && !t.isPlayer && ctx.combat.lieFor?.(t) != null;
+    ctx.combat.selfAid = (c) => {
+      if (c.isPlayer || ctx.combat.lieFor?.(c) == null || !ctx.rng.chance(WAR.battle.selfAid)) return false;
+      const side = FACTIONS[c.faction].authority;
+      return !ctx.entities.list.some((o) => o.fit && FACTIONS[o.faction].authority !== side && Math.hypot(o.x - c.x, o.y - c.y) < WAR.battle.alone);
+    };
+    ctx.combat.lieFor = (c) => {
+      const kind = ctx.map.zoneAtWorld(c.x, c.y)?.kind;
+      return kind === 'checkpoint' || kind === 'outlands' ? WAR.battle.bleed : null;
+    };
     const nav = ctx.nav;
     for (const a of nav.walkable) {
       const t = ctx.map.tileAt(nav.ax(a) + 1, nav.ay(a) + 1);
@@ -296,6 +378,7 @@ export class WarSystem {
       const cityDoor = doors.length ? avg(doors) : innerGate;
       const apron = { x: cityDoor.x + ((innerGate.x - outerGate.x) / dl) * 56, y: cityDoor.y + ((innerGate.y - outerGate.y) / dl) * 56 };
       const gatePosts = map.poisOf('gate_post').map((p) => ({ x: (p.x + 0.5) * ts, y: (p.y + 0.5) * ts })).filter((p) => nearestExit(p) === index);
+      const cityExits = map.poisOf('city_exit').map((p) => ({ x: (p.x + 0.5) * ts, y: (p.y + 0.5) * ts })).filter((p) => nearestExit(p) === index);
       const outlands: number[] = [];
       for (const a of nav.walkable) {
         if (map.zones[nav.zone[a]]?.kind !== 'outlands' || dExit({ x: nav.worldX(a), y: nav.worldY(a) }) >= 14 * ts) continue;
@@ -323,7 +406,7 @@ export class WarSystem {
       const baseName = (map.zones[outerZone]?.name ?? `КПП ${index + 1}`).replace(/ · .*$/, '');
       this.fronts.push({
         index, name: baseName, exit, outerGate, midGate: shortFloor.length ? centroid(shortFloor) : avg([outerGate, innerGate]), innerGate, apron,
-        posts: myPosts, gatehouse, gatePosts, outlands, bunker, short: shortFloor, long: longFloor, shortZone, longZone,
+        posts: myPosts, gatehouse, gatePosts, cityExits, outlands, bunker, short: shortFloor, long: longFloor, shortZone, longZone,
         squad: [],
         lastShot: -1e9, reinforceAt: 0, medicAt: 0, assaultAnnounced: false, corridor, points, held: 0,
         owner: 'combine', capture: null, nextCaptureAt: WAR.capture.firstAfter + rng.range(0, 10), heldSince: 0, rebelFree: 0, retakeAt: 0,
@@ -332,7 +415,7 @@ export class WarSystem {
   }
 
   /** Персонаж на улице (не в подъезде/дворе/помещении). */
-  outdoors(c: Character): boolean {
+  outdoors(c: { x: number; y: number }): boolean {
     const map = this.ctx.map;
     const tx = Math.floor(c.x / map.tileSize);
     const ty = Math.floor(c.y / map.tileSize);
@@ -382,6 +465,15 @@ export class WarSystem {
     for (const [a, c] of this.shelterClaims) if (c === who) this.shelterClaims.delete(a);
   }
 
+  /** Розыск снят (LawSystem.onCleared): он больше не «нападавший» — тревогу не держит, к последнему месту не идут. */
+  forgive(c: Character): void {
+    this.operatives.delete(c);
+    if (!this.infiltrators.has(c)) this.lastKnown.delete(c);
+    this.marked.delete(c);
+    this.warned.delete(c);
+    this.orders.delete(c);
+  }
+
   /** Сообщить: сотрудник Протектората видит прорвавшегося. */
   sighted(c: Character): void {
     if (this.infiltrators.has(c) || this.operatives.has(c)) this.lastKnown.set(c, { x: c.x, y: c.y });
@@ -424,19 +516,33 @@ export class WarSystem {
     for (const r of f.squad) rebelBrain(r)?.orderAssault();
   }
 
-  /** Посты, где сейчас стоят часовые (для огня на подавление). */
+  /**
+   * Посты, где сейчас стоят защитники (для огня на подавление и беспокоящего огня): часовой поста или легионер на нём —
+   * боеспособный и не дальше WAR.mannedReach px от поста. Пост, за которым часовой только числится (погиб и бежит с ГЭС,
+   * ушёл на отход), — не цель: его, может быть, уже держат повстанцы.
+   */
   guardPosts(f: Front): Vec2[] {
     const out: Vec2[] = [];
+    const R = WAR.mannedReach;
+    const at = (c: Character, p: Vec2) => c.fit && Math.abs(c.x - p.x) < R && Math.abs(c.y - p.y) < R && Math.hypot(c.x - p.x, c.y - p.y) < R;
     for (const g of this.guardsOf(f).guards) {
       const b = g.brain as CpBrain;
-      if (b.guardPost && b.fsm.current !== 'retreat') out.push(b.guardPost);
+      if (b.guardPost && b.fsm.current !== 'retreat' && at(g, b.guardPost)) out.push(b.guardPost);
+    }
+    for (const o of this.ota) {
+      const b = o.brain;
+      if (o.alive && b instanceof OtaBrain && b.front === f.index && b.post && at(o, b.post) && !out.includes(b.post)) out.push(b.post);
     }
     return out;
   }
 
   /** Индекс точки тамбура, к которой относится пост (или -1). */
   pointOfPost(f: Front, post: Vec2): number {
-    return f.points.findIndex((pt) => pt.posts.some((p) => p.x === post.x && p.y === post.y));
+    const k = f.points.findIndex((pt) => pt.posts.some((p) => p.x === post.x && p.y === post.y));
+    if (k >= 0) return k;
+    // Место часового гарнизона (garrisonSpots) — по двору, в котором оно.
+    const at = this.sectionAt(f, post.x, post.y);
+    return at === 0 ? 0 : at === 2 ? 1 : -1;
   }
 
   /**
@@ -506,6 +612,11 @@ export class WarSystem {
     return sent;
   }
 
+  /** Сколько с длится красный код (0 — не красный). */
+  get redFor(): number {
+    return this.code === 'red' ? this.time - this.redSince : 0;
+  }
+
   /** В городе ли точка (не КПП, не пустошь, не канализация) — там нападение поднимает тревогу. */
   inCity(x: number, y: number): boolean {
     if (this.ctx.map.levelAt(x, y) !== 'city') return false;
@@ -540,10 +651,6 @@ export class WarSystem {
     if (!rebelKill && !cpKill) return;
     if (rebelKill) c.rebelKills++;
     else c.cpKills++;
-    if (attacker.isPlayer) this.ctx.bus.emit('log', { text: `Капт ${f.name}: ваше убийство засчитано (${c.rebelKills} : ${c.cpKills}).`, kind: 'system' });
-    // Досрочная победа — только с перевесом (как в капте: у кого больше убийств) и если повстанцы
-    // уже во дворе точки: по счёту убийств из пустоши точку не взять.
-    if (c.rebelKills >= WAR.capture.killsToWin && c.rebelKills > c.cpKills && this.yardCount(f, c.point).rebels > 0) this.endCapture(f, true);
   }
 
   /** Кто во дворе точки k фронта f (боеспособные): повстанцы и Протекторат. */
@@ -551,7 +658,7 @@ export class WarSystem {
     let rebels = 0;
     let alliance = 0;
     for (const o of this.ctx.entities.list) {
-      if (!o.fit || this.sectionAt(f, o.x, o.y) !== k * 2) continue;
+      if (!o.fit || this.sectionAt(f, o.x, o.y) !== k * 2 || this.ctx.combat.spared(o)) continue;
       if (o.faction === 'rebel') rebels++;
       else if (FACTIONS[o.faction].authority) alliance++;
     }
@@ -572,14 +679,16 @@ export class WarSystem {
       const b = o.brain;
       if (o.alive && b instanceof OtaBrain && b.front === f.index && b.post && this.pointOfPost(f, b.post) === point) defenders.push(o);
     }
-    f.capture = { since: this.time, until: this.time + WAR.capture.duration, rebelKills: 0, cpKills: 0, defenders, point, secured: 0, inside: 0 };
+    f.capture = { since: this.time, rebelKills: 0, cpKills: 0, defenders, point, secured: 0, inside: 0, guards: 0, attackers: 0, press: true };
     f.reinforceAt = f.medicAt = 0;
-    const help = WAR.capture.reinforce ? 'Резерв выдвигается — держать точку!' : 'Подкреплений не будет — держать оборону!';
-    this.ctx.law.log(`${f.name}: КАПТ точки ${pt.name}! Повстанцы (${f.squad.length}) идут на захват. ${help}`, 'radio');
-    this.ctx.radio?.front('capture', f, pt);
-    this.ctx.bus.emit('announce', { text: `Капт · ${f.name} · ${pt.name}` });
-    // На внутренний двор идут и державшие внешний (на постах остаётся WAR.capture.keepOnHeld).
-    let keep = point > 0 ? WAR.capture.keepOnHeld : 0;
+    if (this.news(f, `fight${point}`)) {
+      this.ctx.law.log(`${f.name}: бой за двор ${pt.name}! Повстанцы идут на приступ. Резерв выдвигается — держать двор!`, 'radio');
+      this.ctx.radio?.front('capture', f, pt);
+      this.ctx.bus.emit('announce', { text: `Бой за ${pt.name} · ${f.name}` });
+    }
+    // В дело — не толпой: ближние, не больше WAR.battle.front; остальные ждут на сборе и сменяют их. Взятый двор держат оставшиеся.
+    let keep = point > 0 ? WAR.battle.hold : 0;
+    const go: Character[] = [];
     for (const r of f.squad) {
       const b = rebelBrain(r);
       if (!b) continue;
@@ -587,24 +696,56 @@ export class WarSystem {
         keep--;
         continue;
       }
-      b.orderCapture(point > 0);
+      if (r.fit && (b.mode === 'raid' || b.mode === 'gather' || b.mode === 'assault' || b.mode === 'hold')) go.push(r);
     }
+    go.sort((a, b) => Math.hypot(a.x - pt.center.x, a.y - pt.center.y) - Math.hypot(b.x - pt.center.x, b.y - pt.center.y));
+    for (const r of go.slice(0, WAR.battle.front)) rebelBrain(r)!.orderCapture(point > 0);
+    f.capture.attackers = Math.min(go.length, WAR.battle.front);
     // Не одной толпой: звенья со своими полосами двора и проходами, перекаты.
     this.command.formTeams(f, true);
   }
 
+  /** Сообщать ли об этом снова (бой за двор вспыхивает и затихает — эфир не твердит одно и то же). */
+  private readonly told = new Map<string, number>();
+  private news(f: Front, what: string): boolean {
+    const key = `${f.index}:${what}`;
+    if (this.time - (this.told.get(key) ?? -Infinity) < WAR.battle.news) return false;
+    this.told.set(key, this.time);
+    return true;
+  }
+
+  /** Двор ослаблен огнём — пора на приступ (WAR.battle.weak); нет огневых позиций или армию ведут иначе (игрок, тесты) — сразу. */
+  private yardWeak(f: Front, ready: number): boolean {
+    if (!this.command.offensive || !this.command.lineWorks(f)) return true;
+    const guards = this.yardCount(f, f.held).alliance;
+    return guards <= WAR.battle.weak[Math.min(f.held, WAR.battle.weak.length - 1)] || (f.held > 0 && ready >= guards * WAR.battle.odds);
+  }
+
+  /** Место в штурме двора: в деле меньше WAR.battle.front бойцов — занять (подошедшие ждут на сборе). */
+  takePlace(f: Front): boolean {
+    if (!f.capture || f.capture.attackers >= WAR.battle.front) return false;
+    f.capture.attackers++;
+    return true;
+  }
+
+  /** Оба двора у повстанцев, но в город ещё не пробились: бой за проходную. */
+  atGate(f: Front): boolean {
+    return f.held >= f.points.length && f.owner !== 'rebels';
+  }
+
+  /** Штурм двора кончился: двор заняли повстанцы (won) или штурмующих у него не осталось. */
   private endCapture(f: Front, won: boolean): void {
     const c = f.capture;
     if (!c) return;
     f.capture = null;
-    f.nextCaptureAt = this.time + WAR.capture.cooldown;
     const pt = f.points[c.point];
-    const score = `${c.rebelKills} : ${c.cpKills}`;
     const attackers = f.squad.filter((r) => rebelBrain(r)?.mode === 'capture');
     this.command.onCaptureEnd(f.index, won);
     if (!won) {
-      this.ctx.law.log(`${f.name}: капт ${pt.name} отбит (${score}). Точка удержана.`, 'radio');
-      this.ctx.bus.emit('announce', { text: `${pt.name} удержана · ${score}` });
+      if (this.news(f, `kept${c.point}`)) {
+        this.ctx.law.log(`${f.name}: приступ на ${pt.name} отбит, двор за нами.`, 'radio');
+        this.ctx.bus.emit('announce', { text: `${pt.name} удержана` });
+      }
       for (const r of attackers) rebelBrain(r)?.orderRegroup();
       return;
     }
@@ -613,27 +754,246 @@ export class WarSystem {
     f.retakeAt = this.time + WAR.capture.counterDelay;
     f.rebelFree = 0;
     f.reinforceAt = 0;
-    const breached = f.held >= f.points.length;
-    // Точку держат штурмовавшие: занимают её посты; лишние (пока КПП не прорван) — назад на сбор.
+    const last = f.held >= f.points.length;
     const posts = pt.posts.length ? pt.posts : f.posts;
-    if (breached) this.holdGate(f, attackers, posts);
-    else
+    if (last) {
+      // Двор у проходной наш — но это ещё не прорыв: часть держит двор и двери, остальные пробиваются в город.
+      this.exitLoad.clear();
+      this.holdGate(f, attackers, posts);
+      attackers.filter((r) => rebelBrain(r)?.mode === 'hold' && !this.gateGuards.has(r)).slice(WAR.battle.hold).forEach((r) => rebelBrain(r)!.orderAssault());
+    } else
+      // Несколько — на посты взятого двора, остальные — дальше (следующий бой — со следующего тика).
       attackers.forEach((r, k) => {
-        if (k < posts.length) rebelBrain(r)?.orderHold(posts[k % posts.length]);
+        if (k < Math.min(posts.length, WAR.battle.hold)) rebelBrain(r)?.orderHold(posts[k]);
         else rebelBrain(r)?.orderRegroup();
       });
-    this.ctx.radio?.front(breached ? 'breach' : 'lost', f, pt);
-    if (breached) {
-      this.breach(f);
-      this.ctx.law.log(`${f.name}: КПП ПРОРВАН — ${f.points.map((p) => p.name).join('–')} у повстанцев (${score})! Граждане бегут к КПП примкнуть к сопротивлению.`, 'radio');
-      this.ctx.bus.emit('announce', { text: `КПП прорван · ${f.name}` });
-    } else {
-      this.ctx.law.log(`${f.name}: точка ${pt.name} ЗАХВАЧЕНА повстанцами (${score})! Следующая — ${f.points[f.held].name}.`, 'radio');
-      this.ctx.bus.emit('announce', { text: `${pt.name} захвачена · ${score}` });
-    }
-    // Захват точки — патрули стягиваются к проходной (код не меняется: жёлтый — только убитый
+    this.ctx.radio?.front('lost', f, pt);
+    const next = last ? 'Они у проходной — не выпускать в город!' : `Следующий — ${f.points[f.held].name}.`;
+    this.ctx.law.log(`${f.name}: двор ${pt.name} у повстанцев. ${next}`, 'radio');
+    this.ctx.bus.emit('announce', { text: last ? `${pt.name} пала · бой за проходную` : `${pt.name} у повстанцев` });
+    // Двор потерян — патрули стягиваются к проходной (код не меняется: жёлтый — только убитый
     // патрульный в городе, красный — штурм Управы).
-    this.raiseAlarm(f.apron.x, f.apron.y, `${f.name}: точка ${pt.name} захвачена повстанцами`, false, { radio: false });
+    this.raiseAlarm(f.apron.x, f.apron.y, `${f.name}: двор ${pt.name} у повстанцев`, false, { radio: false });
+  }
+
+  /** Сколько повстанцев пробилось в город через этот КПП и держится у выходов. */
+  through(f: Front): number {
+    let n = 0;
+    for (const c of this.ctx.entities.list) {
+      if (c.faction !== 'rebel' || !c.fit || c.law.phase !== 'none' || !this.inCity(c.x, c.y)) continue;
+      if (!c.isPlayer && rebelBrain(c)?.mode !== 'assault' && !this.gateGuards.has(c)) continue;
+      if (Math.min(...[f.apron, ...f.cityExits].map((e) => Math.hypot(e.x - c.x, e.y - c.y))) < WAR.battle.reach) n++;
+    }
+    return n;
+  }
+
+  /** Бой за проходную: оба двора у повстанцев — они пробиваются в город; пробились (WAR.battle.through) — КПП прорван. */
+  private updateGate(f: Front): void {
+    if (!this.atGate(f) || WAR.cityPushOn !== 'breach') return;
+    let keep = WAR.battle.hold;
+    for (const r of f.squad) {
+      const b = rebelBrain(r);
+      if (!b || !r.fit) continue;
+      if (b.mode === 'hold') {
+        if (!this.gateGuards.has(r) && keep-- <= 0) b.orderAssault();
+      } else if ((b.mode === 'gather' || b.mode === 'raid') && r.moraleState === 0 && r.health >= r.maxHealth * COMBAT.woundedFraction && this.frontAt(r.x, r.y) === f) b.pushOut();
+    }
+    if (this.through(f) < WAR.battle.through) return;
+    this.breach(f);
+    // Пробились — это и есть волна: остальные идут следом, а не копятся во дворе.
+    this.nexus.wave = true;
+    this.nexus.waveSince = this.time;
+    this.nexus.stagedSince = -1;
+    this.ctx.radio?.front('breach', f, f.points[f.points.length - 1]);
+    this.ctx.law.log(`${f.name}: КПП ПРОРВАН — повстанцы в городе! Граждане бегут к КПП примкнуть к ним.`, 'radio');
+    this.ctx.bus.emit('announce', { text: `КПП прорван · ${f.name}` });
+  }
+
+  /** Во сколько раз слабее пуля NPC a по NPC t у КПП издали (WAR.battle.trade.hurt); игрок ранит и ранен как везде. */
+  private tradeHurt(a: Character, t: Character): number {
+    const T = WAR.battle.trade;
+    if (a.isPlayer || t.isPlayer) return 1;
+    const d = Math.hypot(t.x - a.x, t.y - a.y);
+    if (d <= T.near) return 1;
+    const kind = this.ctx.map.zoneAtWorld(t.x, t.y)?.kind;
+    if (kind !== 'checkpoint' && kind !== 'outlands') return 1;
+    return 1 + (T.hurt - 1) * Math.min(1, (d - T.near) / (T.far - T.near));
+  }
+
+  /** Во сколько раз шире разброс выстрела NPC у КПП в точку tx, ty (WAR.battle.trade). */
+  private tradeSpread(c: Character, tx: number, ty: number): number {
+    const T = WAR.battle.trade;
+    const d = Math.hypot(tx - c.x, ty - c.y);
+    if (d <= T.near) return 1;
+    const kind = this.ctx.map.zoneAtWorld(c.x, c.y)?.kind;
+    if (kind !== 'checkpoint' && kind !== 'outlands') return 1;
+    const p = this.ctx.player;
+    if (p && p.alive && Math.hypot(p.x - tx, p.y - ty) < T.player) return 1;
+    return 1 + (T.spread - 1) * Math.min(1, (d - T.near) / (T.far - T.near));
+  }
+
+  /** Патрульные, снятые с улиц на КПП, где идёт наступление (WAR.battle.help): кто и на каком фронте. */
+  private readonly helpers = new Map<Character, number>();
+
+  private updateHelp(f: Front): void {
+    const B = WAR.battle;
+    const mine = [...this.helpers].filter(([, k]) => k === f.index).map(([c]) => c);
+    const on = this.reinforcements && !this.cityPush && this.code !== 'red' && f.held < f.points.length && (this.command.offensive?.front === f.index || !!f.capture);
+    // Место подмоги — вторая линия; первый двор отбивают — с гарнизоном туда.
+    const line = this.lineOf(f, this.countering[f.index] ? 0 : 1);
+    let n = 0;
+    for (const c of mine) {
+      const b = c.brain;
+      const here = c.alive && b instanceof CpBrain && !!b.rally && this.yieldAt.has(b.rally);
+      if (here && on) {
+        n++;
+        // Линия сменилась — на новое место.
+        if (!line.includes((b as CpBrain).rally!)) {
+          const s = line.find((q) => !this.ctx.entities.list.some((o) => o.alive && o.brain instanceof CpBrain && o.brain.rally === q));
+          if (s) {
+            (b as CpBrain).rally = s;
+            if ((b as CpBrain).fsm.current !== 'retreat') (b as CpBrain).fsm.change('guard');
+          }
+        }
+        continue;
+      }
+      this.helpers.delete(c);
+      if (here) {
+        (b as CpBrain).rally = null;
+        if ((b as CpBrain).fsm.current === 'guard') (b as CpBrain).fsm.change((b as CpBrain).idleState);
+      }
+    }
+    if (!on || n >= B.help) return;
+    const spots = line;
+    const taken = new Set<Vec2>();
+    for (const c of this.ctx.entities.list) if (c.alive && c.brain instanceof CpBrain && c.brain.rally) taken.add(c.brain.rally);
+    const pool = this.streetCps();
+    pool.sort((a, b) => Math.hypot(a.x - f.apron.x, a.y - f.apron.y) - Math.hypot(b.x - f.apron.x, b.y - f.apron.y));
+    for (const c of pool) {
+      if (n >= B.help) break;
+      const s = spots.find((q) => !taken.has(q));
+      if (!s) break;
+      taken.add(s);
+      const b = c.brain as CpBrain;
+      b.rally = s;
+      b.rallyFacing = Math.atan2(f.midGate.y - s.y, f.midGate.x - s.x);
+      this.helpers.set(c, f.index);
+      n++;
+      if (b.fsm.current !== 'fight' && b.fsm.current !== 'retreat') b.fsm.change('guard');
+    }
+    if (n > mine.length && this.news(f, 'help')) this.ctx.law.log(`Надзор: ${f.name}: повстанцы наступают! Ближним нарядам — на помощь гарнизону.`, 'radio');
+  }
+
+  /** Патрульные ВС, которых можно снять с улиц: не посты, не медики, не на деле штаба. */
+  private streetCps(): Character[] {
+    return this.ctx.entities.list.filter((c) => {
+      const b = c.brain;
+      if (!c.alive || c.isPlayer || this.blockaders.has(c) || this.helpers.has(c) || c.law.phase !== 'none' || !(b instanceof CpBrain)) return false;
+      if (b.guardPost || b.medicStation || (b.rally && !this.ctx.hq?.spare(c)) || (b.duty !== null && b.duty !== 'squad')) return false;
+      return this.ctx.map.levelAt(c.x, c.y) === 'city';
+    });
+  }
+
+  /** Отошедшие на вторую линию часовые (WAR.battle.yield): кто и какой двор оставил. */
+  private readonly yielded = new Map<Character, number>();
+  /** ВС идёт отбивать потерянный двор вместе (по фронтам). */
+  private readonly countering: boolean[] = [];
+
+  /**
+   * Вторая линия ВС: у кого пост в потерянном дворе или в дворе, где повстанцев больше в yield раз, — не лежат там до последнего
+   * и не бегут туда по одному, а держат следующий двор. Собралось counter на каждого повстанца — идут отбивать вместе.
+   */
+  private updateYield(f: Front): void {
+    const B = WAR.battle;
+    const k = f.capture ? f.capture.point : f.held - 1;
+    const back = (c: Character) => {
+      this.yielded.delete(c);
+      const b = c.brain;
+      if (b instanceof CpBrain && b.rally && this.yieldAt.has(b.rally)) b.rally = null;
+    };
+    for (const [c] of this.yielded) if (!c.alive || !(c.brain instanceof CpBrain) || (c.brain.front === f.index && (!c.brain.rally || !this.yieldAt.has(c.brain.rally)))) this.yielded.delete(c);
+    const mine = [...this.yielded].filter(([c]) => (c.brain as CpBrain).front === f.index);
+    // Внутренний двор потерян — сбор уже в городе (breachWait).
+    if (f.held >= f.points.length || k < 0) {
+      for (const [c] of mine) back(c);
+      this.countering[f.index] = false;
+      return;
+    }
+    const lost = f.held > 0 ? 0 : -1;
+    const first = this.yardCount(f, 0);
+    const second = this.yardCount(f, 1);
+    if (this.countering[f.index]) {
+      if (lost < 0 || second.alliance + first.alliance < first.rebels) this.countering[f.index] = false;
+    } else if (lost === 0 && !f.capture && first.rebels > 0 && second.alliance >= Math.max(3, first.rebels * B.counter)) {
+      this.countering[f.index] = true;
+      for (const [c] of mine) back(c);
+      if (this.news(f, 'counter')) this.ctx.law.log(`${f.name}: гарнизон собрался на второй линии — отбивает ${f.points[0].name}.`, 'radio');
+      return;
+    }
+    const crushed = lost < 0 && first.rebels >= Math.max(3, first.alliance * B.yield);
+    if (lost < 0 && !crushed) {
+      if (!f.capture || first.rebels === 0) for (const [c] of mine) back(c);
+      return;
+    }
+    if (this.countering[f.index]) return;
+    const spots = this.lineOf(f, 1);
+    if (!spots.length) return;
+    const taken = new Set<Vec2>();
+    for (const c of this.ctx.entities.list) if (c.alive && c.brain instanceof CpBrain && c.brain.rally) taken.add(c.brain.rally);
+    for (const g of this.guardsOf(f).guards) {
+      const b = g.brain as CpBrain;
+      if (b.rally || b.raidPost || !g.fit || this.pointOfPost(f, b.guardPost!) !== 0) continue;
+      const s = spots.find((q) => !taken.has(q));
+      if (!s) break;
+      taken.add(s);
+      b.rally = s;
+      b.rallyFacing = Math.atan2(f.midGate.y - s.y, f.midGate.x - s.x);
+      this.yielded.set(g, 0);
+      if (b.fsm.current === 'fight' && crushed) g.say('Отходим на вторую линию!', this.ctx.law.now, 1.6);
+      if (b.fsm.current !== 'retreat') b.fsm.change('guard');
+      this.stats.yields++;
+    }
+  }
+
+  private readonly yieldAt = new Set<Vec2>();
+  private readonly lineSpots = new Map<number, Vec2[]>();
+  private readonly garrison = new Map<number, Vec2[]>();
+  /** Места часовых гарнизона сверх постов — в обоих дворах (Population). */
+  garrisonSpots(f: Front): Vec2[] {
+    return f.points.flatMap((_, k) => {
+      this.lineOf(f, k);
+      return this.garrison.get(f.index * 2 + k) ?? [];
+    });
+  }
+
+  /** Места обороны двора k: у блоков и стен, ближе к его городской стороне, не на постах. */
+  private lineOf(f: Front, k: number): Vec2[] {
+    const key = f.index * 2 + k;
+    const have = this.lineSpots.get(key);
+    if (have) return have;
+    const { map, nav } = this.ctx;
+    const pt = f.points[k];
+    const back = k === 0 ? f.midGate : f.innerGate;
+    const out: Vec2[] = [];
+    const cand: { p: Vec2; s: number }[] = [];
+    for (const a of pt?.floor ?? []) {
+      const ax = nav.ax(a);
+      const ay = nav.ay(a);
+      let solid = 0;
+      for (let dy = -1; dy <= 2; dy++) for (let dx = -1; dx <= 2; dx++) if (map.isSolid(ax + dx, ay + dy)) solid++;
+      const p = { x: nav.worldX(a), y: nav.worldY(a) };
+      cand.push({ p, s: Math.hypot(p.x - back.x, p.y - back.y) - Math.min(solid, 4) * 40 });
+    }
+    cand.sort((a, b) => a.s - b.s);
+    for (const { p } of cand) {
+      if ([...pt.posts, ...out].every((q) => Math.hypot(q.x - p.x, q.y - p.y) >= 36)) out.push(p);
+      if (out.length >= 14) break;
+    }
+    // Первые места — гарнизону двора (WAR.battle.garrison), остальные — отошедшим и подмоге.
+    this.garrison.set(key, out.splice(0, WAR.battle.garrison[k]));
+    for (const p of out) this.yieldAt.add(p);
+    this.lineSpots.set(key, out);
+    return out;
   }
 
   /**
@@ -723,7 +1083,8 @@ export class WarSystem {
     for (let i = 1; i < counts.length; i++) if (counts[i] > counts[best]) best = i;
     const f = this.fronts[best];
     if (counts[best] < O.minRebels || (f.capture && !WAR.capture.reinforce)) return;
-    const k = f.held < f.points.length ? f.held : f.points.length - 1;
+    // Легион — на вторую линию: она держит КПП, если первый двор потерян, и отбивает его.
+    const k = Math.min(f.held + (this.command.offensive ? 1 : 0), f.points.length - 1);
     const posts = f.points[k]?.posts.length ? f.points[k].posts : f.posts;
     if (!posts.length) return;
     const here = this.ota.filter((o) => o.alive && o.brain instanceof OtaBrain && o.brain.mode === 'post' && o.brain.front === best).length;
@@ -759,13 +1120,17 @@ export class WarSystem {
   }
 
   /**
-   * Тело заметили (сотрудник Протектората или ВС, которому рассказали): убитый патрульный — код жёлтый;
+   * Тело заметили (сотрудник Протектората или ВС, которому рассказали): участок улицы теплеет (Sectors); убитый
+   * патрульный — точка тревоги и прочёсывание рядом (без секторов — код жёлтый на весь город);
    * убитый гражданский — точка тревоги рядом. Проходы перекрывают, на осмотр идут следователь и медик —
    * когда рядом стихнет стрельба (при штурме Управы — не до того). Гражданского — только убитого (не от голода).
    */
   private noteBody(b: Corpse, seer: Character): void {
     const cp = b.faction === 'cp';
-    if (cp) this.raiseAlarm(b.x, b.y, `найден убитый патрульный ${b.name}`, true, { kind: 'officerDown', reporter: seer, victim: b, suspect: b.killer });
+    const sectors = this.ctx.sectors;
+    sectors?.body(b);
+    this.ctx.hq?.body(b);
+    if (cp) this.raiseAlarm(b.x, b.y, `найден убитый патрульный ${b.name}`, !sectors?.enabled, { kind: 'officerDown', reporter: seer, victim: b, suspect: b.killer });
     // Убитого самим Протекторатом (законное применение силы) не ищут — только осмотр.
     else if (b.killer && !FACTIONS[b.killer.faction].authority) this.raiseAlarm(b.x, b.y, `найдено тело гражданина ${b.name}`, false, { kind: 'body', reporter: seer, victim: b, suspect: b.killer });
     if (cp || b.killer) this.sceneQueue.add(b);
@@ -773,7 +1138,7 @@ export class WarSystem {
 
   /**
    * Гражданин рассказал ВС о теле (Senses: житель нашёл и кричит). Тело уже найдено — ничего.
-   * Убитый ВС — код жёлтый, как при виде; тело гражданского — точка тревоги с докладом, убитого — на осмотр.
+   * Убитый ВС — как при виде; тело гражданского — точка тревоги с докладом, убитого — на осмотр.
    */
   bodyReported(k: Corpse, cp: Character): void {
     if (k.found || !this.bodyCounts(k)) return;
@@ -784,12 +1149,14 @@ export class WarSystem {
       this.noteBody(k, cp);
       return;
     }
+    this.ctx.sectors?.body(k);
+    this.ctx.hq?.body(k);
     // Умер сам (голод, кровотечение без виновника) или убит самим Протекторатом — без прочёсывания, только осмотр.
     if (k.killer && !FACTIONS[k.killer.faction].authority) this.raiseAlarm(k.x, k.y, 'найдено тело', false, { kind: 'body', reporter: cp, victim: k, suspect: k.killer });
     if (k.killer) this.sceneQueue.add(k);
   }
 
-  /** Убитый ВС в городе, которого увидел кто-то из Протектората, — код жёлтый. */
+  /** Тела в городе, которые увидел кто-то из Протектората (noteBody). */
   private scanCorpses(): void {
     const { combat, entities, map } = this.ctx;
     for (const b of combat.corpses) {
@@ -840,7 +1207,7 @@ export class WarSystem {
    */
   private updateBlockade(): void {
     const B = WAR.blockade;
-    const f = this.reinforcements ? (this.fronts.find((o) => o.owner === 'rebels') ?? null) : null;
+    const f = this.reinforcements ? (this.fronts.find((o) => o.owner === 'rebels') ?? this.fronts.find((o) => this.atGate(o)) ?? null) : null;
     if (!f) {
       this.releaseBlockade();
       return;
@@ -849,7 +1216,7 @@ export class WarSystem {
       this.releaseBlockade();
       this.blockadeFront = f.index;
       this.blockSpots = this.blockadeSpots(f);
-      this.ctx.law.log(`Надзор: ${f.name} прорван — заслон у проходной! Патрули и Легион — перекрыть выход в город.`, 'radio');
+      this.ctx.law.log(`Надзор: ${f.name} — заслон у проходной! Патрули и Легион — перекрыть выход в город.`, 'radio');
     }
     for (const c of [...this.blockaders]) if (!c.alive) this.blockaders.delete(c);
     const spots = this.blockSpots;
@@ -864,7 +1231,10 @@ export class WarSystem {
       } else if (b instanceof OtaBrain && b.post) taken.add(b.post);
     }
     const free = (): Vec2 | null => spots.find((s) => !taken.has(s)) ?? null;
-    const face = (s: Vec2) => Math.atan2(f.innerGate.y - s.y, f.innerGate.x - s.x);
+    const face = (s: Vec2) => {
+      const at = this.blockAt.get(s) ?? f.innerGate;
+      return Math.atan2(at.y - s.y, at.x - s.x);
+    };
     // Часть резерва Легиона (B.ota): остальные отбивают КПП контрударами.
     let otas = [...this.blockaders].filter((c) => c.brain instanceof OtaBrain).length;
     for (const o of this.ota) {
@@ -878,14 +1248,10 @@ export class WarSystem {
       this.blockaders.add(o);
       otas++;
     }
-    // Ближайшие патрули ВС (с постов не снимают: посты держат свои места, при красном коде — Управу).
+    // Ближайшие патрули ВС (с постов не снимают: посты держат свои места, при красном коде — Управу); посты района, который закрыл штаб,
+    // подождут — этих берут (systems/Headquarters.spare).
     if (cps >= B.cp) return;
-    const pool = this.ctx.entities.list.filter((c) => {
-      const b = c.brain;
-      if (!c.alive || c.isPlayer || this.blockaders.has(c) || c.law.phase !== 'none' || !(b instanceof CpBrain)) return false;
-      if (b.guardPost || b.medicStation || b.rally || (b.duty !== null && b.duty !== 'squad')) return false;
-      return this.ctx.map.levelAt(c.x, c.y) === 'city';
-    });
+    const pool = this.streetCps();
     pool.sort((a, b) => Math.hypot(a.x - f.apron.x, a.y - f.apron.y) - Math.hypot(b.x - f.apron.x, b.y - f.apron.y));
     for (const c of pool) {
       if (cps >= B.cp) break;
@@ -914,13 +1280,62 @@ export class WarSystem {
     this.blockaders.clear();
     this.blockadeFront = -1;
     this.blockSpots = [];
+    this.blockAt.clear();
+  }
+
+  /**
+   * Выход в город для бойца волны (WAR.exits): звеньями по team через все выходы проходной по очереди — не колонной в одну
+   * дверь, под весь заслон сразу. null — выходов нет (карта без проходной).
+   */
+  pickCityExit(f: Front): Vec2 | null {
+    if (f.cityExits.length < 2) return null;
+    let best = f.cityExits[0];
+    let least = Infinity;
+    for (const e of f.cityExits) {
+      // Начатое звено — дополнить, потом следующий выход; в боковые звеньев больше (flank) — проспект простреливается.
+      const flank = !lineOfSight(this.ctx.map, e.x, e.y, f.apron.x, f.apron.y);
+      const n = Math.floor((this.exitLoad.get(e) ?? 0) / WAR.exits.team) / (flank ? WAR.exits.flank : 1);
+      const open = (this.exitLoad.get(e) ?? 0) % WAR.exits.team > 0 ? -0.5 : 0;
+      if (n + open < least) {
+        least = n + open;
+        best = e;
+      }
+    }
+    this.exitLoad.set(best, (this.exitLoad.get(best) ?? 0) + 1);
+    return best;
   }
 
   /**
    * Места заслона: якоря города в radius[0]…radius[1] px от выхода из проходной, откуда виден выход,
-   * за углом (не меньше minWalls сплошных тайлов вокруг), не ближе spacing px друг к другу — ближние раньше.
+   * за углом (не меньше minWalls сплошных тайлов вокруг), не ближе spacing px друг к другу — ближние раньше. Боковые
+   * выходы, которых от дверей не видно, держат отдельно: по flank мест у каждого, через одно с местами на проспекте.
    */
   private blockadeSpots(f: Front): Vec2[] {
+    const B = WAR.blockade;
+    const { map } = this.ctx;
+    this.blockAt.clear();
+    const main = this.spotsAt(f, f.apron, []);
+    const sides: Vec2[] = [];
+    const flanks = f.cityExits.filter((e) => !lineOfSight(map, e.x, e.y, f.apron.x, f.apron.y));
+    const lists = flanks.map((e) => {
+      const list = this.spotsAt(f, e, [...main, ...sides]).slice(0, B.flank);
+      for (const s of list) this.blockAt.set(s, e);
+      sides.push(...list);
+      return list;
+    });
+    const turns: Vec2[] = [];
+    for (let k = 0; k < B.flank; k++) for (const l of lists) if (l[k]) turns.push(l[k]);
+    const out: Vec2[] = [];
+    let m = 0;
+    for (const s of turns) {
+      if (m < main.length) out.push(main[m++]);
+      out.push(s);
+    }
+    return [...out, ...main.slice(m)];
+  }
+
+  /** Места, откуда видно точку at, за углами: см. blockadeSpots; taken — уже занятые. */
+  private spotsAt(f: Front, at: Vec2, taken: readonly Vec2[]): Vec2[] {
     const B = WAR.blockade;
     const { map, nav } = this.ctx;
     const ts = map.tileSize;
@@ -928,9 +1343,11 @@ export class WarSystem {
     for (const a of nav.walkable) {
       const x = nav.worldX(a);
       const y = nav.worldY(a);
-      const d = Math.hypot(x - f.apron.x, y - f.apron.y);
+      const d = Math.hypot(x - at.x, y - at.y);
       if (d < B.radius[0] || d > B.radius[1] || !this.inCity(x, y)) continue;
-      if (!lineOfSight(map, x, y, f.apron.x, f.apron.y)) continue;
+      if (!lineOfSight(map, x, y, at.x, at.y)) continue;
+      // Не под самыми дверями: ни у одного выхода ближе radius[0].
+      if (f.cityExits.some((e) => Math.hypot(e.x - x, e.y - y) < B.radius[0])) continue;
       const tx = Math.floor(x / ts);
       const ty = Math.floor(y / ts);
       let walls = 0;
@@ -941,40 +1358,39 @@ export class WarSystem {
     cand.sort((u, v) => u.d - v.d);
     const out: Vec2[] = [];
     for (const c of cand) {
-      if (out.every((o) => Math.hypot(o.x - c.p.x, o.y - c.p.y) >= B.spacing)) out.push(c.p);
+      const apart = (o: Vec2) => Math.hypot(o.x - c.p.x, o.y - c.p.y) >= B.spacing;
+      if (out.every(apart) && taken.every(apart)) out.push(c.p);
       if (out.length >= B.cp + 8) break;
     }
     return out;
   }
 
   /**
-   * Капт: старт при сборе повстанцев, таймер. Захваченные точки Протекторат отбивает контрударами из
-   * ГЭС (ВС + OTA), начиная с ближней к городу; точка отбита, когда в её камере (и дальше к
-   * городу) нет повстанцев, а ВС уже там — retakeCalm с.
+   * Бой за дворы КПП (WAR.battle): двор держит тот, кто в нём стоит. Штурм идёт, пока у КПП есть кому штурмовать;
+   * потерянный двор ВС возвращают, войдя в него и выбив повстанцев, — ни счёта убийств, ни отсчёта времени.
    */
   private updateCapture(f: Front, dt: number): void {
     const W = WAR.capture;
-    const list = this.ctx.entities.list;
-    // На капт — бойцы отряда этого КПП у него (отходящие в лагерь не в счёт).
-    const rebels = f.squad.filter((c) => c.fit && rebelBrain(c) && rebelBrain(c)!.mode !== 'retreat' && this.frontAt(c.x, c.y) === f).length;
-    if (f.held < f.points.length && !f.capture && rebels >= W.minAttackers && this.time >= f.nextCaptureAt) this.startCapture(f);
+    const B = WAR.battle;
+    // На штурм — здоровые и пришедшие в себя бойцы отряда у этого КПП; разведка между наступлениями боя за двор не начинает.
+    let ready = 0;
+    for (const c of f.squad) {
+      const b = rebelBrain(c);
+      if (c.fit && b && b.mode !== 'retreat' && c.moraleState !== 2 && !this.command.scouting(c) && this.frontAt(c.x, c.y) === f) ready++;
+    }
+    // Наступление поднимается на приступ каждого двора собранной сменой, а не с разбега.
+    const need = this.command.offensive?.front === f.index ? B.shift : W.minAttackers;
+    if (f.held < f.points.length && !f.capture && this.command.mayAssault && ready >= need && this.yardWeak(f, ready) && (this.time >= f.nextCaptureAt || this.command.rally?.front === f.index)) this.startCapture(f);
     const c = f.capture;
     if (c) {
-      // Гарнизон точки перебит — захвачена; штурмующих не осталось (погибли, отошли) — отбита.
-      // Защитников на точке не осталось (гарнизон перебит, ВС и OTA во дворе нет), а штурмующие уже
-      // во дворе — точка взята сразу, без ожидания таймера.
-      // Тяжелораненые (лежат) — уже не бойцы ни с той, ни с другой стороны.
-      const attackers = f.squad.filter((r) => r.fit && rebelBrain(r)?.mode === 'capture').length;
       const { rebels: inside, alliance } = this.yardCount(f, c.point);
+      c.attackers = f.squad.filter((r) => r.fit && rebelBrain(r)?.mode === 'capture').length;
       c.inside = inside;
-      // Двор удержан: гарнизон перебит, Протектората во дворе нет, повстанцы там — secure с подряд
-      // (успели подойти подкрепления — счёт сначала).
-      const wiped = inside > 0 && alliance === 0 && c.defenders.every((d) => !d.fit);
-      c.secured = wiped ? c.secured + dt : 0;
-      if (c.secured >= W.secure) this.endCapture(f, true);
-      else if (attackers === 0 && this.time - c.since > 2) this.endCapture(f, false);
-      else if (this.time >= c.until) this.endCapture(f, inside > 0 && inside >= alliance && c.rebelKills >= W.minKills && c.rebelKills > c.cpKills);
-      return;
+      c.guards = alliance;
+      c.press = c.attackers >= alliance * B.press;
+      c.secured = inside > 0 && alliance === 0 ? c.secured + dt : 0;
+      if (c.secured >= B.settle) this.endCapture(f, true);
+      else if (c.attackers === 0 && this.time - c.since > 2) this.endCapture(f, false);
     }
     if (f.held === 0) return;
     const k = f.held - 1;
@@ -989,29 +1405,30 @@ export class WarSystem {
     }
     let rebelsIn = 0;
     let cpIn = 0;
-    for (const o of list) {
-      if (!o.fit) continue;
-      // Отбиваемая точка и всё, что ближе к городу (для внешнего двора — ещё шорт и лонг).
+    for (const o of this.ctx.entities.list) {
+      if (!o.fit || this.ctx.combat.spared(o)) continue;
+      // Отбиваемый двор и всё, что ближе к городу (для внешнего — ещё шорт и лонг, проходная).
       const at = this.sectionAt(f, o.x, o.y);
-      if (at < k * 2) continue;
-      if (o.faction === 'rebel') rebelsIn++;
-      else if (FACTIONS[o.faction].authority) cpIn++;
+      if (o.faction === 'rebel') {
+        if (at >= k * 2 || (at < 0 && this.ctx.map.zoneAtWorld(o.x, o.y)?.id === f.gatehouse)) rebelsIn++;
+      } else if (at === k * 2 && FACTIONS[o.faction].authority) cpIn++;
     }
-    f.rebelFree = rebelsIn === 0 && cpIn > 0 ? f.rebelFree + dt : 0;
-    if (this.time - f.heldSince >= W.holdTime && f.rebelFree >= W.retakeCalm) {
+    // retakeAt = Infinity — КПП не отбивают (отладка, тесты).
+    f.rebelFree = rebelsIn === 0 && cpIn > 0 && f.retakeAt < Infinity ? f.rebelFree + dt : 0;
+    if (f.rebelFree >= B.settle) {
       f.held = k;
       f.owner = 'combine';
       f.heldSince = this.time;
       f.rebelFree = 0;
       f.retakeAt = this.time + W.counterDelay;
-      f.nextCaptureAt = this.time + W.cooldown;
-      // Кто держал посты отбитой точки — назад на сбор.
+      if (f.capture) this.endCapture(f, false);
+      // Кто держал посты отбитого двора — назад на сбор.
       for (const r of f.squad) {
         const b = rebelBrain(r);
         if (b?.mode === 'hold' && b.post && this.pointOfPost(f, b.post) >= k) b.orderRegroup();
       }
       const all = f.held === 0;
-      this.ctx.law.log(`${f.name}: точка ${pt.name} отбита.${all ? ' КПП снова под контролем Протектората.' : ''}`, 'radio');
+      this.ctx.law.log(`${f.name}: двор ${pt.name} отбит.${all ? ' КПП снова под контролем Протектората.' : ''}`, 'radio');
       this.ctx.radio?.front('retake', f, pt);
       this.ctx.bus.emit('announce', { text: all ? `КПП отбит · ${f.name}` : `${pt.name} отбита` });
     }
@@ -1038,7 +1455,7 @@ export class WarSystem {
 
   /**
    * Тревога: патрули рядом стягиваются к точке и прочёсывают её (нападение, саботаж, побег…). Код
-   * жёлтый (yellow = true) — только когда нашли убитого патрульного в городе: проверки документов чаще.
+   * жёлтый (yellow = true) — только за серию убийств в городе (Escalation): проверки документов чаще.
    */
   raiseAlarm(x: number, y: number, what: string, yellow = false, info: AlarmInfo = {}): void {
     this.lastAlarmRaise = this.time;
@@ -1126,6 +1543,11 @@ export class WarSystem {
     this.redSince = this.time;
     this.curfewSince = this.time;
     this.calm = 0;
+    // Вакханалия: пока ВС заняты штурмом, решившиеся бегут к повстанцам (WAR.defect.red).
+    if (this.chaos) {
+      this.defectLeft += WAR.defect.red.perRed;
+      this.defectIn = 0;
+    }
     this.ctx.law.log(`Администрация: Код КРАСНЫЙ! ${why} — ${where}. Объявлен комендантский час. Граждане, немедленно пройдите в жилые блоки.`, 'world');
     this.ctx.bus.emit('alert', { code: 'red' });
     this.ctx.radio?.code('red');
@@ -1150,7 +1572,8 @@ export class WarSystem {
     let stormers = 0;
     let staged = 0;
     for (const c of entities.list) {
-      if (!c.fit) continue;
+      // Медик точек не держит и не берёт (config/mercy.ts).
+      if (!c.fit || this.ctx.combat.spared(c)) continue;
       const b = rebelBrain(c);
       if (b?.mode === 'storm' || (b?.mode === 'assault' && this.cityPush)) {
         stormers++;
@@ -1170,6 +1593,7 @@ export class WarSystem {
       if (n.wave && stormers > 0) for (const c of entities.list) if (c.alive && rebelBrain(c)?.mode === 'assault') rebelBrain(c)!.staged = false;
       n.wave = false;
       n.stagedSince = -1;
+      if (this.cityPush) this.exitLoad.clear();
     } else if (!n.wave) {
       if (staged > 0 && n.stagedSince < 0) n.stagedSince = this.time;
       // По таймеру — только если собралась хотя бы треть (иначе двое уходят на верную смерть),
@@ -1232,7 +1656,7 @@ export class WarSystem {
       f.owner = 'combine';
       f.capture = null;
       f.squad = [];
-      f.nextCaptureAt = this.time + WAR.capture.cooldown;
+      f.nextCaptureAt = this.time + WAR.capture.firstAfter;
     }
     this.infiltrators.clear();
     this.lastKnown.clear();
@@ -1280,6 +1704,13 @@ export class WarSystem {
     const M = WAR.mobilize;
     const red = this.code === 'red';
     if (!red) {
+      // Отбой красного: отметки «огонь на поражение» сняты, уличные звенья — к службе.
+      if (this.marked.size || this.warned.size || this.orders.size) {
+        this.marked.clear();
+        this.warned.clear();
+        this.orders.clear();
+      }
+      if (this.streets.teams.length) this.streets.release();
       if (!this.mobilized.size) return;
       for (const c of this.mobilized) {
         const b = c.brain;
@@ -1288,6 +1719,7 @@ export class WarSystem {
         if (c.alive && b.fsm.current === 'guard') b.fsm.change(b.idleState);
       }
       this.mobilized.clear();
+      this.vanguardPool.clear();
       this.rallySpots = null;
       return;
     }
@@ -1295,20 +1727,42 @@ export class WarSystem {
       const b = o.brain;
       if (o.alive && b instanceof OtaBrain && b.mode === 'post' && b.front >= 0) b.goHome();
     }
+    // Вакханалия: бегущий от ВС — огонь на поражение (задерживать некогда); с пощадой — сперва предупредят.
+    if (this.chaos && this.ctx.combat.mercy) this.updateMercy();
+    else if (this.chaos) {
+      for (const c of this.ctx.entities.list) {
+        if (c.alive && c.law.phase === 'fleeing' && !FACTIONS[c.faction].authority && !this.marked.has(c)) {
+          this.marked.add(c);
+          this.stats.marked++;
+        }
+      }
+    }
     const spots = (this.rallySpots ??= this.nexusSpots());
     if (!spots.length) return;
     const gate = poiWorld(this.ctx, 'nexus_gate') ?? spots[0];
     const taken = new Set<Vec2>();
+    // Вакханалия: в Управе — гарнизон WAR.streets.garrison, остальные — уличными звеньями.
+    let garrison = 0;
     for (const c of this.mobilized) {
       const b = c.brain;
-      if (c.alive && b instanceof CpBrain && b.rally) taken.add(b.rally);
+      if (c.alive && b instanceof CpBrain && b.rally && !this.streets.has(c) && !this.vanguardPool.has(c)) {
+        taken.add(b.rally);
+        garrison++;
+      }
     }
+    // Вахта участка (systems/Precinct.ts) — часть гарнизона, а не сверх него.
+    for (const c of this.ctx.entities.list) if (c.alive && c.role?.precinct) garrison++;
     let depot = 0;
-    for (const c of this.ctx.entities.list) {
+    // Звенья (WorldFeatures.fireteams): в гарнизон — ближние к воротам, а не кто раньше в списке: раньше в Управу бежали через весь
+    // город, а ближних слали на улицы. Патрульные — тоже в уличную оборону, вторым рубежом за ударными звеньями.
+    const front = this.ctx.vanguard.active;
+    const pool = front ? [...this.ctx.entities.list].sort((a, c) => Math.hypot(a.x - gate.x, a.y - gate.y) - Math.hypot(c.x - gate.x, c.y - gate.y)) : this.ctx.entities.list;
+    for (const c of pool) {
       const b = c.brain;
-      if (!c.alive || c.isPlayer || !(b instanceof CpBrain) || b.rally || c.law.phase !== 'none') continue;
+      if (!c.alive || c.isPlayer || !(b instanceof CpBrain) || b.rally || c.law.phase !== 'none' || this.streets.has(c)) continue;
       const kind = c.role?.kind;
-      const posted = !!b.guardPost || !!b.medicStation || b.duty === 'convoy' || b.duty === 'qm';
+      const patrol = front && !c.cadet && (b.duty === null || b.duty === 'squad') && c.fit && b.opPost < 0 && !b.scene && !b.crew && !b.target;
+      const posted = !!b.guardPost || !!b.medicStation || b.duty === 'convoy' || b.duty === 'qm' || patrol;
       // Тюрьму не бросают: охрана остаётся стеречь заключённых.
       if (!posted || kind === 'epu' || kind === 'bodyguard' || kind === 'inspector' || kind === 'officer' || kind === 'jailer' || kind === 'warden') continue;
       // Пара часовых остаётся стеречь склад.
@@ -1316,8 +1770,25 @@ export class WarSystem {
         depot++;
         continue;
       }
-      // Уже в Управе (посты у ворот и на ГЭС) — и так обороняют.
-      if (this.ctx.map.zoneAtWorld(b.guardPost?.x ?? -1, b.guardPost?.y ?? -1)?.kind === 'nexus') continue;
+      // Уже в Управе (посты у ворот и на ГЭС) — и так обороняют; часовые за мешками участка — тоже, хоть и стоят на улице.
+      // Гарнизон въездного КПП город не оставляет без границы.
+      if (c.role?.entry) continue;
+      if (c.role?.precinct || this.ctx.map.zoneAtWorld(b.guardPost?.x ?? -1, b.guardPost?.y ?? -1)?.kind === 'nexus') continue;
+      // Спецназ — в ударные звенья (systems/Vanguard): собирается у Управы, а трое рядом уходят звеном сразу, прямо с постов.
+      if (front && cpUnit(c.rank).id === 'su3') {
+        this.mobilized.add(c);
+        b.rally = spots[(garrison + this.mobilized.size) % spots.length];
+        b.rallyFacing = Math.atan2(gate.y - b.rally.y, gate.x - b.rally.x);
+        if (b.fsm.current !== 'fight' && b.fsm.current !== 'retreat') b.fsm.change('guard');
+        this.vanguardPool.add(c);
+        continue;
+      }
+      if (this.chaos && garrison >= WAR.streets.garrison) {
+        this.streets.enlist(c);
+        this.mobilized.add(c);
+        continue;
+      }
+      garrison++;
       // Ближайшее к воротам свободное место.
       let spot: Vec2 | null = null;
       for (const s of spots) if (!taken.has(s)) {
@@ -1331,6 +1802,167 @@ export class WarSystem {
       this.mobilized.add(c);
       if (b.fsm.current !== 'fight' && b.fsm.current !== 'retreat') b.fsm.change('guard');
     }
+  }
+
+  /** Красный код при вакханалии (WorldFeatures.chaos): улицы, огонь на поражение, перебежчики. */
+  get redChaos(): boolean {
+    return this.chaos && this.code === 'red';
+  }
+
+  /** Окликнул ли c патруль ВС при красном коде («в укрытие, или огонь») или уже бьют на поражение (redOrder). */
+  challenged(c: Character): boolean {
+    return this.marked.has(c) || this.warned.has(c) || this.orders.has(c);
+  }
+
+  /**
+   * Стреляет ли Протекторат по b на поражение (CombatSystem.shootOnSight): красный код при вакханалии — повстанец и без
+   * ствола, отмеченные (marked: не ушёл с улицы после окрика, бежит от ВС, разыскивается, грабит).
+   */
+  shootsAt(b: Character): boolean {
+    if (!this.redChaos) return false;
+    return this.marked.has(b) || (b.faction === 'rebel' && !b.disguised);
+  }
+
+  /** У КПП, за воротами или в пустоши — там, где идёт война, а не порядок в городе. */
+  atFront(p: Vec2): boolean {
+    const k = this.ctx.map.zoneAtWorld(p.x, p.y)?.kind;
+    return k === 'checkpoint' || k === 'outlands' || k === 'wasteland' || k === 'rebel_camp';
+  }
+
+  /**
+   * Пощада (MERCY.order): окрик → выстрел вверх → огонь на поражение. Послушался на любой ступени — уходит; медика не трогают вовсе.
+   * Сразу бьют только повстанца и бандита с оружием в руках.
+   */
+  private mercyOrder(cp: Character, o: Character, v: string): void {
+    const M = MERCY.order;
+    const { rng, law, combat, bus } = this.ctx;
+    if (o.faction !== 'rebel' && isMedic(o)) return;
+    const armed = v === 'weapon';
+    if (v === 'rebel' || (armed && o.gang >= 0)) {
+      this.markFire(cp, o);
+      return;
+    }
+    if (this.obeys(o)) return;
+    const s = this.orders.get(o);
+    if (!s || this.time - s.at > M.forget) {
+      this.orders.set(o, { step: 1, at: this.time });
+      this.stats.warned++;
+      cp.say(rng.pick(armed ? M.lines.armed : v === 'curfew' ? WAR.redFire.lines.warn : M.lines.stop), law.now, 2.2);
+      if (o.isPlayer) bus.emit('log', { text: armed ? M.player.armed : WAR.redFire.playerWarn, kind: 'law' });
+      this.heed(o, M.heed.cry);
+      return;
+    }
+    if (this.time - s.at < (armed ? M.armed : s.step === 1 ? M.grace : M.shot)) return;
+    if (armed || s.step === 2) {
+      this.markFire(cp, o);
+      return;
+    }
+    s.step = 2;
+    s.at = this.time;
+    if (combat.warnShot(cp, o)) this.stats.warnShots++;
+    cp.say(rng.pick(M.lines.shot), law.now, 2.2);
+    if (o.isPlayer) bus.emit('log', { text: M.player.shot, kind: 'law' });
+    this.heed(o, M.heed.shot);
+  }
+
+  /** Подчинился ли: без ствола и под крышей (игрок) или идёт туда (горожанин). */
+  private obeys(c: Character): boolean {
+    if (c.weapon) return false;
+    if (c.isPlayer) return !this.outdoors(c) && ROOFS.has(this.ctx.map.zoneAtWorld(c.x, c.y)?.kind ?? '');
+    return c.brain instanceof CitizenBrain && c.law.phase !== 'fleeing' && OBEYING.has(c.brain.fsm.current);
+  }
+
+  /** Предупреждали — огонь на поражение. */
+  private markFire(cp: Character, o: Character): void {
+    this.marked.add(o);
+    this.orders.delete(o);
+    this.stats.marked++;
+    cp.say(this.ctx.rng.pick(WAR.redFire.lines.fire), this.ctx.law.now, 2);
+    if (o.isPlayer) this.ctx.bus.emit('log', { text: WAR.redFire.playerFire, kind: 'law' });
+  }
+
+  /** NPC послушался (шанс p): бросил бежать к повстанцам или от ВС, убрал ствол — дальше сам уйдёт в укрытие. */
+  private heed(o: Character, p: number): void {
+    const { rng, law, combat } = this.ctx;
+    const b = o.law.savedBrain ?? o.brain;
+    if (o.isPlayer || !o.fit || !(b instanceof CitizenBrain || b instanceof DefectorBrain) || !rng.chance(p)) return;
+    this.stats.heeded++;
+    if (o.weapon) combat.equip(o, null);
+    if (o.law.phase === 'fleeing') law.release(o);
+    if (o.brain instanceof DefectorBrain) {
+      this.defectors.delete(o);
+      o.brain = new CitizenBrain(o, this.ctx);
+    }
+    o.say(rng.pick(MERCY.order.lines.heed), law.now, 2.2);
+  }
+
+  /**
+   * Раз в секунду при красном коде: бегущего от ВС (его «нарушением» не видят, LawSystem.observe) предупреждает тот, кто его видит;
+   * кто ушёл в укрытие — с того отметка снята; остались в городе одни медики повстанцев — уходят к своим, код из-за них не держится.
+   */
+  private updateMercy(): void {
+    const { entities, law } = this.ctx;
+    for (const c of entities.list) {
+      if (!c.alive || c.law.phase !== 'fleeing' || FACTIONS[c.faction].authority || this.marked.has(c)) continue;
+      const h = c.law.handler;
+      let cp = h && h.fit && !h.isPlayer && law.canSee(h, c) ? h : null;
+      if (!cp) for (const o of entities.near(c.x, c.y, VISION.npcRange, mercyNear)) if (o.faction === 'cp' && o.fit && !o.isPlayer && law.canSee(o, c)) cp = o;
+      if (cp) this.mercyOrder(cp, c, 'resisting');
+    }
+    for (const c of this.marked) {
+      if (!c.alive || c.hostile || c.faction === 'rebel' || !this.obeys(c)) continue;
+      this.marked.delete(c);
+      this.orders.set(c, { step: 1, at: this.time });
+      this.stats.pardoned++;
+      if (c.isPlayer) this.ctx.bus.emit('log', { text: MERCY.order.player.pardon, kind: 'law' });
+    }
+    let medics = 0;
+    for (const r of this.infiltrators) {
+      if (!r.alive || r.downed) continue;
+      if (r.isPlayer || !isMedic(r)) return;
+      medics++;
+    }
+    if (!medics) return;
+    for (const r of this.infiltrators) {
+      rebelBrain(r)?.withdraw();
+      this.infiltrators.delete(r);
+      this.lastKnown.delete(r);
+    }
+  }
+
+  /**
+   * ВС заметил нарушение v у o (CpBrain.lookAround). Красный код при вакханалии: не задерживать — окрик «в укрытие, или
+   * огонь»; не ушёл с улицы за WAR.redFire.grace с (и снова на глазах, и не идёт в укрытие) — огонь на поражение; бегущий, разыскиваемый,
+   * грабитель, бунтовщик, в запретной зоне (shootFor) — огонь сразу. true — разобрался (задерживать не надо); false —
+   * не красный код (как раньше).
+   */
+  redOrder(cp: Character, o: Character, v: string): boolean {
+    if (!this.redChaos) return false;
+    if (this.ctx.combat.mercy) {
+      if (!this.marked.has(o)) this.mercyOrder(cp, o, v);
+      return true;
+    }
+    const F = WAR.redFire;
+    const { rng, law } = this.ctx;
+    if (this.marked.has(o)) return true;
+    const hard = F.shootFor.includes(v) || o.law.phase === 'fleeing';
+    const w = this.warned.get(o);
+    // Идёт в укрытие или домой (горожанин в «укрыться» / «домой») — подчиняется: окрик, но не огонь.
+    const obeys = !hard && complying(o);
+    if (!hard && (w === undefined || this.time - w > F.forget)) {
+      this.warned.set(o, this.time);
+      this.stats.warned++;
+      cp.say(rng.pick(F.lines.warn), law.now, 2.2);
+      if (o.isPlayer) this.ctx.bus.emit('log', { text: F.playerWarn, kind: 'law' });
+      return true;
+    }
+    if (!hard && (obeys || this.time - w! < F.grace)) return true;
+    this.marked.add(o);
+    this.warned.delete(o);
+    this.stats.marked++;
+    cp.say(rng.pick(F.lines.fire), law.now, 2);
+    if (o.isPlayer) this.ctx.bus.emit('log', { text: F.playerFire, kind: 'law' });
+    return true;
   }
 
   /** Места обороны Управы: якоря его зоны не дальше reach px от ворот, через spacing px, ближе к воротам — раньше. */
@@ -1358,7 +1990,7 @@ export class WarSystem {
    * WAR.holdKeep бойцов на каждом КПП, идут на прорыв (прорвавшиеся → красный код).
    */
   private updateCityPush(): void {
-    const breached = this.fronts.filter((f) => f.held >= f.points.length);
+    const breached = this.fronts.filter((f) => (WAR.cityPushOn === 'all' ? f.held >= f.points.length : f.owner === 'rebels'));
     const on = WAR.cityPushOn === 'all' ? this.fronts.length > 0 && breached.length === this.fronts.length : breached.length > 0;
     if (!on) {
       this.cityPush = false;
@@ -1401,9 +2033,13 @@ export class WarSystem {
   /**
    * Прорванный КПП: граждане (не лоялисты) бегут туда и становятся повстанцами. По одному раз в
    * WAR.defect.every с, не больше WAR.defect.max одновременно. КПП отбит — бегущие возвращаются.
+   * Вакханалия (chaos, WAR.defect.red): бегут и при красном коде — чаще, больше разом, ближние к прорыву охотнее, — и
+   * не во внутренний двор, а до внешней точки (у своих).
    */
   private updateDefection(dt: number): void {
     const D = WAR.defect;
+    const R = D.red;
+    const red = this.chaos && this.code === 'red';
     const open = this.fronts.filter((f) => f.owner === 'rebels');
     for (const c of this.defectors) {
       const b = c.brain;
@@ -1421,58 +2057,95 @@ export class WarSystem {
         this.defectors.delete(c);
         continue;
       }
-      if (this.sectionAt(f, c.x, c.y) >= 0) this.defect(c, f);
+      // Принимают у своих: во внешнем дворе (toOuter), прежде — уже в коридоре КПП.
+      const at = this.sectionAt(f, c.x, c.y);
+      if ((b as DefectorBrain).toOuter ? at === 0 : at >= 0) this.defect(c, f);
     }
     const citizens = this.ctx.entities.list.filter((c) => c.alive && c.faction === 'citizen').length;
     if (this.citizensAtStart < 0) this.citizensAtStart = citizens;
     if (open.length === 0) this.defectLeft = 0;
-    if (open.length === 0 || this.curfew || this.defectLeft <= 0 || citizens <= this.citizensAtStart * D.minShare) return;
+    if (open.length === 0 || (this.curfew && !red) || this.defectLeft <= 0 || citizens <= this.citizensAtStart * D.minShare) return;
+    // Армия и так велика — город не пустеет в лагерь с каждым кодом (WAR.defect.red.armyMax).
+    if (this.chaos && this.command.army.reduce((n, c) => n + (c.alive ? 1 : 0), 0) >= R.armyMax) return;
     this.defectIn -= dt;
-    if (this.defectIn > 0 || this.defectors.size >= D.max) return;
+    if (this.defectIn > 0 || this.defectors.size >= (red ? R.max : D.max)) return;
     const { rng } = this.ctx;
-    this.defectIn = rng.range(D.every[0], D.every[1]);
+    const every = red ? R.every : D.every;
+    this.defectIn = rng.range(every[0], every[1]);
+    const maxLoyalty = red ? R.maxLoyalty : D.maxLoyalty;
     const pool = this.ctx.entities.list.filter(
       (c) => c.alive && !c.isPlayer && c.faction === 'citizen' && c.gang < 0 && c.brain instanceof CitizenBrain && c.law.phase === 'none' &&
-        c.loyalty < D.maxLoyalty && this.ctx.map.levelAt(c.x, c.y) === 'city' && !this.defectors.has(c),
+        c.loyalty < maxLoyalty && this.ctx.map.levelAt(c.x, c.y) === 'city' && !this.defectors.has(c),
     );
     if (!pool.length) return;
-    // Беглецы бегут первыми — им в городе всё равно не жить.
-    const c = pool.find((o) => o.profession === 'fugitive') ?? rng.pick(pool);
-    const f = open.reduce((best, o) => (Math.hypot(o.innerGate.x - c.x, o.innerGate.y - c.y) < Math.hypot(best.innerGate.x - c.x, best.innerGate.y - c.y) ? o : best));
+    const gateD = (o: Character, f: Front) => Math.hypot(f.innerGate.x - o.x, f.innerGate.y - o.y);
+    const nearestFront = (o: Character) => open.reduce((best, f) => (gateD(o, f) < gateD(o, best) ? f : best));
+    // Беглецы бегут первыми — им в городе всё равно не жить. При красном коде решаются те, кому ближе к прорыву.
+    let c = pool.find((o) => o.profession === 'fugitive') ?? null;
+    if (!c && red) {
+      for (let k = 0; k < R.pick; k++) {
+        const o = rng.pick(pool);
+        if (!c || gateD(o, nearestFront(o)) < gateD(c, nearestFront(c))) c = o;
+      }
+    }
+    c ??= rng.pick(pool);
+    const f = nearestFront(c);
     this.economy().leaveQueue(c);
-    c.brain = new DefectorBrain(f.index, this.ctx);
+    this.releaseShelter(c);
+    c.brain = new DefectorBrain(f.index, this.ctx, this.chaos);
     this.defectors.add(c);
     this.defectLeft--;
-    c.say(rng.pick(D.lines), this.ctx.law.now, 3);
+    c.say(rng.pick(red ? R.lines : D.lines), this.ctx.law.now, 3);
   }
 
   private economy() {
     return this.ctx.economy;
   }
 
-  /** Гражданин добрался до прорванного КПП (или игрок нажал E) — теперь он повстанец. */
+  /**
+   * Гражданин добрался до прорванного КПП (или игрок нажал E) — теперь он повстанец. Вакханалия (chaos, WAR.defect.red):
+   * беглый, вор, отброс и доля soldierChance остальных — солдаты (в отряд КПП), прочие — новобранцы (пистолет, в лагерь).
+   */
   defect(c: Character, f: Front): void {
     const { rng } = this.ctx;
+    const R = WAR.defect.red;
+    const soldier = c.isPlayer || !this.chaos || R.soldierFrom.includes(c.profession ?? '') || rng.chance(R.soldierChance);
+    const prof = soldier ? 'rebel_soldier' : 'rebel_recruit';
+    const rank = soldier ? REBEL_UNIT.soldier : REBEL_UNIT.recruit;
     this.defectors.delete(c);
     c.faction = 'rebel';
-    c.rank = REBEL_UNIT.soldier;
+    c.rank = rank;
     c.division = null;
-    c.profession = 'rebel_soldier';
+    c.profession = prof;
     c.disguised = false;
     c.carrying = false;
     this.ctx.law.declare(c, 'rebel');
     this.ctx.law.clear(c);
-    equipKit(c, 'rebel_soldier', this.ctx);
+    equipKit(c, prof, this.ctx);
     this.stats.defected++;
-    this.ctx.law.log(`${f.name}: ${c.isPlayer ? 'вы примкнули' : `${c.name} примкнул(а)`} к сопротивлению.`, 'radio');
+    if (!soldier) this.stats.recruits++;
+    const where = this.chaos ? `${f.name}, ${f.points[0]?.name ?? 'КПП'}` : f.name;
+    const as = this.chaos && !c.isPlayer ? (soldier ? ' — солдатом' : ' — новобранцем') : '';
+    this.ctx.law.log(`${where}: ${c.isPlayer ? 'вы примкнули' : `${c.name} примкнул(а)`} к сопротивлению${as}.`, 'radio');
     if (c.isPlayer) {
       this.ctx.bus.emit('defected', { who: c });
       return;
     }
+    // Гражданское — долой: боец в форме своей профессии (PawnRenderer.defaultKit), а не горожанин с автоматом (одежда
+    // перекрывает форму стороны; equipKit оставляет её подпольщикам под личиной).
+    c.gear = {};
+    refreshClothes(c);
     // Теперь — боец армии сопротивления (погибнет — вернётся из лагеря).
-    c.role = { ...armySpec('rebel_soldier', 'rebel_soldier', REBEL_UNIT.soldier), name: c.name };
+    c.role = { ...armySpec(prof, prof, rank), name: c.name };
     const b = new RebelBrain(c, this.ctx, f.index, Infinity);
     c.brain = b;
+    if (this.chaos) c.say(rng.pick(soldier ? R.joined.soldier : R.joined.recruit), this.ctx.law.now, 2.5);
+    if (!soldier) {
+      // Новобранец — в лагерь армии: учиться, ждать наступления (из лагеря берут на линию, подносчиком, в резерв).
+      b.withdraw();
+      this.command.join(c);
+      return;
+    }
     const posts = f.posts.length ? f.posts : [f.midGate];
     b.orderHold(rng.pick(posts));
     this.command.join(c);
@@ -1514,6 +2187,100 @@ export class WarSystem {
     return this.time - f.lastShot < WAR.activeWindow;
   }
 
+  /** Кто ждёт своих, чтобы вернуться на пост вместе (FIRETEAMS.muster): с какого времени; по фронтам — до какого времени дорога открыта. */
+  private readonly waiting = new Map<Character, number>();
+  private readonly goUntil: number[] = [];
+
+  /**
+   * Часовой КПП возвращается на пост post, а там бой (осторожный бой, FIRETEAMS.muster): где подождать своих — в бункере или у
+   * внутренних ворот, что ближе; null — идти: у поста уже есть свои, собралось звено или ждут слишком долго. Раньше шли по одному и
+   * по одному же ложились.
+   */
+  postWait(c: Character, post: Vec2): Vec2 | null {
+    const f = c.brain instanceof CpBrain ? this.fronts[c.brain.front] : undefined;
+    if (!f || !this.ctx.combat.careful) return null;
+    if (f.held >= f.points.length || f.owner === 'rebels') return this.breachWait(c, f);
+    const M = FIRETEAMS.muster;
+    const calm = this.sinceShot(f) > M.active;
+    if (calm || Math.hypot(c.x - post.x, c.y - post.y) < M.near || this.time < (this.goUntil[f.index] ?? -1)) {
+      this.waiting.delete(c);
+      return null;
+    }
+    const nav = this.ctx.nav;
+    const at: Vec2[] = [f.innerGate];
+    if (f.bunker.length) {
+      const a = f.bunker[c.id % f.bunker.length];
+      at.push({ x: nav.worldX(a), y: nav.worldY(a) });
+    }
+    const spot = at.reduce((p, q) => (Math.hypot(q.x - c.x, q.y - c.y) < Math.hypot(p.x - c.x, p.y - c.y) ? q : p));
+    // Уже миновал место сбора, ближе к посту — назад не идёт.
+    if (Math.hypot(post.x - c.x, post.y - c.y) < Math.hypot(post.x - spot.x, post.y - spot.y) - 40) return null;
+    let mates = 0;
+    for (const o of this.ctx.entities.near(post.x, post.y, M.around, postNear)) if (o !== c && o.fit && FACTIONS[o.faction].authority) mates++;
+    if (mates >= M.mates) return null;
+    const since = this.waiting.get(c) ?? this.time;
+    this.waiting.set(c, since);
+    let n = 0;
+    for (const o of this.waiting.keys()) if (o.fit && Math.hypot(o.x - c.x, o.y - c.y) < M.spread && Math.hypot(o.x - spot.x, o.y - spot.y) < M.spread) n++;
+    if (n >= M.group || this.time - since > M.wait) {
+      this.goUntil[f.index] = this.time + M.go;
+      for (const o of [...this.waiting.keys()]) if (!o.fit || (o.brain instanceof CpBrain && o.brain.front === f.index)) this.waiting.delete(o);
+      this.stats.postGroups++;
+      return null;
+    }
+    return spot;
+  }
+
+  /**
+   * КПП взят повстанцами: внутренние ворота у врага, и сбор — в городе, за углами позади заслона (WAR.retakeMuster), даже если
+   * на КПП тихо. Собралась группа (или ждут долго, но не вдвоём) — отбивать идут вместе; кто уже на КПП — бьётся там.
+   */
+  private breachWait(c: Character, f: Front): Vec2 | null {
+    const M = WAR.retakeMuster;
+    if (!this.inCity(c.x, c.y) || this.time < (this.goUntil[f.index] ?? -1)) {
+      this.waiting.delete(c);
+      return null;
+    }
+    if (!this.musterAt.has(f.index)) this.musterAt.set(f.index, this.musterSpots(f));
+    const spots = this.musterAt.get(f.index)!;
+    if (!spots.length) return null;
+    const spot = spots[c.id % spots.length];
+    const since = this.waiting.get(c) ?? this.time;
+    this.waiting.set(c, since);
+    let n = 0;
+    for (const o of this.waiting.keys()) if (o.fit && o.brain instanceof CpBrain && o.brain.front === f.index && Math.hypot(o.x - f.apron.x, o.y - f.apron.y) < M.reach) n++;
+    if (n < M.group && !(this.time - since > M.wait && n >= M.least)) return spot;
+    this.goUntil[f.index] = this.time + M.go;
+    for (const o of [...this.waiting.keys()]) if (!o.fit || (o.brain instanceof CpBrain && o.brain.front === f.index)) this.waiting.delete(o);
+    this.stats.postGroups++;
+    return null;
+  }
+
+  /** Где ждут своих перед отбитием КПП: улица в WAR.retakeMuster.radius px от выхода, откуда ни одного выхода не видно. */
+  private musterSpots(f: Front): Vec2[] {
+    const M = WAR.retakeMuster;
+    const { map, nav } = this.ctx;
+    // Кучно, вокруг одного места на улице за заслоном: по обе стороны проспекта группа не соберётся.
+    const l = Math.hypot(f.apron.x - f.outerGate.x, f.apron.y - f.outerGate.y) || 1;
+    const mid = (M.radius[0] + M.radius[1]) / 2;
+    const rear = { x: f.apron.x + ((f.apron.x - f.outerGate.x) / l) * mid, y: f.apron.y + ((f.apron.y - f.outerGate.y) / l) * mid };
+    const cand: { p: Vec2; d: number }[] = [];
+    for (const a of nav.walkable) {
+      const p = { x: nav.worldX(a), y: nav.worldY(a) };
+      const d = Math.hypot(p.x - f.apron.x, p.y - f.apron.y);
+      if (d < M.radius[0] || d > M.radius[1] || !this.inCity(p.x, p.y) || !this.outdoors(p)) continue;
+      if ([f.apron, ...f.cityExits].some((e) => Math.hypot(e.x - p.x, e.y - p.y) < M.radius[0] || lineOfSight(map, p.x, p.y, e.x, e.y))) continue;
+      cand.push({ p, d: Math.hypot(p.x - rear.x, p.y - rear.y) });
+    }
+    cand.sort((u, v) => u.d - v.d);
+    const out: Vec2[] = [];
+    for (const c of cand) {
+      if (out.every((o) => Math.hypot(o.x - c.p.x, o.y - c.p.y) >= M.spacing)) out.push(c.p);
+      if (out.length >= M.group + 2) break;
+    }
+    return out;
+  }
+
   /** Сколько секунд у КПП не стреляли. */
   sinceShot(f: Front): number {
     return this.time - f.lastShot;
@@ -1553,10 +2320,16 @@ export class WarSystem {
       this.mobilizeTimer = WAR.mobilize.every;
       this.updateMobilize();
     }
+    if (this.code === 'red') this.streets.update(dt);
+    this.assault.update(dt);
     this.blockadeTimer -= dt;
     if (this.blockadeTimer <= 0) {
       this.blockadeTimer = WAR.blockade.every;
       this.updateBlockade();
+      for (const f of this.fronts) {
+        this.updateYield(f);
+        this.updateHelp(f);
+      }
     }
     this.corpseScan -= dt;
     if (this.corpseScan <= 0) {
@@ -1586,6 +2359,8 @@ export class WarSystem {
           continue;
         }
         if (b.mode !== 'assault' && !pushHere) continue;
+        // Пробился первым — держится у выхода, пока не пробьются остальные (updateGate).
+        if (!pushHere && this.atGate(f)) continue;
         f.squad.splice(f.squad.indexOf(r), 1);
         if (b.mode === 'storm' || b.mode === 'infiltrate') continue;
         this.infiltrators.add(r);
@@ -1597,6 +2372,7 @@ export class WarSystem {
         if (pushHere && this.code !== 'red') this.declareRed(f.name, 'КПП прорван, повстанцы штурмуют Управу');
       }
       this.updateCapture(f, dt);
+      this.updateGate(f);
       if (!f.assaultAnnounced && f.squad.some((r) => rebelBrain(r)?.mode === 'assault')) {
         f.assaultAnnounced = true;
         this.ctx.law.log(`${f.name}: повстанцы идут на прорыв!`, 'radio');
@@ -1665,3 +2441,11 @@ export class WarSystem {
 
 /** Гражданские: их тела тоже оцепляют (следователь SU.01 и медик). */
 const CIVIL: ReadonlySet<string> = new Set(['citizen', 'cwu', 'vort']);
+
+/** Подчиняется ли комендантскому часу: горожанин идёт в укрытие или домой (как Escalation.complying). */
+function complying(c: Character): boolean {
+  const b = c.brain;
+  if (!(b instanceof CitizenBrain)) return false;
+  const s = b.fsm.current;
+  return s === 'shelter' || s === 'home';
+}

@@ -4,13 +4,18 @@
  * PawnRenderer.drawPawn, только итог — не рисунок, а список деталей и цветов для пиксельного рисовальщика.
  */
 import { PAWN } from '../../config/pawns';
-import { CLOTHES, type HatId, type NeckId, type OuterId, type PatternId, type TopId } from '../../config/clothes';
+import { CLOTHES, type HatId, type NeckId, type OuterId, type PatternId, type ShoeId, type TopId } from '../../config/clothes';
 import type { KitLook } from '../../config/uniforms';
 import { cpUnit } from '../../config/factions';
 import { WEAPON_POSE } from '../../config/weaponSprites';
 import { PIXEL } from '../../config/pixelPawns';
 import { accessoriesOf } from '../pawnArmor';
-import { shade as tone } from './grid';
+import { mix, shade as tone } from './grid';
+import { cpClothBand, cpDetailsOf, cpLegKey, type CpDetails } from './cpDetails';
+import { agentOf, type AgentWear } from '../agentKit';
+import { civilOf, type CivilLook } from './civilLook';
+import { civilHatted, civilWears, sleeveKey } from './civilWear';
+import { CIVIL } from '../../config/civilWear';
 import { tacticalFace } from '../pawnTactical';
 import { hidesHair } from '../pawnClothes';
 import { bootColor, handColor, hairStyleOf, kitLookOf, outfitOf, pick, type HairStyle, type Outfit, type PawnLook } from '../PawnRenderer';
@@ -45,6 +50,8 @@ export interface PixelSpec {
   nvg: boolean;
   face: FaceGear | null;
   faceColor: string;
+  /** Платок на лице поверх очков (глаза и рот — разные зоны): цвет; нет — null. */
+  mouth: string | null;
   lens: string;
   filter: string;
   filterRing: string;
@@ -67,12 +74,25 @@ export interface PixelSpec {
   frayed: boolean;
   armor: ArmorKind | null;
   armorColor: string;
+  /** Мягкий жилет ВС вместо жёстких пластин (патрульный, офицер, инструктор). */
+  armorLight: boolean;
+  /** Личные детали бойца ВС (cpDetails): антенна, повязка, подсумки…; нет — null. */
+  detail: CpDetails | null;
+  /** Вещи следователя и его мелочи (agentCoat): только надетое; ничего нет — null. */
+  agent: AgentWear | null;
+  /** Горожанин (civilWear): личные детали; одежда и убор — подробными картами; вид обуви. У формы и брони — нет. */
+  civ: CivilLook | null;
+  fine: boolean;
+  fineHat: boolean;
+  shoe: ShoeId | null;
   belt: string | null;
   rope: boolean;
   pads: string | null;
   bigPads: boolean;
   cape: string | null;
   pack: string | null;
+  /** Жёсткий ранец ВС (короб с буквами), а не мягкий рюкзак. */
+  packHard: boolean;
   tank: string | null;
   bag: string | null;
   apron: string | null;
@@ -84,6 +104,8 @@ export interface PixelSpec {
   neckColor: string;
   tie: string | null;
   band: string | null;
+  /** Опознавательная лента по каске (десант — systems/Airlift). */
+  mark: string | null;
   /** Нашивка на плече (армия — молния «Грозы»). */
   patch: string | null;
   acc: Set<string>;
@@ -98,15 +120,29 @@ export interface PixelSpec {
   holes: number;
   stains: number;
   camo: string[] | null;
+  /** Камуфляж только на штанах (бойцы ВС); нет — как у костюма. */
+  legCamo: string[] | null;
   pants: string;
   boots: string;
   hand: string;
   sleeve: string;
-  /** Светится в темноте (линзы, визор, маячок). */
+  /**
+   * Светится в темноте — цветом этого огня (Lighting.pawnGlows): визор и энергия брони Легиона, огни закрытого
+   * шлема спецотряда, глаз санитара, маячок поднадзорного. Линзы противогаза не светятся.
+   */
   glow: string | null;
+  /** Энергия силовой брони Легиона (ядро на груди, каналы, огни модулей) — цвет; нет — простые пластины. */
+  energy: string | null;
+  /** Гребень на шлеме и наплечниках (претор). */
+  crest: boolean;
+  /** Наколенники (армия) и поножи с наколенником (силовая броня); наручи на предплечьях. */
+  knees: string | null;
+  greaves: string | null;
+  bracers: string | null;
 }
 
 const G = PAWN.gear;
+const GP = PIXEL.gear;
 
 function blank(look: PawnLook): PixelSpec {
   const seed = look.seed;
@@ -132,6 +168,7 @@ function blank(look: PawnLook): PixelSpec {
     nvg: false,
     face: null,
     faceColor: G.mask,
+    mouth: null,
     lens: G.lens,
     filter: G.filter,
     filterRing: G.filter,
@@ -158,6 +195,14 @@ function blank(look: PawnLook): PixelSpec {
     bigPads: false,
     cape: null,
     pack: null,
+    packHard: false,
+    armorLight: false,
+    detail: null,
+    agent: null,
+    civ: null,
+    fine: false,
+    fineHat: false,
+    shoe: null,
     tank: null,
     bag: null,
     apron: null,
@@ -169,6 +214,7 @@ function blank(look: PawnLook): PixelSpec {
     neckColor: '#7a4a3a',
     tie: null,
     band: look.band ?? null,
+    mark: null,
     patch: null,
     acc: new Set(),
     trim: G.trim,
@@ -182,27 +228,39 @@ function blank(look: PawnLook): PixelSpec {
     holes: 0,
     stains: 0,
     camo: null,
+    legCamo: null,
     pants: CLOTHES.pants.middle,
     boots: bootColor(look),
     hand: handColor(look),
     sleeve: look.color,
     glow: null,
+    energy: null,
+    crest: false,
+    knees: null,
+    greaves: null,
+    bracers: null,
   };
 }
 
-/** Одежда из ателье: низ, верх, юбка, убор, шея, мелочи, поношенность. */
-function dress(p: PixelSpec, look: PawnLook): void {
+/**
+ * Одежда из ателье: низ, верх, юбка, убор, шея, мелочи, поношенность. over — поверх одежды роли, уже разобранной
+ * (outfit): своего низа нет — под пальто остаются её комбинезон и брюки, убор — вместо её кепки.
+ */
+function dress(p: PixelSpec, look: PawnLook, over = false): void {
   const C = look.clothes!;
+  const under = over && !!C.noTop;
   if (!C.bare) {
-    p.top = C.topColor;
-    p.topKind = C.top;
-    p.pattern = C.pattern && C.pattern !== 'plain' ? C.pattern : null;
-    p.pattern2 = C.pattern2 ?? p.top;
+    if (!under) {
+      p.top = C.topColor;
+      p.topKind = C.top;
+      p.pattern = C.pattern && C.pattern !== 'plain' ? C.pattern : null;
+      p.pattern2 = C.pattern2 ?? p.top;
+    }
     p.outer = C.outer ?? null;
     p.outerColor = C.outerColor ?? p.top;
     p.outerTrim = C.trim ?? null;
     p.skirt = C.top === 'dress' ? C.skirt ?? C.topColor : C.skirt ?? null;
-    p.pants = C.pants ?? CLOTHES.pants[C.tier];
+    if (!under) p.pants = C.pants ?? CLOTHES.pants[C.tier];
     p.sleeve = p.outer ? p.outerColor : p.top;
     p.frayed = !!C.frayed;
     p.rope = !!C.rope;
@@ -217,6 +275,9 @@ function dress(p: PixelSpec, look: PawnLook): void {
     p.stains = C.stains ?? 0;
     p.collar = null;
     p.zip = false;
+    // Пальто закрывает жилет со светоотражателем и крест на халате.
+    p.hivis = null;
+    p.cross = null;
   }
   if (C.boots) p.boots = C.boots;
   if (C.neck) {
@@ -224,7 +285,7 @@ function dress(p: PixelSpec, look: PawnLook): void {
     p.neckColor = C.neckColor ?? '#7a4a3a';
   }
   if (C.glasses) p.glasses = true;
-  if (C.hat && !p.head) {
+  if (C.hat && (over || !p.head)) {
     p.head = C.hat;
     p.headColor = C.hatColor ?? '#4a4238';
     p.headTrim = C.hatTrim ?? tone(p.headColor, -0.3);
@@ -232,6 +293,77 @@ function dress(p: PixelSpec, look: PawnLook): void {
   if (hidesHair(C)) p.hairStyle = 'bald';
 }
 
+/**
+ * Вещи следователя — каждая сама по себе: плащ, костюм, скрытый бронежилет, убор, шарф, очки или маска, сумка. Чего на
+ * человеке нет, того нет и в рисунке; мелочи надетого (оттенок, подкладка, галстук, жетон, рация) — по внешности
+ * (agentOf). Борода, усы и сигарета — у самого следователя, без них он и раздетый.
+ */
+function agentPieces(p: PixelSpec, look: PawnLook, K: KitLook): void {
+  const A = GP.agent;
+  const coat = K.coat === 'agent';
+  const suit = !!K.suit;
+  const su1 = look.faction === 'cp' && cpUnit(look.rank).unit === 'su1';
+  const hat = K.head === 'cap' || K.head === 'fedora' || K.head === 'beanie' || K.head === 'flatcap' ? K.head : null;
+  const eyes = K.face === 'shades' || K.face === 'glasses' ? K.face : null;
+  const mask = K.face === 'medmask';
+  if (!su1 && !coat && !suit && !hat && !eyes && !mask && !K.scarf && !K.sling) return;
+  const s = agentOf(look.seed);
+  const shown = !K.covert;
+  // Лицо не закрыто ни маской, ни глухим шлемом.
+  const open = !p.face && p.head !== 'recon' && p.head !== 'marine';
+  const hood = coat && !p.head && s.hat === 'hood';
+  const vest = !!K.soft && (s.under === 'armor' || !suit);
+  const a: AgentWear = {
+    ...s,
+    on: coat ? 'coat' : suit && !p.outer ? 'suit' : null,
+    own: suit ? null : p.top,
+    cut: K.cut ?? s.cut,
+    under: vest ? 'armor' : !suit || s.under === 'armor' ? 'shirt' : s.under,
+    neck: K.scarf ?? (coat && s.neck === 'collar' ? 'collar' : 'none'),
+    letters: shown ? s.letters : 'none',
+    badge: !shown || !suit ? 'none' : s.badge === 'chest' && !coat ? 'belt' : s.badge,
+    hat: hat ?? (hood ? 'hood' : 'none'),
+    // На лбу — только без убора.
+    eyes: eyes === 'shades' && s.eyes === 'up' && !p.head ? 'up' : eyes ?? 'none',
+    face: mask ? 'mask' : su1 && open && s.face !== 'mask' ? s.face : 'none',
+    hands: coat ? s.hands : 'bare',
+    arm: coat && shown ? s.arm : 'none',
+    pocket: coat && shown ? s.pocket : 'none',
+    back: coat && shown ? s.back : 'none',
+    sling: K.sling ?? 'none',
+    ear: (coat || suit) && shown && open ? s.ear : 'none',
+  };
+  // Борода — не с длинными волосами и пучком.
+  if ((p.hairStyle === 'long' || p.hairStyle === 'bun') && (a.face === 'beard' || a.face === 'moustache')) a.face = 'none';
+  p.agent = a;
+  if (suit) {
+    const turtle = a.under === 'turtle';
+    p.top = turtle ? A.turtles[a.turtle] : A.shirts[a.shirt].W;
+    p.topKind = turtle ? 'turtleneck' : 'shirt';
+    p.pattern = null;
+    p.camo = null;
+    if (!p.outer) p.sleeve = p.top;
+    else if (!turtle) p.tie = A.ties[a.tie].K;
+    p.pants = A.pants[a.pants];
+    p.boots = look.clothes?.boots ?? A.boots[a.boots];
+  }
+  if (coat) {
+    p.outer = 'trench';
+    p.outerColor = A.coats[a.coat];
+    p.sleeve = p.outerColor;
+  }
+  // Навесное юнита (рация, фонарь на броне) — только с бронёй: у плаща своё.
+  if (su1 && !p.armor) p.acc = new Set();
+  if (suit || su1) p.hand = p.skin;
+  if (a.hands !== 'bare') p.hand = A.hands[a.hands];
+  if (hood) { p.head = 'hood'; p.headColor = p.outerColor; p.headTrim = tone(p.outerColor, -0.3); }
+  if (a.eyes === 'glasses') p.glasses = true;
+  if (mask) { p.face = 'scarf'; p.faceColor = A.mask; }
+  if (K.scarf) { p.neck = 'scarf'; p.neckColor = A.scarves[K.scarf]; }
+  if (K.sling === 'brown' || K.sling === 'dark') p.bag = A.satchels[K.sling];
+  if (a.arm === 'patch') p.patch = A.patch;
+  else if (a.arm !== 'none') p.band ??= A.arms[a.arm];
+}
 
 /** Форма по частям (ВС, армия, «Гроза» и всякий, кто надел части формы). */
 function kit(p: PixelSpec, look: PawnLook, K: KitLook, base: string): void {
@@ -243,8 +375,16 @@ function kit(p: PixelSpec, look: PawnLook, K: KitLook, base: string): void {
   p.trim = K.trim ?? (cp ? look.color : army ? ((army.armband as string | undefined) ?? PAWN.tactical.lambda) : G.trim);
   p.acc = cp ? accessoriesOf(PAWN.cpUnits[cpUnit(look.rank).unit], look.seed) : army ? accessoriesOf(army, look.seed) : new Set<string>();
   for (const a of ['coat', 'cape', 'pack']) p.acc.delete(a);
-  if (civil) dress(p, look);
-  else {
+  if (civil) {
+    dress(p, look);
+    // Гражданская куртка поверх рубахи формы — под курткой рубаха формы, а не серая футболка.
+    if (C!.noTop && (K.fatigues || K.shirt)) {
+      p.top = (K.fatigues ?? K.shirt)!;
+      p.topKind = K.fatigues ? 'fatigues' : 'uniform';
+      p.camo = K.fatigues && K.camo ? K.camo.split(' ').filter(Boolean) : null;
+      p.pants = shade(p.top);
+    }
+  } else {
     p.top = K.fatigues ?? K.shirt ?? (cp ? (PAWN.outfits.cp.base as string) : base);
     p.topKind = K.fatigues ? 'fatigues' : 'uniform';
     p.camo = K.fatigues && K.camo ? K.camo.split(' ').filter(Boolean) : null;
@@ -255,32 +395,47 @@ function kit(p: PixelSpec, look: PawnLook, K: KitLook, base: string): void {
   p.boots = cp || army ? G.boot : p.boots;
   if (K.armor) {
     p.armor = K.armor;
+    p.armorLight = K.armor === 'flak' && !!K.light;
     p.armorColor = K.armorColor ?? (K.armor === 'flak' ? G.flak : K.armor === 'recon' ? G.reconArmor : K.armor === 'marine' ? '#2b2e33' : '#4a5234');
   } else if (look.vest) {
     p.armor = 'vest';
     p.armorColor = look.vest;
+  } else if (K.soft && !K.suit && K.coat !== 'agent') {
+    // Скрытый бронежилет без своих костюма и плаща — поверх того, что надето.
+    p.armor = 'vest';
+    p.armorColor = GP.agent.armor.K;
   }
   p.belt = K.belt ?? (K.armor ? (PAWN.outfits.cp.belt as string) : p.belt);
   if (K.armor === 'marine') {
     p.pads = p.armorColor;
     p.bigPads = true;
+    p.greaves = p.armorColor;
+    p.bracers = p.armorColor;
   } else if (p.acc.has('bigPads')) p.pads = p.armorColor;
+  // Наколенники — у армии в плитнике или разгрузке и у спецотряда ВС.
+  if (army && (K.armor === 'plate' || K.armor === 'chest')) p.knees = GP.knee;
+  cpPlates(p);
   if (K.coat === 'greatcoat') {
     p.outer = 'greatcoat';
     p.outerColor = K.coatColor ?? '#1f2328';
+    p.sleeve = p.outerColor;
   }
   if (K.coat === 'cape') p.cape = K.coatColor ?? '#6e1414';
-  if (K.pack && K.armor !== 'marine') p.pack = K.packColor ?? G.pack;
+  if (K.pack && K.armor !== 'marine') {
+    p.pack = K.packColor ?? G.pack;
+    p.packHard = !K.packColor;
+  }
   if (p.acc.has('tank')) p.tank = G.tank;
   if (K.head) {
     p.head = K.head;
     p.headColor = K.headColor ?? (K.head === 'peaked' || K.head === 'cadet' ? G.cap : G.helmet);
-    p.headTrim = p.trim;
+    const plain = K.head in GP.agent.hats;
+    p.headTrim = plain ? tone(p.headColor, -0.3) : p.trim;
     p.headCamo = K.headCamo ? K.headCamo.split(' ').filter(Boolean) : null;
     p.hgoggles = K.hgoggles ?? null;
     p.nvg = !!K.nvg;
     if (K.head === 'flak' || K.head === 'mich') p.hairStyle = 'bald';
-    else if (K.head !== 'recon' && K.head !== 'marine') p.hairStyle = 'short';
+    else if (!plain && K.head !== 'recon' && K.head !== 'marine') p.hairStyle = 'short';
   } else if (look.helmet) {
     p.head = 'mich';
     p.headColor = look.helmet;
@@ -291,19 +446,20 @@ function kit(p: PixelSpec, look: PawnLook, K: KitLook, base: string): void {
     p.eye = K.eye ?? G.reconGlow;
     p.eyes = K.eyes ?? 1;
     p.glow = p.eye;
+    p.energy = p.eye;
   } else if (K.head === 'recon') {
     p.visor = K.visor ?? G.reconVisor;
     p.eye = K.eye ?? G.reconGlow;
     p.glow = p.eye;
   }
-  if (K.face) {
+  // Очки и медицинская маска следователя — agentPieces.
+  if (K.face && K.face !== 'shades' && K.face !== 'glasses' && K.face !== 'medmask') {
     p.face = K.face;
     p.faceColor = K.maskColor ?? (K.face === 'gas' ? G.mask : K.face === 's10' ? '#17181a' : '#3a3a30');
     p.lens = K.lens ?? (K.face === 'gas' ? G.lens : '#2c3a46');
     p.filter = K.filter ?? (K.face === 'gas' ? G.filter : '#232629');
     p.filterRing = K.filterRing ?? '#4d86b8';
     if (K.face === 'goggles') p.lens = K.goggles ?? '#ff8a3a';
-    if (K.face === 'gas') p.glow = p.glow ?? '#4fe0f0';
   }
   p.hand = handColor(look);
   if (army) {
@@ -311,7 +467,46 @@ function kit(p: PixelSpec, look: PawnLook, K: KitLook, base: string): void {
     if (army.lambda) p.patch = army.lambda as string;
     if (army.bandolier) p.bandolier = army.bandolier as string;
   }
+  if (cp) cpDetail(p, look);
   if (look.band && !p.band) p.band = look.band;
+}
+
+/** Личные детали бойца ВС: у брони и каски свои; оттенок брони, шлема и ранца — «новее» и «выгоревшее». */
+function cpDetail(p: PixelSpec, look: PawnLook): void {
+  const unit = cpUnit(look.rank).unit;
+  const armed = p.armor === 'flak' || p.armor === 'recon';
+  if ((!armed && p.head !== 'flak') || GP.cp.plain.includes(unit)) return;
+  const d = cpDetailsOf(p.armor === 'recon' ? 'dozor' : p.armor && !p.armorLight ? 'zaslon' : 'light', unit, look.seed);
+  p.detail = d;
+  if ((p.head === 'flak' || p.head === 'recon') && hairStyleOf(look.seed) === 'long') d.tail = 'long';
+  // Чужая повязка (десант, семья) — вместо своей.
+  if (look.armband || look.band) delete d.band;
+  // Щитки ног и рук — прежнего оттенка: их слои общие, лишние варианты не нужны.
+  cpPlates(p);
+  const tint = (c: string, name?: string) => { const v = name ? (GP.cp.shades as unknown as Record<string, readonly [string, number]>)[name] : undefined; return v ? mix(c, v[0], v[1]) : c; };
+  if (armed) p.armorColor = tint(p.armorColor, d.shade);
+  if (p.head === 'flak' || p.head === 'recon') p.headColor = tint(p.headColor, d.shade);
+  if (p.pack) p.pack = tint(p.pack, d.pack);
+  if (d.hands) p.hand = (GP.cp.gloves as Record<string, string>)[d.hands];
+  if (d.pants) {
+    const [cloth, ...spots] = (GP.cp.pants as unknown as Record<string, readonly string[]>)[d.pants];
+    p.pants = cloth;
+    p.legCamo = spots.length ? spots : null;
+  }
+  // Случайное навесное прежнего вида (рация, фонарь, подсумки) — теперь из набора; положенное должности остаётся.
+  const own = String(PAWN.cpUnits[unit].acc ?? '').split(' ');
+  for (const a of ['radio', 'lamp', 'pouches', 'antenna', 'grenades']) if (!own.includes(a) || a === 'pouches' || a === 'antenna' || a === 'grenades') p.acc.delete(a);
+  if (d.chest === 'radio') p.acc.add('radio');
+  // Нет правого наплечника — повязка на рукаве.
+  if (p.armor === null || p.armorLight || d.arms === 'left' || d.arms === 'bare') p.band = cpClothBand(d, p.trim) ?? p.band;
+}
+
+/** Щитки ВС — вместе с бронёй: колени и голени цветом брони, у патруля ещё предплечья; прежние наплечники не нужны. */
+function cpPlates(p: PixelSpec): void {
+  if (p.armor !== 'flak' && p.armor !== 'recon') return;
+  p.pads = null;
+  p.knees = p.armorLight ? null : p.armorColor;
+  if (p.armor === 'flak' && !p.armorLight) p.bracers = tone(p.armorColor, GP.cp.bracer);
 }
 
 /** Силовая броня без формы по частям (Легион, глава восстания без экипировки) и рекон/фляк по старым юнитам. */
@@ -330,8 +525,14 @@ function armored(p: PixelSpec, look: PawnLook, O: Outfit, base: string): void {
   if (O.style === 'marine') {
     p.pads = p.armorColor;
     p.bigPads = p.acc.has('bigPads') || look.faction === 'ota';
+    p.greaves = p.armorColor;
+    p.bracers = p.armorColor;
   }
-  if (p.acc.has('pack')) p.pack = (O.pack as string) ?? G.pack;
+  cpPlates(p);
+  if (p.acc.has('pack')) {
+    p.pack = (O.pack as string) ?? G.pack;
+    p.packHard = !O.pack;
+  }
   if (p.acc.has('tank')) p.tank = G.tank;
   if (p.acc.has('cape')) p.cape = (O.cape as string) ?? '#6e1414';
   if (O.head === 'helmet') {
@@ -342,6 +543,8 @@ function armored(p: PixelSpec, look: PawnLook, O: Outfit, base: string): void {
     p.eye = (O.eye as string) ?? '#ff4a3a';
     p.eyes = (O.eyes as number) ?? 1;
     p.glow = p.eye;
+    p.energy = p.eye;
+    p.crest = p.acc.has('crest');
   } else if (O.head === 'beret' || O.head === 'cadet') {
     p.head = O.head === 'beret' ? 'beret' : 'cadet';
     p.headColor = (O.head === 'beret' ? O.beret : O.cap) as string;
@@ -353,7 +556,6 @@ function armored(p: PixelSpec, look: PawnLook, O: Outfit, base: string): void {
     p.glow = G.reconGlow;
   } else {
     p.face = 'gas';
-    p.glow = '#4fe0f0';
     p.head = O.head === 'peaked' ? 'peaked' : 'flak';
     p.headColor = O.head === 'peaked' ? G.cap : G.helmet;
     p.headTrim = trim;
@@ -370,6 +572,7 @@ function tactical(p: PixelSpec, look: PawnLook, O: Outfit): void {
   p.pants = shade(p.top);
   p.boots = G.boot;
   p.armor = O.rig === 'plate' ? 'plate' : O.rig === 'chest' ? 'chest' : null;
+  if (p.armor) p.knees = GP.knee;
   p.armorColor = (O.rigColor as string) ?? '#4a5234';
   p.belt = PAWN.tactical.belt;
   p.acc = accessoriesOf(O, look.seed);
@@ -471,7 +674,7 @@ const cache = new Map<string, PixelSpec>();
 
 /** Ключ внешности — как у кэша фасолин (PawnCache). */
 export function lookKey(look: PawnLook): string {
-  return `${look.faction}|${look.rank}|${look.color}|${look.seed}|${look.profession ?? ''}|${look.kin ?? ''}|${look.band ?? ''}|${look.helmet ?? ''}|${look.vest ?? ''}|${look.clothesKey ?? (look.clothes ? 'c' : '')}`;
+  return `${look.faction}|${look.rank}|${look.color}|${look.seed}|${look.profession ?? ''}|${look.kin ?? ''}|${look.band ?? ''}|${look.armband ?? ''}|${look.helmet ?? ''}|${look.vest ?? ''}|${look.clothesKey ?? (look.clothes ? 'c' : '')}|${look.fem === undefined ? '' : look.fem ? 'f' : 'm'}`;
 }
 
 /** Внешность пиксельной пешки (кэш по ключу внешности). */
@@ -486,17 +689,76 @@ export function pixelSpecOf(look: PawnLook): PixelSpec {
   return p;
 }
 
+/** Женщина ли: по имени (look.fem), без него — по вещам. */
+function isFemale(look: PawnLook): boolean {
+  const C = look.clothes;
+  return look.fem ?? (!!C && (C.top === 'dress' || C.top === 'blouse' || !!C.skirt || C.hat === 'kerchief' || C.hat === 'pillbox' || C.neck === 'pearls' || C.neck === 'shawl'));
+}
+/** Причёска по полу: женщина не лысая, мужчина — без пучка и чаще без длинных волос. */
+function hairByGender(p: PixelSpec, look: PawnLook): void {
+  if (look.faction === 'cp' || look.faction === 'ota') return;
+  if (isFemale(look)) {
+    if (p.hairStyle === 'bald') p.hairStyle = 'short';
+    p.stubble = false;
+  } else if (look.fem === false && (p.hairStyle === 'bun' || (p.hairStyle === 'long' && (look.seed >>> 6) & 1))) p.hairStyle = p.hairStyle === 'bun' ? 'short' : 'messy';
+}
+/**
+ * Гражданская одежда — подробными картами (civilWear) и с личными деталями по внешности (civilOf). Форма, броня с
+ * камуфляжем и плащ следователя рисуются по-своему; styled — внешность стороны целиком (армия, Легион, санитар).
+ */
+function civil(p: PixelSpec, look: PawnLook, styled: boolean, kitHat: boolean): void {
+  const C = look.clothes;
+  if (look.faction === 'ota' || styled) return;
+  p.fineHat = civilHatted(p) && !kitHat && (look.faction !== 'cp' || C?.hat === p.head);
+  if (p.agent?.on || !civilWears(p)) return;
+  const rich = look.faction === 'admin' || look.profession === 'cwu_head';
+  const poor = look.profession === 'outcast' || look.profession === 'thief' || look.profession === 'fugitive' || !!p.number;
+  const tier = C?.tier ?? (rich ? 'rich' : poor ? 'poor' : 'middle');
+  const c = civilOf(look.seed, tier, isFemale(look));
+  p.civ = c;
+  p.fine = true;
+  if (!C || p.apron || p.hivis || p.cross) {
+    c.bag = 'none';
+    c.hands = p.hivis ? 'grey' : 'bare';
+  }
+  // Сумка и перчатки — мелочи верхней одежды: снял её — их нет.
+  if (!p.outer) c.bag = 'none';
+  if (p.bag) { c.bag = 'satchel'; c.bagColor = p.bag; p.bag = null; }
+  if (p.pack || p.tank || p.cape || look.faction === 'cp') c.bag = 'none';
+  // Место на груди занято: платок, брошь, медали.
+  if (p.pocket || p.brooch || p.medals || look.faction === 'cp') c.chest = 'none';
+  if (p.number) { c.bag = 'none'; c.chest = 'none'; c.hands = 'bare'; c.beard = 'none'; }
+  if (c.beard === 'beard' || c.beard === 'goatee') p.stubble = false;
+  // Штаны по достатку: цвет — вместе с тканью; под юбкой — чулки.
+  if (p.skirt) {
+    c.cloth = 'plain';
+    if (p.pants === CLOTHES.pants[tier]) p.pants = CIVIL.stockings[tier][c.roll % CIVIL.stockings[tier].length];
+  } else if (p.pants === CLOTHES.pants[tier]) {
+    p.pants = CIVIL.pants[tier][Object.keys(CIVIL.extras[tier].cloth).indexOf(c.cloth) % CIVIL.pants[tier].length];
+  } else if (c.cloth !== 'knees') c.cloth = 'plain';
+  if (rich) c.cloth = 'plain';
+  p.shoe = C?.shoe ?? (tier === 'rich' ? 'low' : 'laced');
+  if (p.outer && c.hands !== 'bare' && p.hand === p.skin) p.hand = CIVIL.gloves[c.hands as keyof typeof CIVIL.gloves];
+  if (c.sleeve === 'elbow' && !(p.outer ? CIVIL.elbowed.outer : CIVIL.elbowed.top).includes(p.outer ?? p.topKind)) c.sleeve = 'none';
+  // Наручи силовой брони рисуются на предплечье: туда же — закатанный рукав, короткий рукав и меховая манжета.
+  if (!p.bracers) {
+    if (p.outer === 'camel') p.bracers = p.outerTrim;
+    else if (!p.outer && (p.topKind === 'tee' || (c.sleeve === 'rolled' && (p.topKind === 'shirt' || p.topKind === 'jumpsuit')))) p.bracers = p.skin;
+  }
+}
+
 /** Ключи общих слоёв ног и рук. */
 function layerKeys(p: PixelSpec): void {
   const camo = p.camo?.join(',') ?? '';
   const sleeve = p.topKind === 'undershirt' && !p.outer ? p.skin : p.sleeve;
-  p.legsKey = `${p.pants}|${p.boots}|${camo}`;
-  p.armsKey = `${sleeve}|${p.hand}|${p.band ?? ''}|${p.patch ?? ''}|${p.acc.has('chevrons') ? p.trim : ''}|${p.acc.has('medic') ? 1 : ''}|${camo}`;
+  p.legsKey = `${p.pants}|${p.boots}|${p.legCamo?.join(',') ?? camo}|${p.knees ?? ''}|${p.armor === 'flak' || p.armor === 'recon' ? p.armor + (p.armorLight ? '-' : '') : ''}|${cpLegKey(p)}|${p.greaves ?? ''}|${p.energy ?? ''}|${p.civ ? `${p.civ.cloth}${p.civ.tier === 'poor' ? 0 : 1}${p.shoe}${p.skirt ? 's' : ''}` : ''}`;
+  p.armsKey = `${sleeve}|${p.hand}|${p.band ?? ''}|${p.patch ?? ''}|${p.acc.has('chevrons') ? p.trim : ''}|${p.acc.has('medic') ? 1 : ''}|${camo}|${p.bracers ?? ''}|${sleeveKey(p)}`;
 }
 
 /** Разбор без кэша (тесты, листы). */
 export function resolve(look: PawnLook): PixelSpec {
   const p = blank(look);
+  hairByGender(p, look);
   const O = outfitOf(look);
   const base = O.base === 'rank' ? look.color : ((O.base as string | undefined) ?? look.color);
   const K = kitLookOf(look, O);
@@ -505,7 +767,10 @@ export function resolve(look: PawnLook): PixelSpec {
   else if (!look.clothes && O.style === 'tactical') tactical(p, look, O);
   else if (O.style === 'cremator') cremator(p, O);
   else if (look.clothes) {
-    dress(p, look);
+    // Только убор и обувь или пальто без своего низа — поверх одежды роли.
+    const over = !!look.clothes.bare || !!look.clothes.noTop;
+    if (over) outfit(p, look, O, base);
+    dress(p, look, over);
     if (look.vest) { p.armor = 'vest'; p.armorColor = look.vest; }
     if (look.helmet) { p.head = 'mich'; p.headColor = look.helmet; p.hairStyle = 'bald'; }
     if (O.facemask) { p.face = 'scarf'; p.faceColor = O.facemask as string; }
@@ -514,10 +779,22 @@ export function resolve(look: PawnLook): PixelSpec {
     if (look.vest) { p.armor = 'vest'; p.armorColor = look.vest; }
     if (look.helmet) { p.head = 'mich'; p.headColor = look.helmet; p.hairStyle = 'bald'; }
   }
-  if (p.neck === 'mask') { p.face = p.face ?? 'scarf'; p.faceColor = p.neckColor; p.neck = null; }
+  agentPieces(p, look, K ?? {});
+  // Платок, натянутый на лицо: без маски — на лице; под очками — на рту; под противогазом и шлемом не носят (Gear.clashes).
+  if (p.neck === 'mask') {
+    if (!p.face) { p.face = 'scarf'; p.faceColor = p.neckColor; }
+    else if (p.face === 'goggles') p.mouth = p.neckColor;
+    p.neck = null;
+  }
   if (p.head === 'hood' || p.head === 'kerchief' || p.head === 'ushanka' || p.head === 'beanie') {
     if (p.hairStyle === 'long' || p.hairStyle === 'bun') p.hairStyle = 'short';
   }
+  // Пучок на макушке под любым убором примят.
+  if (p.head && p.hairStyle === 'bun') p.hairStyle = 'short';
+  // Повязка десанта (временный боец, systems/Airlift) — поверх своей и семейной, при любой форме и броне;
+  // та же лента — по каске: повязку под наплечниками Легиона и за оружием не видно.
+  if (look.armband) { p.band = look.armband; p.mark = look.armband; }
+  civil(p, look, !K && (O.style === 'cremator' || (!look.clothes && !!O.style)), !!K?.head);
   layerKeys(p);
   return p;
 }

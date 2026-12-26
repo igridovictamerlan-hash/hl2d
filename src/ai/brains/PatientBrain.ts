@@ -47,10 +47,18 @@ export class PatientBrain implements Brain {
     }
     const s = this.bed.spot;
     if (this.walkIn) {
-      if (Math.hypot(s.x - self.x, s.y - self.y) > 10) {
+      // Койка — на мебели: ближайшая проходимая точка может быть дальше 10 px. Дошёл до неё — ложится на койку
+      // (раньше стоял рядом до минуты, каждые 2 с заново прокладывая путь к той же точке).
+      const atBed = this.mover.status === 'arrived' && Math.hypot(s.x - self.x, s.y - self.y) < 48;
+      if (atBed) {
+        self.x = self.prevX = s.x;
+        self.y = self.prevY = s.y;
+      }
+      if (!atBed && Math.hypot(s.x - self.x, s.y - self.y) > 10) {
         this.repath -= dt;
         const st = this.mover.status;
-        if (this.repath <= 0 || st === 'idle' || st === 'failed' || st === 'arrived') {
+        // Путь заново — когда стоит или не вышло; идёт — не перебивать (долгий расчёт пути не успевал за 2 с).
+        if (st === 'idle' || st === 'failed' || (this.repath <= 0 && st !== 'moving' && st !== 'pending')) {
           this.repath = 2;
           const a = ctx.nav.nearestWalkable(s.x, s.y, 2);
           if (a >= 0) this.mover.goTo(self, ctx, a);

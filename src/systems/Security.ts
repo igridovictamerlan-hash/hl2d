@@ -3,6 +3,7 @@ import type { AiContext } from '../ai/AiContext';
 import type { Character } from '../entities/Character';
 import type { Vec2 } from '../core/math';
 import { CpBrain, type CpDuty } from '../ai/brains/CpBrain';
+import { PRECINCT } from '../config/precinct';
 import { SECURITY } from '../config/security';
 import { STAFFING } from '../config/staffing';
 import { LOYALTY } from '../config/loyalty';
@@ -87,7 +88,10 @@ export class SecuritySystem {
     const officers = this.units('officer').filter((o) => (o.brain as CpBrain).fsm.current === 'duty');
     if (!officers.length) return false;
     const officer = officers[this.stats.formations % officers.length];
-    const free = ctx.entities.list
+    // Участок (systems/Precinct.ts): смену собирает он — из казармы и с ближних маршрутов; места строя — по разметке плаца.
+    const P = ctx.precinct?.present ? ctx.precinct : null;
+    if (P && !P.calm) return false;
+    const free = P ? P.pool(PRECINCT.formation.max) : ctx.entities.list
       .filter((c) => c.alive && c.faction === 'cp' && c.division === 'pcu' && c.brain instanceof CpBrain && c.brain.canForm && c.brain.duty !== 'officer')
       .sort((a, b) => Math.hypot(a.x - yard.x, a.y - yard.y) - Math.hypot(b.x - yard.x, b.y - yard.y))
       .slice(0, F.max);
@@ -96,14 +100,16 @@ export class SecuritySystem {
     const rows = Math.ceil(free.length / F.rows);
     const top = yard.y - ((rows - 1) * F.gap) / 2 + F.front / 2;
     const face = -Math.PI / 2;
+    const plan = P?.ranks(free.length);
     free.forEach((m, k) => {
+      if (plan) return (m.brain as CpBrain).joinFormation(plan.ranks[k]);
       const r = Math.floor(k / F.rows);
       const col = k % F.rows;
       const x = yard.x + (col - (F.rows - 1) / 2) * F.gap;
       const y = top + r * F.gap;
       (m.brain as CpBrain).joinFormation({ x, y, facing: face });
     });
-    (officer.brain as CpBrain).joinFormation({ x: yard.x, y: top - F.front, facing: Math.PI / 2 });
+    (officer.brain as CpBrain).joinFormation(plan?.officer ?? { x: yard.x, y: top - F.front, facing: Math.PI / 2 });
     officer.say(ctx.rng.pick(SECURITY.lines.formationCall), ctx.law.now, 3);
     ctx.law.log(`${officer.name}: построение патрульных на плацу Управы.`, 'radio');
     this.formation = { officer, members: free, since: this.time, standUntil: 0, nextLine: 0 };
@@ -114,11 +120,16 @@ export class SecuritySystem {
   private endFormation(dismiss: boolean): void {
     const f = this.formation;
     if (!f) return;
+    const { ctx } = this;
     if (dismiss && f.officer.alive) f.officer.say(this.ctx.rng.pick(SECURITY.lines.dismiss), this.ctx.law.now, 3);
     // Отстоял построение — в зачёт службы.
     if (dismiss) for (const m of f.members) if (m.alive) this.ctx.staffing?.merit(m, STAFFING.merit.formation);
+    // Развод (systems/Beats): ориентировки на смену — отстоявшие строй узнают разыскиваемых дальше.
+    if (dismiss) this.ctx.beats?.brief(f.members, f.officer);
     for (const m of [...f.members, f.officer]) if (m.brain instanceof CpBrain) m.brain.leaveFormation();
     this.formation = null;
+    // После развода — тренировка на плацу и в тире.
+    if (dismiss && f.officer.alive) ctx.precinct?.startDrill(f.members, f.officer);
   }
 
   /** Цели охраны: инспекторы (всегда), затем глава, Комендант, лоялисты. */

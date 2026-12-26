@@ -52,11 +52,13 @@ describe('окна', () => {
       }
       // Без случайности мира: та же карта — те же окна.
       expect(JSON.stringify(computeWindows(map))).toBe(JSON.stringify(ws));
-      // У домов почти всегда есть окно (без окон — только те, у кого на улицу выходит одна дверь; комнаты
-      // общежитий смотрят в коридор).
-      const homes = map.poisOf('home').filter((p) => p.kind !== 'dorm');
-      const blind = homes.filter((p) => !ws.some((o) => o.x >= p.x - 1 && o.y >= p.y - 1 && o.x <= p.x + p.w! && o.y <= p.y + p.h!));
-      expect(blind.length / homes.length).toBeLessThan(0.1);
+      // У квартиры почти всегда есть окно (без окон — только те, у кого на улицу выходит одна дверь). Комнаты
+      // общежитий смотрят в коридор, а внутренние комнаты коммуналок Слободы — в соседний дом: у них окно не у каждой.
+      const rooms = map.poisOf('room');
+      const flats = map.poisOf('home').filter((p) => p.kind !== 'dorm' && rooms.filter((r) => r.x >= p.x && r.y >= p.y && r.x < p.x + p.w! && r.y < p.y + p.h!).length > 1);
+      expect(flats.length).toBeGreaterThan(150);
+      const blind = flats.filter((p) => !ws.some((o) => o.x >= p.x - 1 && o.y >= p.y - 1 && o.x <= p.x + p.w! && o.y <= p.y + p.h!));
+      expect(blind.length / flats.length).toBeLessThan(0.1);
     }
   });
 

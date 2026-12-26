@@ -1,0 +1,96 @@
+/*
+ * Заставка главного меню (ui/title, GameMenu.title): реплеи боёв, передний план на холсте, название и кнопки. Точка
+ * рисунка --dot (px) — общая у холста, букв и рамок кнопок (TitleScene.dot).
+ */
+.game-menu.main { padding: 0; overflow: hidden; background: #0d0806; }
+.game-menu .gm-body { position: relative; display: flex; flex: 1; min-width: 0; min-height: 100%; }
+.game-menu.main .gm-body { position: absolute; inset: 0; overflow: auto; padding: 24px 16px; }
+.game-menu.main.title .gm-body { overflow: hidden; padding: 0; }
+
+.tt-scene { position: absolute; inset: 0; overflow: hidden; pointer-events: none; }
+.tt-film { position: absolute; inset: -3%; transform: translate3d(calc(var(--px, 0) * -0.7%), calc(var(--py, 0) * -0.5%), 0); }
+.tt-film > * { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; opacity: 0; transition: opacity 1.6s linear; will-change: opacity, transform; }
+.tt-film > .on { opacity: 1; }
+/* Затемнение: сверху — под название, снизу — под кнопки, по краям — под героев; общий тон — тёплый. */
+.tt-shade {
+  position: absolute;
+  inset: 0;
+  background:
+    linear-gradient(180deg, rgba(18, 9, 5, 0.66) 0, rgba(18, 9, 5, 0.3) 24%, transparent 40%),
+    linear-gradient(0deg, rgba(12, 7, 5, 0.94) 0, rgba(12, 7, 5, 0.6) 17%, transparent 46%),
+    radial-gradient(ellipse 74% 84% at 50% 46%, transparent 42%, rgba(13, 7, 4, 0.6) 100%),
+    rgba(104, 44, 12, 0.1);
+}
+.tt-cast { position: absolute; inset: 0; width: 100%; height: 100%; }
+/* Лист поверх заставки: сцена тускнеет. */
+.game-menu.main .tt-scene::after { content: ''; position: absolute; inset: 0; background: rgba(12, 7, 4, 0.74); opacity: 1; transition: opacity 0.25s; }
+.game-menu.main.title .tt-scene::after { opacity: 0; }
+
+.tt-logo { position: absolute; left: 0; right: 0; top: calc(var(--dot) * 13); margin: 0; display: flex; justify-content: center; pointer-events: none; animation: tt-drop 0.7s 0.1s cubic-bezier(0.2, 0.9, 0.3, 1.25) both; }
+.tt-logo canvas { width: calc(var(--dot) * var(--w)); image-rendering: pixelated; }
+@keyframes tt-drop { from { opacity: 0; transform: translateY(calc(var(--dot) * -46)); } }
+
+.tt-menu { position: absolute; left: 50%; bottom: calc(var(--dot) * 11); transform: translateX(-50%); display: flex; flex-direction: column; align-items: center; gap: max(calc(var(--dot) * 4), 7px); animation: tt-rise 0.5s 0.35s ease-out both; }
+@keyframes tt-rise { from { opacity: 0; transform: translate(-50%, calc(var(--dot) * 14)); } }
+.tt-row { display: flex; gap: max(calc(var(--dot) * 4), 7px); }
+
+/* Кнопка — пиксельная плашка: контур крестом (углы срезаны), светлая кромка сверху, тёмная снизу. */
+.tt-btn {
+  /* На маленьком окне кнопки мельчают медленнее рисунка: подпись должна читаться. */
+  --d: max(var(--dot), 1.9px);
+  --edge: #150c08;
+  --lit: #6d4a30;
+  --low: #1d120b;
+  position: relative;
+  margin: 0;
+  padding: calc(var(--d) * 3.6) calc(var(--d) * 8) calc(var(--d) * 4.2);
+  border: 0;
+  border-radius: 0;
+  outline: none;
+  cursor: pointer;
+  white-space: nowrap;
+  font: 700 calc(var(--d) * 6.4) / 1.15 var(--f-head);
+  letter-spacing: 0.07em;
+  text-transform: uppercase;
+  color: #e9d5ad;
+  text-shadow: 0 calc(var(--d) * 0.7) 0 rgba(12, 6, 4, 0.75);
+  background: linear-gradient(180deg, #46301f 0 50%, #38261a 50% 100%);
+  box-shadow:
+    inset 0 var(--d) 0 var(--lit),
+    inset 0 calc(var(--d) * -1.5) 0 var(--low),
+    0 calc(var(--d) * -1) 0 var(--edge),
+    0 calc(var(--d) * 1.6) 0 var(--edge),
+    calc(var(--d) * -1) 0 0 var(--edge),
+    var(--d) 0 0 var(--edge);
+  transition: transform 0.08s;
+}
+.tt-btn.primary {
+  --lit: #e98a5c;
+  --low: #571812;
+  min-width: calc(var(--d) * 142);
+  padding: calc(var(--d) * 4.2) calc(var(--d) * 14) calc(var(--d) * 5.4);
+  font-size: calc(var(--d) * 11.5);
+  letter-spacing: 0.09em;
+  color: #fff3d4;
+  background: linear-gradient(180deg, #c2492f 0 48%, #a53a27 48% 100%);
+}
+.tt-btn b { display: block; font-weight: inherit; }
+.tt-btn small { display: block; margin-top: calc(var(--d) * 0.6); font: 400 calc(var(--d) * 5.8) / 1.2 var(--f-text); letter-spacing: 0.03em; text-transform: none; color: #ffdcb0; }
+.tt-btn:hover, .tt-btn:focus { --edge: #ffcc78; color: #fff0cc; transform: translateY(calc(var(--d) * -0.6)); }
+.tt-btn:not(.primary):hover, .tt-btn:not(.primary):focus { background: linear-gradient(180deg, #6a4527 0 50%, #573820 50% 100%); }
+.tt-btn.primary:hover, .tt-btn.primary:focus { background: linear-gradient(180deg, #db5a3a 0 48%, #bb452e 48% 100%); }
+.tt-btn:active { transform: translateY(calc(var(--d) * 0.6)); }
+
+/* Палец крупнее курсора. */
+@media (pointer: coarse) {
+  .tt-btn { min-height: 38px; }
+}
+/* Окно выше ширины (телефон стоймя): кнопки — над героями, а не между ними. */
+@media (max-aspect-ratio: 1/1) {
+  .tt-menu { bottom: calc(var(--dot) * 250); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .tt-logo, .tt-menu { animation: none; }
+  .tt-film > * { transition: none; }
+}

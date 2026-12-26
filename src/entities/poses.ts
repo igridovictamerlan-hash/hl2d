@@ -1,7 +1,12 @@
 import type { Character } from './Character';
+import { MARTIAL_LOOK } from '../config/martial';
 import { PAWN } from '../config/pawns';
 import { WEAPONS } from '../config/items';
 import { FISTS } from '../config/brawl';
+import { IMPACT } from '../config/impact';
+import { STANCE } from '../config/stance';
+import { isPixelStyle } from './pixel/pawnStyle';
+import { SCENE_LOOK } from '../config/sceneWork';
 import { handColor, type PawnDir, type PawnLook } from './PawnRenderer';
 
 /**
@@ -80,7 +85,8 @@ export function animOf(c: Character, now: number, walking: boolean, aiming: bool
     a.drop = A.busy.drop;
     return impulses(c, now, a);
   }
-  if (c.asleep) {
+  const at = c.placed?.pose;
+  if (c.asleep || at === 'lie') {
     const S = A.sleep;
     a.kind = 'sleep';
     a.squash = S.squash * (1 + S.breathe * Math.sin((now / S.period) * TAU + ph));
@@ -88,7 +94,7 @@ export function animOf(c: Character, now: number, walking: boolean, aiming: bool
     a.feet = false;
     return a;
   }
-  if (c.seated) {
+  if (c.seated || at) {
     const S = A.sit;
     a.kind = 'sit';
     a.squash = S.squash;
@@ -96,11 +102,37 @@ export function animOf(c: Character, now: number, walking: boolean, aiming: bool
     a.lean = a.sway = Math.sin((now / S.period) * TAU + ph) * S.sway;
     a.feet = false;
     if (isTalking(c, now)) a.lift = Math.max(0, Math.sin(now * A.talk.rate * 0.7 + ph)) * A.talk.bob;
+    // Бар: спит, уронив голову; борется на руках — навалился; пьяного за столом ведёт.
+    const B = A.bar;
+    const fwd = Math.cos(c.facing) >= 0 ? 1 : -1;
+    if (c.nap) a.lean = fwd * B.nap + a.lean * 0.3;
+    else if (c.barPose === 'arm') a.lean = fwd * (B.arm + Math.sin(now * 11 + ph) * 0.03);
+    else if (c.drunk > 0.3) a.lean += Math.sin(now * B.reel + ph) * c.drunk * B.sit;
     return impulses(c, now, a);
+  }
+  // С кием у бильярда: то склонится над столом, то выпрямится и ждёт.
+  if (c.barPose === 'pool') {
+    a.lean = (Math.cos(c.facing) >= 0 ? 1 : -1) * A.bar.pool * Math.max(0, Math.sin(now * 0.8 + ph));
+    return impulses(c, now, a);
+  }
+  // Пляшет: подпрыгивает и раскачивается в такт.
+  if (c.barPose === 'dance') {
+    const B = A.bar;
+    const beat = now * B.beat + c.id * 0.4;
+    a.lift = Math.abs(Math.sin(beat)) * B.hop;
+    a.dy = -a.lift;
+    a.lean = Math.sin(beat) * B.swing;
+    return impulses(c, now, a);
+  }
+  // Присел над уликой или телом — склонился к ней, покачивается за работой (SceneWork).
+  if (c.crouch && c.actLow && c.actUntil > now) {
+    const L = SCENE_LOOK.lean;
+    a.lean = Math.cos(c.facing) * L.forward + Math.sin((now - c.actAt) * L.rate) * L.sway;
   }
   if (aiming || c.crouch) return impulses(c, now, a);
   const I = A.idle;
   a.lean = a.sway = Math.sin((now / I.period) * TAU + ph) * I.lean;
+  if (c.drunk > 0.3) a.lean += Math.sin(now * A.bar.reel + ph) * c.drunk * A.bar.stand;
   a.squash = 1 + I.breathe * Math.sin((now / I.breathePeriod) * TAU + ph * 0.7);
   a.lift = (0.5 + 0.5 * Math.sin((now / I.breathePeriod) * TAU + ph * 0.7)) * I.bob;
   if (isTalking(c, now)) a.lift += Math.max(0, Math.sin(now * A.talk.rate * 0.7 + ph)) * A.talk.bob;
@@ -109,7 +141,7 @@ export function animOf(c: Character, now: number, walking: boolean, aiming: bool
 
 /** Вспышка от попадания 0..1 (белый налёт на пешке). */
 export function hurtFlash(c: Character, now: number): number {
-  const p = (now - c.lastHurt) / PAWN.anim.hurt.time;
+  const p = (now - c.lastHurt) / PAWN.anim.flashTime;
   return p >= 0 && p < 1 ? (1 - p) * PAWN.anim.flash : 0;
 }
 
@@ -152,10 +184,17 @@ function impulses(c: Character, now: number, a: PawnAnim): PawnAnim {
   const hp = (now - c.lastHurt) / A.hurt.time;
   if (hp >= 0 && hp < 1) {
     const H = A.hurt;
-    const k = (1 - hp) * (1 - hp);
-    a.dx += Math.cos(c.hurtAng) * H.push * k;
-    a.dy += Math.sin(c.hurtAng) * H.push * 0.6 * k;
-    a.lean += Math.cos(c.hurtAng) * H.lean * k;
+    // Сильнее удар — сильнее дёрнуло, у каждой раны по-своему (IMPACT.look); выпрямляется с перелётом — качнулся.
+    const L = IMPACT.look;
+    const Z = L.zones[c.lastZone ?? 'torso'];
+    const k = Math.exp(-L.damping * hp) * (1 - hp) * Math.min(L.pushMax, L.minPush + c.hurtPower / L.pushDamage);
+    const sway = Math.cos(hp * Math.PI * L.swing);
+    a.dx += Math.cos(c.hurtAng) * H.push * Z.push * k;
+    a.dy += Math.sin(c.hurtAng) * H.push * 0.6 * Z.push * k;
+    // Пуля вдоль взгляда на нас — крениться некуда: валит на сторону (своя у каждого).
+    const side = Math.cos(c.hurtAng);
+    // Пиксельная пешка гнётся в поясе и отступает (pixel/combatPose.ts) — целиком кренится слабее.
+    a.lean += (Math.abs(side) > 0.35 ? side : 0.35 * (c.id % 2 ? 1 : -1)) * H.lean * Z.lean * k * sway * (isPixelStyle() ? STANCE.hit.tilt : 1);
   }
   return a;
 }
@@ -206,7 +245,7 @@ function handX(dir: PawnDir, side: number): number {
   return 7.4 * side;
 }
 
-function drawHand(ctx: CanvasRenderingContext2D, x: number, y: number, ps: number, color: string): void {
+export function drawHand(ctx: CanvasRenderingContext2D, x: number, y: number, ps: number, color: string): void {
   const H = PAWN.anim.hand;
   ctx.fillStyle = color;
   ctx.strokeStyle = PAWN.outline;
@@ -218,7 +257,7 @@ function drawHand(ctx: CanvasRenderingContext2D, x: number, y: number, ps: numbe
 }
 
 /** Линия-предмет в руке (ложка, сигарета): из точки (x, y) на (dx, dy) px пешки. */
-function drawStick(ctx: CanvasRenderingContext2D, x: number, y: number, dx: number, dy: number, ps: number, color: string, w: number): void {
+export function drawStick(ctx: CanvasRenderingContext2D, x: number, y: number, dx: number, dy: number, ps: number, color: string, w: number): void {
   ctx.strokeStyle = PAWN.outline;
   ctx.lineWidth = Math.max(1.4, (w + 1.2) * ps);
   ctx.lineCap = 'round';
@@ -250,7 +289,7 @@ export function drawHandProps(ctx: CanvasRenderingContext2D, c: Character, look:
   const fwd = dir === 'W' ? -1 : 1;
   const side = dir === 'E' || dir === 'W';
   // Ложка и карты — за столом (сидит).
-  if (c.seated === 'eat') {
+  if (c.seated === 'eat' || c.placed?.pose === 'eat') {
     const E = A.eat;
     const u = ((now / E.period + ph / TAU) % 1 + 1) % 1;
     const p = u < E.bite ? smooth(u / E.bite) : u < E.bite + E.hold ? 1 : 1 - smooth((u - E.bite - E.hold) / (1 - E.bite - E.hold));
@@ -279,6 +318,47 @@ export function drawHandProps(ctx: CanvasRenderingContext2D, c: Character, look:
     ctx.lineWidth = Math.max(1, PAWN.outlineWidth * 0.5 * ps);
     ctx.fillRect(x + (hx - 0.9) * ps, y + (hy - 3.2) * ps, 1.8 * ps, 3 * ps);
     ctx.strokeRect(x + (hx - 0.9) * ps, y + (hy - 3.2) * ps, 1.8 * ps, 3 * ps);
+    return true;
+  }
+  // Бар: борется на руках — кисти над бочкой; бармен протирает; пляшет — руки вразмах; кружка — у груди и ко рту.
+  if (c.barPose === 'arm') {
+    drawHand(ctx, x + (side ? fwd * 6.5 : 2.5) * ps, y + (0.5 + Math.sin(now * 17 + ph) * 0.5) * ps, ps, col);
+    drawHand(ctx, x + (side ? fwd * 3 : -4.5) * ps, y + 5.5 * ps, ps, col);
+    return true;
+  }
+  if (c.barPose === 'wipe' && !c.mug) {
+    const w = Math.sin(now * 5 + ph) * 3.4;
+    ctx.fillStyle = H.card;
+    ctx.fillRect(x + (w - 1.8) * ps, y + 6.4 * ps, 3.8 * ps, 2 * ps);
+    drawHand(ctx, x + w * ps, y + 6.2 * ps, ps, col);
+    drawHand(ctx, x - 5.5 * ps, y + 5.4 * ps, ps, col);
+    return true;
+  }
+  if (c.barPose === 'play') {
+    drawHand(ctx, x + (-4 + Math.sin(now * 9 + ph)) * ps, y + (5.5 - Math.abs(Math.sin(now * 13)) * 1.2) * ps, ps, col);
+    drawHand(ctx, x + (4 + Math.cos(now * 8 + ph)) * ps, y + (5.5 - Math.abs(Math.cos(now * 11)) * 1.2) * ps, ps, col);
+    return true;
+  }
+  if (c.barPose === 'dance') {
+    const b = now * A.bar.beat + c.id * 0.4;
+    drawHand(ctx, x - 7.6 * ps, y + (-1 + Math.sin(b) * 4.5) * ps, ps, col);
+    if (!side) drawHand(ctx, x + 7.6 * ps, y + (-1 - Math.sin(b) * 4.5) * ps, ps, col);
+    if (!c.mug) return true;
+  }
+  if (c.mug) {
+    const M = A.bar.mug;
+    const u = (now - c.sipAt) / M.time;
+    const p = u >= 0 && u < 1 ? smooth(Math.min(1, Math.sin(u * Math.PI) * 1.8)) : 0;
+    const rx = side ? fwd * 4.8 : 5.4;
+    const mx = side ? fwd * 4.4 : 1.9;
+    const hx = rx + (mx - rx) * p;
+    const hy = 5.6 + (H.mouthY + 1.4 - 5.6) * p;
+    const k = M.looks[c.mug];
+    ctx.fillStyle = k.drink;
+    ctx.fillRect(x + (hx - k.w / 2) * ps, y + (hy - k.h) * ps, k.w * ps, k.h * ps);
+    ctx.fillStyle = k.top;
+    ctx.fillRect(x + (hx - k.w / 2) * ps, y + (hy - k.h) * ps, k.w * ps, 1.1 * ps);
+    drawHand(ctx, x + (hx + (side ? 0 : k.w / 2)) * ps, y + hy * ps, ps, col);
     return true;
   }
   if (c.smoking) {
@@ -474,6 +554,14 @@ export function drawGestureHands(ctx: CanvasRenderingContext2D, c: Character, lo
     const t = now * P.rate + ph;
     drawHand(ctx, x + (side ? fwd * 1.5 : -7.4) * ps, y + (P.y + Math.sin(t) * P.amp) * ps, ps, col);
     if (!side) drawHand(ctx, x + 7.4 * ps, y + (P.y + Math.sin(t + 2.1) * P.amp) * ps, ps, col);
+    return;
+  }
+  // Болеет за дерущихся: кулаки вверх.
+  if (c.cheerUntil > now && !c.weapon && c.alive) {
+    const H = MARTIAL_LOOK.cheer;
+    const w = Math.sin(now * H.rate + ph) * H.amp;
+    drawHand(ctx, x + (side ? fwd * 2.4 : H.x) * ps, y + (H.y + w) * ps, ps, col);
+    if (!side) drawHand(ctx, x - H.x * ps, y + (H.y - w) * ps, ps, col);
     return;
   }
   if (c.saluteUntil > now && c.faction === 'cp') {

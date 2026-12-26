@@ -4,6 +4,8 @@ import { FACTIONS, cpUnit, rebelUnitOf, type FactionId } from '../src/config/fac
 import { professionsOf, PROFESSIONS } from '../src/config/professions';
 import { KITS, WEAPONS } from '../src/config/items';
 import { previewLook, previewWeapon } from '../src/ui/menuArt';
+import { mannequin } from '../src/ui/pawnFigure';
+import { gunStance } from '../src/entities/pixel/gunStance';
 
 describe('меню: карточки сторон и удостоверение', () => {
   const selectable = (Object.keys(FACTIONS) as FactionId[]).filter((id) => FACTIONS[id].selectable);
@@ -19,6 +21,16 @@ describe('меню: карточки сторон и удостоверение'
       expect(ROLE_MENU.order).toContain(id);
     }
     expect(selectable).toContain(ROLE_MENU.initial);
+  });
+
+  it('кукла держит любой ствол в руках: место считается во все стороны', () => {
+    for (const id of Object.keys(WEAPONS) as (keyof typeof WEAPONS)[]) for (const [dir, ang] of [['E', 0], ['S', Math.PI / 2], ['W', Math.PI], ['N', -Math.PI / 2]] as const) {
+      const g = gunStance(mannequin(id, ang), ang, dir, 0)!;
+      expect(Number.isFinite(g.x) && Number.isFinite(g.y), id).toBe(true);
+      expect(Math.abs(g.x - 12), id).toBeLessThan(20);
+      expect(g.y, id).toBeGreaterThan(0);
+      expect(g.y, id).toBeLessThan(34);
+    }
   });
 
   it('образец на карточке держит лучший ствол своего набора', () => {

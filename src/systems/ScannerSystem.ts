@@ -1,3 +1,4 @@
+import { about } from '../core/journal';
 import type { Character } from '../entities/Character';
 import type { AiContext } from '../ai/AiContext';
 import { CP_UNITS } from '../config/cpUnits';
@@ -84,7 +85,8 @@ export class ScannerSystem {
     if (!c.alive || FACTIONS[c.faction].authority || c.faction === 'vort' || c.law.phase !== 'none') return null;
     if ((c.faction === 'rebel' && !c.disguised) || c.hostile) return 'rebel';
     if (c.weapon) return 'armed';
-    if (c.law.wanted) return 'wanted';
+    // Сканер сличает с ориентировкой: под личиной и в другой одежде — не узнает.
+    if (c.law.wanted && !c.disguised && this.ctx.law.faceMul(c) >= 1) return 'wanted';
     return null;
   }
 
@@ -110,12 +112,14 @@ export class ScannerSystem {
         if (kind === 'rebel') rebels++;
         else armed++;
       } else {
-        // Разыскиваемого — ближайший свободный патрульный.
+        // Разыскиваемого — ближайший свободный патрульный рядом (приказ «стоять» слышно только вблизи); никого рядом —
+        // Надзор передаёт по рации, едут на место.
         const cp = ctx.entities.list
-          .filter((o) => o.alive && o.brain instanceof CpBrain && o.brain.canGuard)
+          .filter((o) => o.alive && o.brain instanceof CpBrain && o.brain.canGuard && Math.hypot(o.x - c.x, o.y - c.y) < S.call)
           .sort((a, b) => Math.hypot(a.x - c.x, a.y - c.y) - Math.hypot(b.x - c.x, b.y - c.y))[0];
         if (cp) (cp.brain as CpBrain).engage(c, 'wanted');
-        ctx.bus.emit('log', { text: `Сканер ${s.owner.name}: в розыске — ${c.isPlayer ? 'ВЫ' : c.name}, ${zone}.`, kind: 'radio' });
+        else ctx.radio?.report('tip', c.x, c.y, { what: 'сканер: разыскиваемый', reporter: s.owner, suspect: c, victim: null });
+        ctx.bus.emit('log', { text: `Сканер ${s.owner.name}: в розыске — ${c.isPlayer ? 'ВЫ' : c.name}, ${zone}.`, kind: 'radio', ...about(c, s.owner) });
       }
       if (c.isPlayer) ctx.bus.emit('log', { text: 'Над вами сканер Протектората — вас сфотографировали!', kind: 'law' });
     }

@@ -1,4 +1,5 @@
 import type { Character } from '../entities/Character';
+import { FIRST_STEPS } from '../config/firstSteps';
 import type { AiContext } from '../ai/AiContext';
 import { FACTIONS } from '../config/factions';
 import { LINES } from '../config/lines';
@@ -21,6 +22,7 @@ export const CHAT_HELP: [string, string][] = [
   ['/охрана', 'доверенный лоялист: два юнита ВС сопровождают вас'],
   ['/выборы', 'ход выборов Коменданта (после его гибели)'],
   ['/голос N', 'проголосовать за кандидата номер N (граждане и ТС)'],
+  ['/шаги', 'показать первые шаги новичка снова'],
   ['/помощь', 'список команд'],
 ];
 
@@ -34,10 +36,13 @@ export class ChatSystem {
   private lastEscort = -1e9;
   private readonly rewarded = new Map<Character, number>();
 
+  /** Задаёт Game: /шаги — вернуть карточку «Первые шаги». */
+  onSteps: () => void = () => {};
+
   constructor(private readonly ctx: AiContext) {}
 
   private log(text: string, kind: 'system' | 'chat' | 'radio' | 'world' = 'system'): void {
-    this.ctx.bus.emit('log', { text, kind });
+    this.ctx.bus.emit('log', { text, kind, you: true });
   }
 
   submit(p: Character, raw: string): void {
@@ -93,6 +98,10 @@ export class ChatSystem {
       case 'охрана':
       case 'escort':
         return this.escort(p, now);
+      case 'шаги':
+      case 'steps':
+        this.onSteps();
+        return this.log(FIRST_STEPS.back);
       case 'помощь':
       case 'help':
       case '?':

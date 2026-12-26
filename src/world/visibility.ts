@@ -17,6 +17,7 @@ export function castRay(map: GameMap, ox: number, oy: number, dx: number, dy: nu
   const closed = map.doorClosed;
   const grate = map.grate;
   const smoke = map.smoke;
+  const thin = map.smokeNear;
   let tx = Math.floor(ox / ts);
   let ty = Math.floor(oy / ts);
   const stepX = dx > 0 ? 1 : -1;
@@ -27,6 +28,9 @@ export function castRay(map: GameMap, ox: number, oy: number, dx: number, dy: nu
   let tMaxY = ady > 1e-9 ? (dy > 0 ? (ty + 1) * ts - oy : oy - ty * ts) / ady : Infinity;
   const tDeltaX = adx > 1e-9 ? ts / adx : Infinity;
   const tDeltaY = ady > 1e-9 ? ts / ady : Infinity;
+  // Дым: сколько его уже прошёл луч и где вошёл в дымный тайл (-1 — не в дыму).
+  let fog = 0;
+  let from = thin > 0 && smoke[ty * W + tx] > 0 ? 0 : -1;
   for (;;) {
     let t: number;
     if (tMaxX < tMaxY) {
@@ -38,10 +42,20 @@ export function castRay(map: GameMap, ox: number, oy: number, dx: number, dy: nu
       tMaxY += tDeltaY;
       ty += stepY;
     }
+    if (from >= 0) {
+      const end = from + thin - fog;
+      if (end < t && end < maxDist) return end;
+      fog += t - from;
+      from = -1;
+    }
     if (t >= maxDist) return maxDist;
     if (tx < 0 || ty < 0 || tx >= W || ty >= H) return t;
     const i = ty * W + tx;
-    if (OPAQUE_T[tiles[i]] === 1 || (closed[i] === 1 && grate[i] === 0) || smoke[i] > 0) return t;
+    if (OPAQUE_T[tiles[i]] === 1 || (closed[i] === 1 && grate[i] === 0)) return t;
+    if (smoke[i] > 0) {
+      if (thin <= 0) return t;
+      from = t;
+    }
   }
 }
 
@@ -98,10 +112,19 @@ export function canSeeCircle(map: GameMap, ax: number, ay: number, bx: number, b
   return lineOfSight(map, ax, ay, bx + px, by + py) || lineOfSight(map, ax, ay, bx - px, by - py);
 }
 
+/** Закрыта ли точка B от A именно дымом: стен и закрытых дверей между ними нет, а завеса есть (огонь вслепую). */
+export function throughSmoke(map: GameMap, ax: number, ay: number, bx: number, by: number): boolean {
+  if (lineOfSight(map, ax, ay, bx, by)) return false;
+  const d = Math.hypot(bx - ax, by - ay);
+  return castRayWith(map, ax, ay, (bx - ax) / d, (by - ay) / d, d, (tx, ty) => map.blocksView(tx, ty)) >= d - 1e-6;
+}
+
 /** Область видимости: многоугольник из концов лучей (x0, y0, x1, y1, …). */
 export class VisibilityPolygon {
   readonly points: Float32Array;
   readonly dirs: Float32Array;
+  /** Растёт, когда область изменилась (стоя на месте её пересчитывают — двери, дым — и чаще всего зря). */
+  version = 0;
 
   constructor(readonly rays: number) {
     this.points = new Float32Array(rays * 2);
@@ -114,13 +137,19 @@ export class VisibilityPolygon {
   }
 
   compute(map: GameMap, x: number, y: number, radius: number, bleed: number): void {
+    let changed = false;
     for (let k = 0; k < this.rays; k++) {
       const dx = this.dirs[k * 2];
       const dy = this.dirs[k * 2 + 1];
       const t = castRay(map, x, y, dx, dy, radius);
       const d = t < radius ? t + bleed : radius;
-      this.points[k * 2] = x + dx * d;
-      this.points[k * 2 + 1] = y + dy * d;
+      const px = Math.fround(x + dx * d);
+      const py = Math.fround(y + dy * d);
+      if (this.points[k * 2] === px && this.points[k * 2 + 1] === py) continue;
+      this.points[k * 2] = px;
+      this.points[k * 2 + 1] = py;
+      changed = true;
     }
+    if (changed) this.version++;
   }
 }

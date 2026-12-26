@@ -79,9 +79,16 @@ describe('двери и ключи', () => {
 
   test('у запертой двери чужой стоит, жилец открывает своим ключом и проходит, гость изнутри выходит', () => {
     const sim = setup();
-    const { L, res, stranger, door } = pair(sim);
-    // Все прочие — подальше от двери (никто не откроет).
+    const { L, res, lock, stranger, door } = pair(sim);
+    // Все прочие — подальше от двери (никто не откроет); жильцы дома (и сам res) не идут домой, пока чужой у
+    // двери, — иначе откроют ему своим ключом (раньше это зависело от того, где жилец оказался в этот момент).
     for (const c of sim.entities.list) if (c !== res && c !== stranger && Math.hypot(c.x - door.x, c.y - door.y) < 200) place(c, { x: 40, y: 40 });
+    for (const c of sim.entities.list) {
+      if (c === stranger || !lock.homes.includes(c.home)) continue;
+      c.brain = null;
+      c.wantX = c.wantY = 0;
+      place(c, { x: 40, y: 100 });
+    }
     place(stranger, across(door, -1, 36));
     walk(sim, stranger, across(door, 1, 40), 4);
     expect(L.inside(stranger, door)).toBe(false);

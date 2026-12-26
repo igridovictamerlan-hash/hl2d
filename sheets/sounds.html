@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Звуки Верхнеречья</title>
+  <style>
+    body { margin: 0; padding: 20px 24px 60px; background: #17150f; color: #e8e0cc; font: 15px/1.45 "PT Sans Narrow", "Segoe UI", sans-serif; }
+    h1 { font-size: 22px; margin: 0 0 4px; }
+    h2 { font-size: 16px; margin: 26px 0 8px; color: #d9b25f; }
+    p { margin: 0 0 10px; color: #a89f88; max-width: 70ch; }
+    .row { display: flex; flex-wrap: wrap; gap: 8px; }
+    button { font: inherit; color: inherit; background: #26221a; border: 1px solid #453d2c; border-radius: 4px; padding: 6px 12px; cursor: pointer; }
+    button:hover, button:focus-visible { border-color: #d9b25f; outline: none; }
+    button.on { background: #4b3d1c; }
+    label { margin-right: 18px; }
+    select, input { font: inherit; background: #26221a; color: inherit; border: 1px solid #453d2c; }
+  </style>
+</head>
+<body>
+  <!-- Все звуки игры: npm run dev → http://localhost:5173/sheets/sounds.html -->
+  <main id="sheet"></main>
+  <script type="module" src="/src/dev/soundsSheet.ts"></script>
+</body>
+</html>

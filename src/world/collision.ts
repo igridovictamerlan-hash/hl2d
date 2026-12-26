@@ -39,6 +39,21 @@ export function circleHitsSolid(map: GameMap, x: number, y: number, r: number): 
   return false;
 }
 
+const shifted = { x: 0, y: 0 };
+/**
+ * Выталкивает тело персонажа из стен: круг bodyRadius, ниже центра на wallDy (тело по рисунку — подошвы ниже центра).
+ * Мутирует c; true — было касание.
+ */
+export function resolveBodyVsTiles(map: GameMap, c: Vec2 & { readonly bodyRadius: number; readonly wallDy: number }): boolean {
+  if (!c.wallDy) return resolveCircleVsTiles(map, c, c.bodyRadius);
+  shifted.x = c.x;
+  shifted.y = c.y + c.wallDy;
+  const hit = resolveCircleVsTiles(map, shifted, c.bodyRadius);
+  c.x = shifted.x;
+  c.y = shifted.y - c.wallDy;
+  return hit;
+}
+
 /** Выталкивает круг из стен (мутирует pos). Возвращает true, если было касание. */
 export function resolveCircleVsTiles(map: GameMap, pos: Vec2, r: number): boolean {
   const ts = map.tileSize;
@@ -86,13 +101,28 @@ export function resolveCircleVsTiles(map: GameMap, pos: Vec2, r: number): boolea
   return hit;
 }
 
-/** Пройдёт ли круг радиуса r по прямой от A до B, не задев стен (шаг проверки 4 px). */
-export function segmentClear(map: GameMap, ax: number, ay: number, bx: number, by: number, r: number): boolean {
+/**
+ * Пройдёт ли круг радиуса r по прямой от A до B, не задев стен (шаг проверки 4 px).
+ * open — тайлы, в окрестности 3×3 которых стен не бывает (NavGrid.openTiles): круг радиусом меньше тайла с центром в
+ * таком тайле стен не задевает, его не проверяем. Ответ тот же, в открытом месте — в разы быстрее (сглаживание пути).
+ */
+export function segmentClear(map: GameMap, ax: number, ay: number, bx: number, by: number, r: number, open?: Uint8Array): boolean {
   const len = Math.hypot(bx - ax, by - ay);
   const steps = Math.max(1, Math.ceil(len / 4));
+  const ts = map.tileSize;
+  const fast = open && r < ts ? open : null;
+  const w = map.width;
+  const h = map.height;
   for (let i = 0; i <= steps; i++) {
     const t = i / steps;
-    if (circleHitsSolid(map, ax + (bx - ax) * t, ay + (by - ay) * t, r)) return false;
+    const x = ax + (bx - ax) * t;
+    const y = ay + (by - ay) * t;
+    if (fast) {
+      const tx = Math.floor(x / ts);
+      const ty = Math.floor(y / ts);
+      if (tx >= 0 && ty >= 0 && tx < w && ty < h && fast[ty * w + tx] === 1) continue;
+    }
+    if (circleHitsSolid(map, x, y, r)) return false;
   }
   return true;
 }

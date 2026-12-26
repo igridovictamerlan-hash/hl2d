@@ -46,4 +46,44 @@ describe('сетки «что рядом»', () => {
     }
     expect(hash.items.length).toBe(701);
   });
+
+  test('SpatialHash: перестройка без выбрасывания буферов (reset/seal) — выдача та же, что у нового хэша', () => {
+    const rng = new Rng(17);
+    const reused = new SpatialHash<{ x: number; y: number }>(64);
+    // Общий черновик выдачи на все запросы: выдача то длиннее, то короче, то пустая.
+    const out: { x: number; y: number }[] = [];
+    const outQ: { x: number; y: number }[] = [];
+    for (let round = 0; round < 12; round++) {
+      const n = round % 3 === 2 ? 5 : rng.int(50, 600);
+      // Прямоугольник растёт (объекты дальше прежних) и бывают объекты далеко за картой.
+      const span = 1000 + round * 400;
+      const items = Array.from({ length: n }, () => ({ x: rng.range(-span / 4, span), y: rng.range(-span / 4, span * 0.7) }));
+      if (round % 4 === 1) items.push({ x: -3e6, y: 10 });
+      const fresh = new SpatialHash<{ x: number; y: number }>(64);
+      reused.reset();
+      for (const it of items) {
+        reused.insert(it);
+        fresh.insert(it);
+      }
+      reused.seal();
+      expect(reused.items).toEqual(fresh.items);
+      for (let k = 0; k < 60; k++) {
+        const x = rng.range(-span / 4, span);
+        const y = rng.range(-span / 4, span * 0.7);
+        const r = rng.range(5, 300);
+        expect(reused.within(x, y, r, out)).toEqual(fresh.within(x, y, r));
+        expect(reused.query(x, y, r, outQ)).toEqual(fresh.query(x, y, r));
+      }
+      // Вставка после перестройки (EntityManager.add) — в конец items и в запросы.
+      const late = { x: 10, y: 10 };
+      reused.insert(late);
+      fresh.insert(late);
+      expect(reused.items).toEqual(fresh.items);
+      expect(reused.within(10, 10, 1, out)).toEqual(fresh.within(10, 10, 1));
+    }
+    // Полная очистка — пусто.
+    reused.clear();
+    expect(reused.items.length).toBe(0);
+    expect(reused.within(10, 10, 5000, out)).toEqual([]);
+  });
 });

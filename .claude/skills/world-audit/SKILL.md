@@ -34,7 +34,7 @@ until grep -q "Test Files" /tmp/hl2d-audit/density_after.log; do sleep 5; done
 Несколько прогонов можно запускать параллельно — это отдельные процессы. **Пока идут прогоны, не правь `src/`**:
 vitest подхватывает файлы по мере импорта, и прогон смешает старый и новый код.
 
-Переменные `worldstats` — в CLAUDE.md («Команды»): `SEED`, `MINUTES`, `RELATIONS=0`, `HOODS=0`, `CP=classic`,
+Переменные `worldstats` — в `docs/worldstats.md`; чаще нужны: `SEED`, `MINUTES`, `RELATIONS=0`, `HOODS=0`, `CP=classic`,
 `LINE=0`, `DUGOUTS=0`, `LOCKS=0` (двери без замков), `HOSPITAL=0` (без медслужбы; здание больницы остаётся),
 `WARCFG="dugout.sortie.chance=0,line.shift=300"`. Оба замера — с городской больницей, как в игре (тесты — без неё).
 

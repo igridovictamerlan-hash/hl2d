@@ -211,6 +211,11 @@ export class Ambience {
    * Плёночное зерно: тайл шума (светлые и тёмные точки с малой прозрачностью) со сдвигом раз в два
    * кадра, обычным наложением — самый дешёвый способ смешивания на весь экран.
    */
+  /** Сила зерна (0 — выключено): с лучами его кладёт видеокарта. */
+  get grainPower(): number {
+    return this.enabled && this.grain ? COZY.grain.alpha : 0;
+  }
+
   drawGrain(ctx: CanvasRenderingContext2D, v: View): void {
     if (!this.enabled || !this.grain) return;
     const G = COZY.grain;

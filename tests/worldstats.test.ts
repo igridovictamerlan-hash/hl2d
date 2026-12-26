@@ -1,10 +1,12 @@
 import { test } from 'vitest';
 import { makeSim } from './simHarness';
+import type { WorldFeatures } from '../src/core/World';
 import { spawnPopulation } from '../src/systems/Population';
 import { AI } from '../src/config/ai';
 import type { Character } from '../src/entities/Character';
 import { cpUnit } from '../src/config/factions';
 import { WAR } from '../src/config/war';
+import { IMPACT } from '../src/config/impact';
 import { SUPPRESS } from '../src/config/tactics';
 import { canSeeCircle } from '../src/world/visibility';
 import type { RebelBrain } from '../src/ai/brains/RebelBrain';
@@ -37,10 +39,123 @@ const top = (m: Map<string, number>, n = 12) => [...m].sort((a, b) => b[1] - a[1
 
 test.skipIf(!RUN)('аудит живого мира', { timeout: 3_600_000 }, () => {
   const minutes = Number(process.env.MINUTES ?? 30);
-  // Как в игре: типы КПП по сиду и позиционная линия армии (CP=classic — прежняя карта аудитов, LINE=0 — без линии).
-  // Как в игре — с городской больницей (HOSPITAL=0 выключает медслужбу, здание остаётся).
-  // Счета как в игре (LEDGER=0 — без дна у казны и фонда ТС, без дотаций и оплаты привоза).
-  const sim = makeSim(Number(process.env.SEED ?? 12345), { checkpoints: process.env.CP === 'classic' ? ['classic'] : null, line: process.env.LINE !== '0', hospital: true, ledger: process.env.LEDGER !== '0', needs: process.env.NEEDS !== '0', commerce: process.env.COMMERCE !== '0', rations: process.env.RATIONS !== '0', barracks: process.env.BARRACKS !== '0' });
+  // Мир как в игре (core/World.ts, makeSim с game): типы КПП по сиду (CP=classic — прежняя карта аудитов), городская
+  // больница, все части мира. Выключатели — переменная =0 (часть мира — WorldFeatures):
+  const off = (name: string) => process.env[name] === '0';
+  const features: Partial<WorldFeatures> = {
+    // LINE — позиционная линия армии; LEDGER — дно у казны и фонда ТС, дотации, оплата привоза.
+    line: !off('LINE'),
+    ledger: !off('LEDGER'),
+    // NEEDS, COMMERCE, RATIONS, BARRACKS, EARNINGS — нужды, торговля, паёк по карточке, казарма, заработок и цены.
+    needs: !off('NEEDS'),
+    commerce: !off('COMMERCE'),
+    rations: !off('RATIONS'),
+    barracks: !off('BARRACKS'),
+    earnings: !off('EARNINGS'),
+    // WORKSHOP=0 — без цеха штаба ТС (смены, план дня, госзаказ).
+    workshop: !off('WORKSHOP'),
+    // HOUSEHOLDS=0 — прежнее расселение: без достатка, бездомных и добра в шкафах.
+    households: !off('HOUSEHOLDS'),
+    // REINFORCE=0 — без переброски из Центра (ВС пополняет только академия).
+    reinforce: !off('REINFORCE'),
+    // RELATIONS=0 — без живых людей (для сравнения: драки, смерти, занятия).
+    relations: !off('RELATIONS'),
+    // LOCKS=0 — двери без замков (как до замков: любой входит в любой дом).
+    locks: !off('LOCKS'),
+    // HOODS=0 — прежняя жизнь без районов (прогулки по всему городу, площадь — любимое место, Арбат заселяется первым).
+    hoods: !off('HOODS'),
+    // HOSPITAL=0 — без медслужбы и больницы (лежащие истекают кровью за 20 с, раненые ВС бегут к Управе; здание остаётся).
+    hospital: !off('HOSPITAL'),
+    // RESPONSE=0 — без операций ВС (оцепление, группы реагирования, бандиты из укрытий), конвой — следом, как прежде.
+    response: !off('RESPONSE'),
+    escortHold: !off('RESPONSE'),
+    // PURSUIT=0 — прежняя погоня (ВС бежит к настоящему месту беглеца, рация ведёт перехват по нему же, без усталости).
+    pursuit: !off('PURSUIT'),
+    // SEARCH=0 — без поиска по карте вероятностей и перекрытия (после потерянной погони — прочёсывание вокруг точки).
+    search: !off('SEARCH'),
+    // CODE7=0 — без «Кода 7» (убитый ВС: только «потеря биосигнала» — 3 юнита по рации, жёлтый — когда найдут тело).
+    codeSeven: !off('CODE7'),
+    // GANGAID=0 — банда не вступается за своего (выручка — только засевшего в доме).
+    gangAid: !off('GANGAID'),
+    // BEATS=0 — патрули как раньше (случайная точка рядом, без участков, чужаков и ориентировок на разводе).
+    beats: !off('BEATS'),
+    // CASEWORK=0 — обвинение как раньше (по тому, кто на самом деле виновен, без улик и алиби).
+    casework: !off('CASEWORK'),
+    // SUSPICION=0 — ВС не замечает поведения (только нарушения, ориентировки и проверки «для порядка»).
+    suspicion: !off('SUSPICION'),
+    // INFORMANTS=0 — без сети осведомителей.
+    informants: !off('INFORMANTS'),
+    // UNDERWORLD=0 — преступники не смотрят, где ходит патруль, и не заметают следы.
+    underworld: !off('UNDERWORLD'),
+    // SURVEILLANCE=0 — выданного подпольщика сразу в розыск (без наружки и ячеек).
+    surveillance: !off('SURVEILLANCE'),
+    // COMMAND=0 — без штаба (участки как нарезаны, дела все сразу, рейд — как только цель дома).
+    command: !off('COMMAND'),
+    // DAYPLAN=0 — без плана дня (любимого места, гостей, поиска работы по утрам).
+    dayPlan: !off('DAYPLAN'),
+    // PROTESTS=0 — без протестов (недовольство ни во что не выливается).
+    protests: !off('PROTESTS'),
+    // PATHNODES=0 — поиск пути без бюджета узлов за тик (длинный поиск — целиком в свой тик, как раньше); число — свой бюджет.
+    pathBudget: !off('PATHNODES'),
+    // WEIGHT=0 — без веса тела и оружия (прежний разгон, взгляд и ствол мгновенно за целью, стрельба на бегу).
+    weight: !off('WEIGHT'),
+    // TEMPO=0 — прежний темп перестрелки (ствол не качается, без вздрагивания, ИИ стреляет сразу, полный урон пули).
+    tempo: !off('TEMPO'),
+    // IMPACT=0 — попадания как раньше (пуля не толкает, без колена, перехвата ствола и оглушения).
+    impact: !off('IMPACT'),
+    // TEAMWORK=0 — ИИ без отряда (без морали, бегства и сдачи, обхода с фланга, реплик-команд).
+    teamwork: !off('TEAMWORK'),
+    // AICOMBAT=0 — ИИ в бою как раньше (укрытие от одной цели, без перебежек под прикрытием и поворота на свист пуль).
+    aiCombat: !off('AICOMBAT'),
+    // PLAYERLIKE=0 — без живого боя (распиков, стрейфа, смены места, стиля и выучки), как в тестах.
+    playerlike: !off('PLAYERLIKE'),
+    // DASH=0 — без рывков, подкатов, нырков и без выносливости (бегут без устали, как раньше).
+    dash: !off('DASH'),
+    martial: !off('MARTIAL'),
+    // GANGLIFE=0 — банды как раньше (бойцов × население, при квартальном часе и после боя — толпой в общагу, нож первым).
+    gangLife: !off('GANGLIFE'),
+    // SECTORS=0 — без секторов улиц (убитый ВС — код жёлтый на весь город, как раньше).
+    sectors: !off('SECTORS'),
+    // HQ=0 — без штаба розыска (участки остывают сами, дела не связываются).
+    hq: !off('HQ'),
+    sceneWork: !off('SCENEWORK'),
+    // LOUNGE=0 — у стен не стоят, курят, где остановились (как раньше).
+    lounge: !off('LOUNGE'),
+    // HITBOX=0 — пуля в круг ходьбы и зона наугад (как до хитбокса по рисунку).
+    hitbox: !off('HITBOX'),
+    // FOOTPRINT=0 — круг тела 24 px (как до тела по рисунку): в переулке в 2 тайла не разойтись.
+    footprint: !off('FOOTPRINT'),
+    // CHAOS=0 — без вакханалии красного кода (при комендантском часе к повстанцам никто не бежит, как раньше).
+    chaos: !off('CHAOS'),
+    // RICOCHET=0 — пули не отскакивают от брони Легиона (броня только снижает урон, как раньше).
+    ricochet: !off('RICOCHET'),
+    // BALLISTICS=0 — пуля попадает в того, кто стоял на линии в миг выстрела, и не проходит навылет (как раньше).
+    ballistics: !off('BALLISTICS'),
+    // BARREL=0 — пуля летит из середины тела, а не из нарисованного дула (как раньше).
+    barrel: !off('BARREL'),
+    // FIELDCRAFT=0 — без смекалки (шаг из-за своего, второй ствол, приклад, дозарядка в затишье, бегство из огня), как раньше.
+    fieldcraft: !off('FIELDCRAFT'),
+    // AIRLIFT=0 — без десанта с ГЭС (красный код затянулся — временный отряд Легиона и спецназа на вертолётах в порт).
+    airlift: !off('AIRLIFT'),
+    // CAREFUL=0 — без осторожного боя (соотношение сил, спасение под прострелом).
+    careful: !off('CAREFUL'),
+    // FIRETEAMS=0 — без колонн, ударных звеньев и второй линии патрульных.
+    fireteams: !off('FIRETEAMS'),
+    // BLINDFIRE=0 — сквозь дым не видно и в упор, вслепую не стреляют.
+    blindFire: !off('BLINDFIRE'),
+    // SCAVENGE=0 — стволы с тел в бою не подбирают.
+    scavenge: !off('SCAVENGE'),
+    // CROSSFIRE=0 — прохожий у линии огня запирает стрельбу, как раньше.
+    crossfire: !off('CROSSFIRE'),
+    // MERCY=0 — ВС бьют беглецов и разыскиваемых без предупреждения, медик — цель, как все.
+    mercy: !off('MERCY'),
+    // REARLINE=0 — в тылу держатся только патрульные и только на улице.
+    rearLine: !off('REARLINE'),
+    // UPRISING=0 — без вылазок банд и войны подполья при красном коде.
+    uprising: !off('UPRISING'),
+  };
+  // HL2D_COMPACT=1 — прежний тесный город (config/cityScale.ts), с ним сравнивать со старыми замерами.
+  const sim = makeSim(Number(process.env.SEED ?? 12345), { game: true, checkpoints: process.env.CP === 'classic' ? ['classic'] : null, hospital: true, roomy: process.env.HL2D_COMPACT !== '1', features });
   // WARCFG="dugout.sortie.chance=0,dugout.reserve=0" — подмена чисел WAR на прогон (подбор настроек без правки конфига).
   for (const kv of (process.env.WARCFG ?? '').split(',').filter(Boolean)) {
     const [path, val] = kv.split('=');
@@ -49,22 +164,30 @@ test.skipIf(!RUN)('аудит живого мира', { timeout: 3_600_000 }, ()
     for (const k of keys.slice(0, -1)) o = o[k] as Record<string, unknown>;
     o[keys[keys.length - 1]] = Number(val);
   }
+  // IMPACTCFG="push.perDamage=0,knee.max=0" — подмена чисел IMPACT (попадания телом) на прогон.
+  for (const kv of (process.env.IMPACTCFG ?? '').split(',').filter(Boolean)) {
+    const [path, val] = kv.split('=');
+    const keys = path.split('.');
+    let o = IMPACT as unknown as Record<string, unknown>;
+    for (const k of keys.slice(0, -1)) o = o[k] as Record<string, unknown>;
+    o[keys[keys.length - 1]] = Number(val);
+  }
   // DUGOUTS=0 — без передовых блиндажей (здание на карте остаётся): отделить их логику от шаблонов КПП.
   if (process.env.DUGOUTS === '0') sim.war.dugouts.list.length = 0;
-  sim.ctx.routine.enabled = true;
-  sim.ctx.brawls.enabled = true;
-  sim.academy.recruiting = true;
-  // RELATIONS=0 — без живых людей (для сравнения: драки, смерти, занятия).
-  sim.ctx.relations.enabled = process.env.RELATIONS !== '0';
-  // LOCKS=0 — двери без замков (как до замков: любой входит в любой дом).
-  if (sim.ctx.locks) sim.ctx.locks.enabled = process.env.LOCKS !== '0';
-  // HOODS=0 — прежняя жизнь без районов (прогулки по всему городу, площадь — любимое место, Арбат заселяется первым).
-  sim.ctx.hoods.enabled = sim.ctx.crowd.enabled = process.env.HOODS !== '0';
-  // HOSPITAL=0 — без медслужбы и больницы (лежащие истекают кровью за 20 с, раненые ВС бегут к Управе).
-  sim.ctx.hospital!.enabled = process.env.HOSPITAL !== '0';
-  // RESPONSE=0 — без операций ВС (оцепление, группы реагирования, бандиты из укрытий), конвой — следом, как прежде.
-  sim.ctx.response!.enabled = process.env.RESPONSE !== '0';
-  sim.law.escortHold = process.env.RESPONSE !== '0';
+  if (Number(process.env.PATHNODES) > 0) sim.ctx.paths.nodeBudget = Number(process.env.PATHNODES);
+  // Исход погонь — одинаково с погоней по-настоящему и без неё (хуки закона, рация остаётся подписана).
+  let fleeCaught = 0;
+  let fleeLost = 0;
+  const onArrest = sim.law.onArrest;
+  const onLost = sim.law.onLost;
+  sim.law.onArrest = (h, t, fled) => {
+    if (fled) fleeCaught++;
+    onArrest?.(h, t, fled);
+  };
+  sim.law.onLost = (h, t) => {
+    fleeLost++;
+    onLost?.(h, t);
+  };
   spawnPopulation(sim.ctx, AI.citizens);
   const out: string[] = [];
   const start = new Map<string, number>();
@@ -305,6 +428,22 @@ test.skipIf(!RUN)('аудит живого мира', { timeout: 3_600_000 }, ()
   if (sim.ctx.rations?.enabled) out.push(`Паёк: ${sim.ctx.rations.summary()}`);
   // Казарма (BARRACKS=0 — как до этапа 5): довольствие со склада, удержано из жалованья, увольнительные и траты стражи.
   if (sim.ctx.barracks?.enabled) out.push(`Казарма: ${sim.ctx.barracks.summary()}`);
+  // Заработок и цены (EARNINGS=0 — как до этапа 6): подёнщина, прейскурант ТС.
+  if (sim.ctx.earnings?.enabled) out.push(`Заработок: ${sim.ctx.earnings.summary()}`);
+  if (sim.ctx.workshop?.enabled) out.push(`Цех ТС: ${sim.ctx.workshop.summary()}`);
+  if (sim.ctx.households?.enabled) out.push(`Дома: ${sim.ctx.households.summary()}`);
+  if (sim.ctx.homeMarket?.enabled) out.push(`Жилконтора: ${sim.ctx.homeMarket.summary()}`, `Быт: ${sim.ctx.homeCare.summary()}`, `Краденое: ${sim.ctx.hotGoods.summary()}`);
+  // Простые горожане (профессия «гражданин»): деньги, кому не хватает на квартплату, долг за жильё — и с этапом 6, и без.
+  {
+    const Ns = sim.ctx.needs!;
+    const cit = sim.entities.list.filter((c) => c.alive && c.faction === 'citizen' && c.profession === 'citizen' && c.gang < 0);
+    const m = cit.map((c) => c.money).sort((a, b) => a - b);
+    const q = (f: number) => (m.length ? Math.round(m[Math.min(m.length - 1, Math.floor(m.length * f))]) : 0);
+    const short = cit.filter((c) => c.money < Ns.rentDue(c)).length;
+    const debtors = cit.filter((c) => Ns.debtOf(c) > 0);
+    const debt = debtors.reduce((a, c) => a + Ns.debtOf(c), 0);
+    out.push(`Горожане: ${cit.length} чел., денег четверть/медиана/три четверти ${q(0.25)}/${q(0.5)}/${q(0.75)}, всего ${Math.round(m.reduce((a, b) => a + b, 0))}; меньше квартплаты ${short}; в долгу за жильё ${debtors.length} (долг ${debt})`);
+  }
   const Nd = sim.ctx.needs!;
   out.push(`Нужды: ${JSON.stringify(Nd.stats)}; куплено: ${[...Nd.boughtBy].sort((a, b) => b[1] - a[1]).map(([id, n]) => `${id} ${n}`).join(', ')}`);
   out.push(`Рация: ${JSON.stringify(sim.ctx.radio.stats)}`);
@@ -328,8 +467,27 @@ test.skipIf(!RUN)('аудит живого мира', { timeout: 3_600_000 }, ()
   for (const s of sim.staffing.vacancies()) vac[cpUnit(s.spec.rank).short] = (vac[cpUnit(s.spec.rank).short] ?? 0) + 1;
   out.push(`Вакансии ВС по юнитам: ${JSON.stringify(vac)}`);
   out.push(`ВС погибло по местам: ${Object.entries(cpLoss).map(([k, v]) => `${k} ${v}`).join(', ')}; красный код ${((codeTime.get('red') ?? 0) / 60).toFixed(1)} мин`);
+  out.push(`Война: ${JSON.stringify(sim.war.stats)}; бегут к повстанцам сейчас ${sim.war.defectors.size}`);
+  if (sim.ctx.airlift?.enabled) out.push(`Десант с ГЭС: ${JSON.stringify(sim.ctx.airlift.stats)}; сейчас ${sim.ctx.airlift.phase}, бойцов ${sim.ctx.airlift.troops.filter((c) => c.alive).length}`);
   out.push(`Больница: ${JSON.stringify(sim.ctx.hospital!.stats)}; сейчас на койках ${sim.ctx.hospital!.patients}`);
   out.push(`Операции ВС: ${JSON.stringify(sim.ctx.response!.stats)}`);
+  out.push(`Следствие: ${JSON.stringify(sim.ctx.casework!.stats)}`);
+  out.push(`Участки: ${JSON.stringify(sim.ctx.beats!.stats)}`);
+  out.push(`Подозрительность: ${JSON.stringify(sim.ctx.suspicion!.stats)}`);
+  out.push(`Преступный мир: ${JSON.stringify(sim.ctx.underworld!.stats)}`);
+  out.push(`Наружка: ${JSON.stringify(sim.ctx.surveillance!.stats)}`);
+  out.push(`Штаб: ${JSON.stringify(sim.ctx.command!.stats)}`);
+  out.push(`План дня: ${JSON.stringify(sim.ctx.dayPlan!.stats)}`);
+  out.push(`Протесты: ${JSON.stringify(sim.ctx.protests!.stats)}`);
+  out.push(`Мораль и отряд: ${JSON.stringify(sim.ctx.morale.stats)}`);
+  out.push(`Осведомители: ${JSON.stringify(sim.ctx.informants!.stats)} сеть ${sim.ctx.informants!.sources.filter((s) => !s.burned).length}`);
+  out.push(`Банда за своего: ${JSON.stringify(sim.ctx.gangAid!.stats)}`);
+  out.push(`Код 7: ${JSON.stringify(sim.ctx.codeSeven!.stats)}; квартал: ${JSON.stringify(sim.ctx.escalation!.stats)}`);
+  out.push(`Сектора улиц: ${JSON.stringify(sim.ctx.sectors.stats)}`);
+  out.push(`Штаб розыска: ${JSON.stringify(sim.ctx.hq.stats)}; офицеры на участках ${JSON.stringify(sim.ctx.hq.reviews.stats)}`);
+  out.push(`Работа на месте преступления: ${JSON.stringify(sim.ctx.sceneWork.stats)}`);
+  out.push(`Поиск: ${JSON.stringify(sim.ctx.search!.stats)}`);
+  out.push(`Погони: ${JSON.stringify(sim.ctx.pursuit!.stats)}; задержаний беглецов ${fleeCaught}, ушли (розыск) ${fleeLost}`);
   out.push(`Штат ВС: ${JSON.stringify(sim.staffing.stats)}; академия: ${JSON.stringify(sim.academy.stats)}; пропуска: ${JSON.stringify(sim.access.stats)}; приехало жителей ${sim.roster.arrived}`);
   console.log(out.join('\n'));
 });

@@ -76,6 +76,32 @@ export const DORM_TEMPLATE: readonly string[] = [
 ];
 
 /**
+ * Просторное общежитие (GENERATOR.homes = 'roomy'), вход внизу: сквозной коридор в 3 тайла с выходами по бокам и «ножка» к
+ * входу, шесть комнат r (POI home), общая комната m, общая кухня к и душевая с (столы и прочее ставит generator/furnishing.ts).
+ */
+export const DORM_ROOMY: readonly string[] = [
+  '#####################################',
+  '#rrrrrr#rrrrrr#rrrrrrr#rrrrrr#rrrrrr#',
+  '#rrrrrr#rrrrrr#rrrrrrr#rrrrrr#rrrrrr#',
+  '#rrrrrr#rrrrrr#rrrrrrr#rrrrrr#rrrrrr#',
+  '#rrrrrr#rrrrrr#rrrrrrr#rrrrrr#rrrrrr#',
+  '#rrrrrr#rrrrrr#rrrrrrr#rrrrrr#rrrrrr#',
+  '#rrrrrr#rrrrrr#rrrrrrr#rrrrrr#rrrrrr#',
+  '##dd#######dd###dd######dd#######dd##',
+  '#,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,#',
+  'd,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,d',
+  'd,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,d',
+  '#####dd###dd########,,,####dd###dd###',
+  '#ккккккк#mmmmmmmmmm#,,,#rrrrrr#ссссс#',
+  '#ккккккк#mmmmmmmmmm#,,,#rrrrrr#ссссс#',
+  '#ккккккк#mmmmmmmmmm#,,,#rrrrrr#ссссс#',
+  '#ккккккк#mmmmmmmmmmd,,,#rrrrrr#ссссс#',
+  '#ккккккк#mmmmmmmmmmd,,,#rrrrrr#ссссс#',
+  '#ккккккк#mmmmmmmmmm#,,,#rrrrrr#ссссс#',
+  '####################ddd##############',
+];
+
+/**
  * Штаб ТС (вход внизу, у главного проспекта): Т-образный коридор, как в Управе, но меньше —
  * поперечный в 3 тайла с выходами по бокам и «ножка» ко входу. Сверху цех фасовки рационов с
  * тремя конвейерами и складом коробок, комната отдыха и кабинет главы ТС; по сторонам ножки —
@@ -162,44 +188,48 @@ export const ARSENAL_TEMPLATE: readonly string[] = [
  * Академия ВС (каноническая ориентация — вход внизу), 34×33: здесь лоялисты учатся на рекрутов.
  * Вход один — через вахту: снаружи вестибюль в (туда пускают всех), турникет т в ограждении ь, за ним
  * вахта В с постами я (вахтёры проверяют пропуск) и стойкой дежурного Я; дальше плац п (бетон: строевая,
- * построения; ф — флагшток, б — полоса препятствий), из него — коридор , к тиру и кабинету.
+ * построения; ф — флагшток, б — полоса препятствий), из него — коридор , к тиру, классу и кабинету.
  *  и — тир: ш — мишени у дальней стены, ч — огневой рубеж (стойка), ж — места стрелков (3 полосы);
- *  э — кабинет начальника курса, Э — его стол, щ — шкафы; л — класс: Д — доска на стене, Л — место
- *  преподавателя, з — парты (места курсантов за ними); г — кубрик: ц — двухъярусная койка (2×2, Ц — её
- *  остальные тайлы), щ — шкафчики; ы — столовая курсантов, Ы — столы.
+ *  л — класс (за тиром): Д — доска на северной стене, Л — место преподавателя, з — парты (места курсантов за
+ *  ними); э — кабинет начальника курса (в тупике коридора), Э — его стол, щ — шкафы; г — кубрик (из коридора
+ *  и с плаца): ц — двухъярусная койка (2×2, Ц — её остальные тайлы; 15 коек — 30 мест,
+ *  ACADEMY.recruit.capacity), щ — шкафчики; ы — столовая курсантов, Ы — столы.
+ * Кубрик вдвое (2026-12-09) — внутри прежних габаритов: класс переехал на место кабинета, кабинет — в тупик
+ * коридора, кубрик занял и бывший класс. Габариты не трогать без нужды: другой размер — другое место академии
+ * на карте, весь город по сиду складывается иначе, и сцены многих тестов «разъезжаются».
  */
 export const ACADEMY_TEMPLATE: readonly string[] = [
-  'MMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMM',
-  'MшиииииииииииичжиииииMэээээээээээM',
-  'MииииииииииииичииииииMэээээээээээM',
-  'MшиииииииииииичжиииииMээээЭЭЭээээM',
-  'MииииииииииииичииииииMэээээээээээM',
-  'MшиииииииииииичжиииииMээээээээээщM',
-  'MииииииииииииичииииииMээээээээээщM',
-  'MииииииииииииииииииииMээээээээээщM',
-  'MииииииииииииииииииииMээээээээээщM',
+  'MMMMMMMMMMMMMMMMMMMMMMMДДДДДMMMMMM',
+  'MшиииииииииииичжиииииMллллЛллллллM',
+  'MииииииииииииичииииииMлллллллллллM',
+  'MшиииииииииииичжиииииMззззззззлллM',
+  'MииииииииииииичииииииMлллллллллллM',
+  'MшиииииииииииичжиииииMлллллллллллM',
+  'MииииииииииииичииииииMззззззззлллM',
+  'MииииииииииииииииииииMлллллллллллM',
+  'MииииииииииииииииииииMлллллллллллM',
   'MMMMMMMMMMMMMMMMMMddMMMMddMMMMMMMM',
-  'M,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,M',
-  'M,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,M',
-  'M,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,M',
-  'MMДДДДДMMddMMMMMMMMMddMMMMMMMMMMMM',
-  'MллллЛллллллMпппфппппппппппппппппM',
-  'MлллллллллллMппппппппппппппппппппM',
-  'MззззззззлллMпппппппппппппппббпппM',
-  'MлллллллллллMппппппппппппппппппппM',
-  'MлллллллллллMппппппппппппппппппппM',
-  'MззззззззлллMпппппппппппппппббпппM',
-  'MлллллллллллMппппппппппппппппппппM',
-  'MлллллллллллMппппппппппппппппппппM',
-  'MMMMMMMMMMMMMпппппппппппппппббпппM',
+  'MщээээээM,,,,,,,,,,,,,,,,,,,,,,,,M',
+  'Mщээээээd,,,,,,,,,,,,,,,,,,,,,,,,M',
+  'MщЭЭЭэээd,,,,,,,,,,,,,,,,,,,,,,,,M',
+  'MMMMMMMMMddMMMMMMMMMddMMMMMMMMMMMM',
+  'MцЦгггцЦггггMпппфппппппппппппппппM',
+  'MЦЦгггЦЦггггMппппппппппппппппппппM',
+  'MцЦгггцЦггггMпппппппппппппппббпппM',
+  'MЦЦгггЦЦггггMппппппппппппппппппппM',
   'MцЦгггцЦггггMппппппппппппппппппппM',
-  'MЦЦгггЦЦггггdппппппппппппппппппппM',
+  'MЦЦгггЦЦггггMпппппппппппппппббпппM',
+  'MцЦгггцЦггггMппппппппппппппппппппM',
+  'MЦЦгггЦЦггггMппппппппппппппппппппM',
+  'MцЦгггцЦггггMпппппппппппппппббпппM',
+  'MЦЦгггЦЦггггMппппппппппппппппппппM',
   'MцЦгггцЦггггdппппппппппппппппппппM',
-  'MЦЦгггЦЦггггMMMMddMMMMMMMMddMMMMMM',
-  'MцЦгггцЦггггMыыыыыыыыMВяВВВВВВяВВM',
-  'MЦЦгггЦЦггггMыыыыыыыыMВВВВВВВВВВВM',
-  'MцЦгггггггггMыыЫЫЫЫыыMььььтттЯЯЯЯM',
-  'MЦЦгггггггггMыыыыыыыыMвввввввввввM',
+  'MЦЦгггЦЦггггdппппппппппппппппппппM',
+  'MцЦгггцЦггггMMMMddMMMMMMMMddMMMMMM',
+  'MЦЦгггЦЦггггMыыыыыыыыMВяВВВВВВяВВM',
+  'MцЦгггггггггMыыыыыыыыMВВВВВВВВВВВM',
+  'MЦЦгггггггггMыыЫЫЫЫыыMььььтттЯЯЯЯM',
+  'MщщгггггггггMыыыыыыыыMвввввввввввM',
   'MщщгггггггггMыыыыыыыыMвввввввввввM',
   'MMMMMMMMMMMMMMMMMMMMMMMMMMDDDMMMMM',
 ];
@@ -317,6 +347,38 @@ export const VILLA_TEMPLATE: readonly string[] = [
 ];
 
 /**
+ * Просторный особняк (вход внизу): живая изгородь, сад с деревьями и дом 21 × 15 клеток внутри (r). Дверь и комнаты —
+ * по плану (generator/flats.ts → planVilla), у каждого особняка свои.
+ */
+export const VILLA_ROOMY: readonly string[] = [
+  'hhhhhhhhhhhhhhhhhhhhhhhhhhhhhhh',
+  'hvvvvvtvvvvvvvvvvvvvvvvvtvvvvvh',
+  'hvvvvvvvvvvvvvvvvvvvvvvvvvvvvvh',
+  'hvvv#######################vvvh',
+  'hvvv#rrrrrrrrrrrrrrrrrrrrr#vvvh',
+  'hvvv#rrrrrrrrrrrrrrrrrrrrr#vvvh',
+  'hvvv#rrrrrrrrrrrrrrrrrrrrr#vvvh',
+  'hvvv#rrrrrrrrrrrrrrrrrrrrr#vvvh',
+  'hvvv#rrrrrrrrrrrrrrrrrrrrr#vvvh',
+  'hvvv#rrrrrrrrrrrrrrrrrrrrr#vvvh',
+  'hvvv#rrrrrrrrrrrrrrrrrrrrr#vvvh',
+  'hvvv#rrrrrrrrrrrrrrrrrrrrr#vvvh',
+  'hvvv#rrrrrrrrrrrrrrrrrrrrr#vvvh',
+  'hvvv#rrrrrrrrrrrrrrrrrrrrr#vvvh',
+  'hvvv#rrrrrrrrrrrrrrrrrrrrr#vvvh',
+  'hvvv#rrrrrrrrrrrrrrrrrrrrr#vvvh',
+  'hvvv#rrrrrrrrrrrrrrrrrrrrr#vvvh',
+  'hvvv#rrrrrrrrrrrrrrrrrrrrr#vvvh',
+  'hvvv#rrrrrrrrrrrrrrrrrrrrr#vvvh',
+  'hvvv#######################vvvh',
+  'hvvvvvvvvvvvvvvvvvvvvvvvvvvvvvh',
+  'hvvvvvvvvvvvvvvvvvvvvvvvvvvvvvh',
+  'hvvtvvvvvvvvvvvvvvvvvvvvvvtvvvh',
+  'hvvvvvvvvvvvvvvvvvvvvvvvvvvvvvh',
+  'hhhhhhhhhhhhhvvvvvhhhhhhhhhhhhh',
+];
+
+/**
  * Шаблон со входом (канонически внизу) в сторону face: S — как есть, N — поворот на 180°,
  * W — по часовой стрелке, E — против часовой.
  */
@@ -354,29 +416,29 @@ export function rotateTemplate(rows: readonly string[], rot: 0 | 180): string[] 
  */
 export const CHECKPOINT_TEMPLATE: readonly string[] = [
   'MMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMM',
-  'MMMMMMMMMMMMMMMMMMMMMMkkkkkkkkkkkkkkkkkkkkkkkkkMMMMMMMMMMMMMMMMMMM',
-  'λλΣΣΣΣΣΣΣoooooMMMMMMMMkkkkkkkkkkkkkkkkkkkkkkkkkMMMMMMMMMMMMMMMMMMM',
-  'λλΔΘΘΘΘΞΣoooooMMMMMMMMkkkkkkkkkkkkkkkkkkkkkkkkkMMMMMMMMMMMMMMMMMMM',
-  'λλΔΘΘΘΘΘΣoooooMMMMMMMMkkkMMMMMMMMMMMMMMMMMMMkkkMMMMMMMMMMMMMMMMMMM',
-  'λλΣΠΘΠΘΠΣoooooMMMMMMMMkkkMMMMMMMMMMMMMMMMMMMkkkMMMMMMMMMMMMMMMMMMM',
+  'MMMMMMMMMMMMMMMMMMMMMMkkkkkkkkkkkkkkkkkkkkkkkkkMMMMMMMkkkkkkkkkdkk',
+  'λλΣΣΣΣΣΣΣoooooMMMMMMMMkkkkkkkkkkkkkkkkkkkkkkkkkMMMMMMMkkkkkkkkkdkk',
+  'λλΔΘΘΘΘΞΣoooooMMMMMMMMkkkkkkkkkkkkkkkkkkkkkkkkkMMMMMMMkkkkkkkkkdkk',
+  'λλΔΘΘΘΘΘΣoooooMMMMMMMMkkkMMMMMMMMMMMMMMMMMMMkkkMMMMMMMkkkMMMMMMMMM',
+  'λλΣΠΘΠΘΠΣoooooMMMMMMMMkkkMMMMMMMMMMMMMMMMMMMkkkMMMMMMMkkkMMMMMMMMM',
   'λλΣΣΣΣΣΣΣooBooMMkkkkkkkkkkkkMMMMMMMMMMkkkkkkkkkkkkkkMMkkkkkkkkkMMM',
   'λλooooBoooooooMMkkkkkkkkkkkkMMMMMMMMMMkkkkkkkBkkkkkkMMkkkkkkRkkMMM',
-  'λλooooBoλλooooMMkkkkkkkkkBkkMMMMMMMMMMkkkkkkkPkkkBkkMMkkkkkkkkkMMM',
-  'λλooooooλλooooMMkkBBPkkkkkkkMMMMMMMMMMkkkBkkkkkkkkkkMMkkkkkkkkkMMM',
-  'λλBoooooλλoBooMMkkkkkkkkkkkkMMMMMMMMMMkkkBkkkkkkPkkkMMkkkMMMkkkMMM',
-  'λλBoooooλλoBooggkkkkkkkkkkkkkkkkkkkkkkkkkkPkkkkBkkkkggkkkMMMkkkdkk',
-  'λλλλλλλλλλλλλλggkkkkkkBkkkkkkkkkkkkkkkkkkkkkkkkBkkkkggkkkMMMkkkdkk',
-  'λλλλλλλλλλλλλλggkkkkkkBkkkkkkkkkBkkkkkkkkkkkkkkkkkkkggkkkMMMkkkdkk',
-  'λλooλλooλλooooggkkBkkkkPkkkkMMMMMMMMMMkkkkkkkkkkkkkkggkkkMMMkkkdkk',
-  'λλooλλooλλooooMMkkkkkkkkkkkkMMMMMMMMMMkkkBBkkkkkkkkkMMkkkkkkkkkMMM',
-  'λλooλλooλλoBooMMkkkkkkkkBBkkMMMMMMMMMMkkkkkkkkkkkkkkMMkkkkkkkkkMMM',
-  'λλooλλooλλoBooMM###dd#kkkkkkMMMMMMMMMMkkkkkkk##dd###MMkkkkkkRkkMMM',
+  'λλooooBoλλooooMMkkkkkkkkkBkkMMMMMMMMMMkkkkkkkPkkkBkkMMkkkkkkkkkdkk',
+  'λλooooooλλooooMMkkBBPkkkkkkkMMMMMMMMMMkkkBkkkkkkkkkkMMkkkMMMkkkdkk',
+  'λλBoooooλλoBooMMkkkkkkkkkkkkMMMMMMMMMMkkkBkkkkkkPkkkMMkkkMMMkkkdkk',
+  'λλBoooooλλoBooggkkkkkkkkkkkkkkkkkkkkkkkkkkPkkkkBkkkkggkkkMMMkkkMMM',
+  'λλλλλλλλλλλλλλggkkkkkkBkkkkkkkkkkkkkkkkkkkkkkkkBkkkkggkkkMMMkkkMMM',
+  'λλλλλλλλλλλλλλggkkkkkkBkkkkkkkkkBkkkkkkkkkkkkkkkkkkkggkkkMMMkkkMMM',
+  'λλooλλooλλooooggkkBkkkkPkkkkMMMMMMMMMMkkkkkkkkkkkkkkggkkkMMMkkkMMM',
+  'λλooλλooλλooooMMkkkkkkkkkkkkMMMMMMMMMMkkkBBkkkkkkkkkMMkkkMMMkkkdkk',
+  'λλooλλooλλoBooMMkkkkkkkkBBkkMMMMMMMMMMkkkkkkkkkkkkkkMMkkkkkkkkkdkk',
+  'λλooλλooλλoBooMM###dd#kkkkkkMMMMMMMMMMkkkkkkk##dd###MMkkkkkkRkkdkk',
   'λλooλλooλλooooMM,,,,,,kkkkkkMMMMMMMMMMkkkkkkk,,,,,,,MMkkkkkkkkkMMM',
-  'λλooλλooλλooooMM,,,,,,kkkkkkMMMMMMMMMMkkkkkkk,,,,,,,MMMMMMMMMMMMMM',
-  'λλBBλλooooooooMM,,,,,,kkkkkkMMMMMMMMMMkkkkkkk,,,,,,,MMMMMMMMMMMMMM',
-  'λλoooooooBooooMM,,,,,,kkkkkkMMMMMMMMMMkkkkkkk,,,,,,,MMMMMMMMMMMMMM',
-  'ooooooooooooooMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMM',
-  'ooooooooooooooMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMM',
+  'λλooλλooλλooooMM,,,,,,kkkkkkMMMMMMMMMMkkkkkkk,,,,,,,MMkkkMMMMMMMMM',
+  'λλBBλλooooooooMM,,,,,,kkkkkkMMMMMMMMMMkkkkkkk,,,,,,,MMkkkMMMMMMMMM',
+  'λλoooooooBooooMM,,,,,,kkkkkkMMMMMMMMMMkkkkkkk,,,,,,,MMkkkkkkkkkdkk',
+  'ooooooooooooooMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMkkkkkkkkkdkk',
+  'ooooooooooooooMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMkkkkkkkkkdkk',
   'MMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMM',
 ];
 

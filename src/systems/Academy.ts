@@ -1,4 +1,5 @@
 /** Описание системы — docs/academy.md. */
+import { about } from '../core/journal';
 import type { AiContext } from '../ai/AiContext';
 import type { Character } from '../entities/Character';
 import type { Vec2 } from '../core/math';
@@ -14,6 +15,9 @@ import { equipKit } from './Population';
 import { applyPost } from './Staffing';
 import { nameFor } from '../entities/factory';
 import type { RoleSpec } from './Roster';
+
+/** Не до учёбы: в панике, прячется, задержан или несёт донос ВС (направление сорвало бы показание). */
+const UNSETTLED: ReadonlySet<string> = new Set(['panic', 'flee', 'hide', 'report', 'stopped']);
 
 /** Место и куда смотреть, px мира. */
 export interface Spot {
@@ -344,20 +348,23 @@ export class AcademySystem {
     return this.ctx.entities.list.filter((c) => c.alive && c.faction === 'cp' && cpUnit(c.rank).unit === 'instr' && c.role?.kind === 'instructor');
   }
 
-  /** Усиленный набор: вакансий RCT много или штат ВС поредел. */
+  /**
+   * Усиленный набор: вакансий RCT много или штат ВС поредел, а резерв выпускников пуст (есть резерв — должности
+   * RCT уже закрыты, штат ждёт повышений, а не академии: ускорять курс незачем, горожан в ВС не гнать).
+   */
   urgent(): boolean {
     const S = this.ctx.staffing;
     if (!S) return false;
     const R = ACADEMY.recruit;
-    return S.vacancies('rct').length >= R.urgentVacancies || S.staffed < R.urgentStaff;
+    return S.vacancies('rct').length >= R.urgentVacancies || (S.staffed < R.urgentStaff && S.reserve.length === 0);
   }
 
-  /** Ночь — курсанты спят (если распорядок дня включён). */
+  /** Ночь — курсанты спят (если распорядок дня включён); ускоренный курс — отбой короче. */
   private sleepTime(): boolean {
     const r = this.ctx.routine;
     if (!r?.enabled) return false;
     const h = r.hour();
-    const [a, b] = ACADEMY.sleep;
+    const [a, b] = this.urgent() ? ACADEMY.sleepUrgent : ACADEMY.sleep;
     return a > b ? h >= a || h < b : h >= a && h < b;
   }
 
@@ -399,6 +406,7 @@ export class AcademySystem {
       // Ускоренный курс (нехватка штата): без личного времени.
       if (ACADEMY.schedule[this.slot][0] === 'free' && this.urgent()) this.slot = (this.slot + 1) % ACADEMY.schedule.length;
       [next, len] = ACADEMY.schedule[this.slot];
+      if (next !== 'range' && this.urgent()) len *= ACADEMY.recruit.urgentLen;
     }
     const was = this.session;
     this.session = next;
@@ -423,8 +431,8 @@ export class AcademySystem {
     const L = ACADEMY.lines;
     const call = next === 'formation' ? L.formationCall : next === 'range' ? L.rangeCall : next === 'sleep' ? (was !== 'sleep' ? L.sleep : null) : next === 'pt' ? L.pt : next === 'meal' ? L.meal : null;
     if (lead && call) lead.say(this.ctx.rng.pick(call), this.ctx.law.now, 3);
-    // Присяга сдавших экзамен — в начале построения.
-    if (next === 'formation') for (const c of this.cadets) if (c.cadet?.passed) this.graduate(c);
+    // Присяга сдавших экзамен — в начале построения; ускоренный курс — в начале любого занятия (штат ждёт).
+    if (next === 'formation' || this.urgent()) for (const c of this.cadets) if (c.cadet?.passed) this.graduate(c);
   }
 
   /** Конец занятия: баллы по присутствию, экзамен у готовых. */
@@ -465,7 +473,7 @@ export class AcademySystem {
     if (r.accuracy >= E.accuracy) {
       r.passed = true;
       c.say(this.ctx.rng.pick(ACADEMY.lines.passed), this.ctx.law.now, 2.5);
-      this.ctx.law.log(`Академия ВС: экзамен сдан — курсант ${c.name} (точность ${Math.round(r.accuracy * 100)}%), присяга на построении.`, 'world');
+      this.ctx.law.log(`Академия ВС: экзамен сдан — курсант ${c.name} (точность ${Math.round(r.accuracy * 100)}%), присяга ${this.urgent() ? 'сразу' : 'на построении'}.`, 'world', about(c));
     } else {
       r.fire *= E.fail;
       this.stats.failed++;
@@ -694,18 +702,22 @@ export class AcademySystem {
     const urgent = this.urgent();
     const reserve = this.ctx.staffing?.reserve.length ?? 0;
     if (reserve >= R.reserveMax) return;
-    if (this.cadets.length + this.applicants.size >= (urgent ? R.capacity : R.target)) return;
+    // Выпускник в резерве занимает место нового курсанта: штат и так восполнится им.
+    const cap = (urgent ? R.capacity : R.target) - reserve;
+    if (this.cadets.length + this.applicants.size >= cap) return;
     const min = urgent ? R.urgentLoyalty : R.minLoyalty;
     const pool = this.ctx.entities.list.filter(
       (c) => !c.isPlayer && c.alive && c.fit && c.faction === 'citizen' && c.profession === 'citizen' && c.loyalty >= min && !c.law.wanted &&
-        c.law.hasCid && c.law.phase === 'none' && c.brain instanceof CitizenBrain && c.gang < 0 && this.ctx.map.levelAt(c.x, c.y) === 'city' && !this.ctx.brawls?.fighting(c),
+        c.law.hasCid && c.law.phase === 'none' && c.brain instanceof CitizenBrain && !c.brain.tip && !UNSETTLED.has(c.brain.fsm.current) && c.gang < 0 && this.ctx.map.levelAt(c.x, c.y) === 'city' && !this.ctx.brawls?.fighting(c),
     );
-    if (!pool.length) return;
-    const c = this.ctx.rng.pick(pool);
-    this.applicants.add(c);
-    this.stats.applied++;
-    c.brain = new EnlistBrain(c.brain, now + R.walkMax);
-    this.ctx.law.log(`Академия ВС: направление на учёбу${urgent ? ' (усиленный набор)' : ''} — ${c.name}.`, 'world');
+    // Усиленный набор — по batch направлений за раз, пока есть места на курсе.
+    for (let k = urgent ? R.batch : 1; k > 0 && pool.length && this.cadets.length + this.applicants.size < cap; k--) {
+      const c = pool.splice(this.ctx.rng.int(0, pool.length - 1), 1)[0];
+      this.applicants.add(c);
+      this.stats.applied++;
+      c.brain = new EnlistBrain(c.brain, now + R.walkMax);
+      this.ctx.law.log(`Академия ВС: направление на учёбу${urgent ? ' (усиленный набор)' : ''} — ${c.name}.`, 'world', about(c));
+    }
   }
 
   /** Место у стойки дежурного вахты (заявитель). */
@@ -747,7 +759,7 @@ export class AcademySystem {
     this.stats.enrolled++;
     const head = this.instructors()[0];
     if (head) head.say(ctx.rng.pick(ACADEMY.lines.enrolled), ctx.law.now, 3);
-    ctx.law.log(`Академия ВС: новый курсант — ${c.name}.`, 'world');
+    ctx.law.log(`Академия ВС: новый курсант — ${c.name}.`, 'world', about(c));
     ctx.talk?.event('enlist', c.x, c.y, { who: c.name, kinOf: c });
     if (c.isPlayer) ctx.bus.emit('enlisted', { who: c });
     return true;
@@ -777,7 +789,7 @@ export class AcademySystem {
       applyPost(ctx, c, spec);
       S?.toReserve(c);
     }
-    ctx.law.log(`Присяга в Академии ВС: курсант ${civil} — теперь рекрут ${c.name}${slot ? '' : ' (в резерве академии)'}.`, 'world');
+    ctx.law.log(`Присяга в Академии ВС: курсант ${civil} — теперь рекрут ${c.name}${slot ? '' : ' (в резерве академии)'}.`, 'world', about(c));
     ctx.talk?.event('graduate', c.x, c.y, { who: civil, kinOf: c, cp: true });
     if (c.isPlayer) ctx.bus.emit('graduated', { who: c, rank: c.rank, name: c.name });
   }

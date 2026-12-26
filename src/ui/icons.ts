@@ -1,43 +1,17 @@
-import { WEAPON_SPRITES, WEAPON_POSE, type SpritePart } from '../config/weaponSprites';
+import { WEAPON_POSE } from '../config/weaponSprites';
+import { gunBounds, paintGun } from '../entities/gunModel';
 import { CLOTH_ITEMS, CLOTH_SLOTS, type ClothSlot } from '../config/clothes';
 import type { ItemId, WeaponId } from '../config/items';
 import { UNIFORM_PIECES, type UniformPiece } from '../config/uniforms';
+import { fl, ln, OUT, shp, TAU, type C2, type Icon } from './iconKit';
+import { clothIcon, jumpsuitIcon, softVestIcon, uniformIcon } from './gearIcons';
 
 /**
  * Иконки интерфейса (инвентарь, колесо оружия, HUD): рисунки в духе Innawoods/RimWorld — плоские
  * заливки в 2–3 тона и толстый тёмный контур. Каждая рисуется в квадрате 64×64 с центром в (0, 0);
- * drawIcon масштабирует. Цвета — часть рисунка (как модели стволов в config/weaponSprites).
- * Стволы — те же модели, что в руках у пешек (drawGunIcon).
+ * drawIcon масштабирует. Цвета — часть рисунка (как модели стволов в config/gunModels).
+ * Стволы — те же модели, что в руках у пешек (drawGunIcon); одежда, форма и броня — ui/gearIcons.ts.
  */
-type C2 = CanvasRenderingContext2D;
-type Icon = (c: C2) => void;
-const OUT = '#1b1710';
-const TAU = Math.PI * 2;
-
-function shp(ctx: C2, fill: string, build: () => void, lw = 3, out = OUT): void {
-  ctx.beginPath();
-  build();
-  ctx.fillStyle = fill;
-  ctx.fill();
-  if (lw > 0) {
-    ctx.lineWidth = lw;
-    ctx.strokeStyle = out;
-    ctx.stroke();
-  }
-}
-function fl(ctx: C2, fill: string, build: () => void): void {
-  ctx.beginPath();
-  build();
-  ctx.fillStyle = fill;
-  ctx.fill();
-}
-function ln(ctx: C2, pts: [number, number][], w: number, col: string): void {
-  ctx.beginPath();
-  pts.forEach(([x, y], i) => (i ? ctx.lineTo(x, y) : ctx.moveTo(x, y)));
-  ctx.lineWidth = w;
-  ctx.strokeStyle = col;
-  ctx.stroke();
-}
 function txt(ctx: C2, s: string, x: number, y: number, size: number, col: string, align: CanvasTextAlign = 'left', weight = 600): void {
   ctx.font = `${weight} ${size}px "Segoe UI",Arial,sans-serif`;
   ctx.textAlign = align;
@@ -117,12 +91,101 @@ I.cigarettes = (c) => {
   fl(c, '#b82c24', () => { c.moveTo(-13, 0); c.lineTo(0, -8); c.lineTo(13, 0); c.closePath(); });
   txt(c, 'ЯВА', 0, 12, 9, '#f3d9a0', 'center', 800);
 };
+I.soap = (c) => {
+  shp(c, '#c9a86a', () => c.roundRect(-24, -8, 48, 24, 7));
+  fl(c, '#e0c68d', () => c.roundRect(-20, -5, 40, 8, 4));
+  ln(c, [[-14, 10], [14, 10]], 1.6, '#957640');
+  for (const [x, y, r] of [[-12, -17, 6], [2, -22, 4.5], [14, -15, 5]] as const) shp(c, '#dfe9ee', () => c.arc(x, y, r, 0, TAU), 1.8);
+};
+I.newspaper = (c) => {
+  shp(c, '#cfc8b4', () => c.rect(-21, -20, 46, 44));
+  shp(c, '#ece6d3', () => c.rect(-25, -24, 44, 46));
+  fl(c, '#2b2d31', () => c.rect(-21, -20, 36, 7));
+  fl(c, '#8d8776', () => c.rect(-21, -9, 16, 13));
+  for (const y of [-8, -4, 0, 4]) ln(c, [[-1, y], [15, y]], 1.5, '#8d8776');
+  for (const y of [9, 13, 17]) ln(c, [[-21, y], [15, y]], 1.5, '#8d8776');
+};
+I.flowers = (c) => {
+  for (const [x, y] of [[-11, -8], [0, -14], [11, -7]] as const) { ln(c, [[x, y], [0, 14]], 4, OUT); ln(c, [[x, y], [0, 14]], 2, '#5f8a45'); }
+  shp(c, '#d8cbb0', () => { c.moveTo(-13, 4); c.lineTo(13, 4); c.lineTo(5, 26); c.lineTo(-5, 26); c.closePath(); });
+  for (const [x, y, col] of [[-12, -10, '#c8483e'], [0, -18, '#e2b84a'], [12, -9, '#b05a92']] as const) {
+    for (let a = 0; a < 5; a++) shp(c, col, () => c.arc(x + Math.cos(a * TAU / 5) * 5, y + Math.sin(a * TAU / 5) * 5, 4.2, 0, TAU), 1.6);
+    fl(c, '#f3e6b8', () => c.arc(x, y, 3, 0, TAU));
+  }
+};
+// Домашнее добро (systems/Households).
+I.cash = (c) => {
+  for (const [x, y] of [[-3, 10], [1, 2], [-2, -6]] as const) {
+    shp(c, '#8f9d6d', () => c.roundRect(-24 + x, -8 + y, 48, 20, 2), 2.5);
+    fl(c, '#c3cba0', () => c.rect(-19 + x, -4 + y, 38, 12));
+  }
+  shp(c, '#b08a3c', () => c.arc(-2, -4, 7, 0, TAU), 2);
+  ln(c, [[-2, -8], [-2, 0]], 2, '#6e531d');
+  shp(c, '#7a2f2a', () => c.rect(9, -15, 7, 40), 2);
+};
+I.watch = (c) => {
+  shp(c, '#5a3a24', () => { c.moveTo(-9, -28); c.lineTo(9, -28); c.lineTo(11, -12); c.lineTo(-11, -12); c.closePath(); }, 2.5);
+  shp(c, '#5a3a24', () => { c.moveTo(-11, 12); c.lineTo(11, 12); c.lineTo(9, 28); c.lineTo(-9, 28); c.closePath(); }, 2.5);
+  shp(c, '#c79a33', () => c.arc(0, 0, 17, 0, TAU));
+  fl(c, '#f0ead9', () => c.arc(0, 0, 12, 0, TAU));
+  ln(c, [[0, -8], [0, 0], [6, 3]], 2.4, '#2b2d31');
+  shp(c, '#c79a33', () => c.rect(16, -3, 5, 6), 2);
+};
+I.jewelry = (c) => {
+  shp(c, '#6d3140', () => c.roundRect(-25, -2, 50, 25, 4));
+  fl(c, '#a85468', () => c.rect(-20, 3, 40, 7));
+  shp(c, '#8a4153', () => { c.moveTo(-25, -2); c.lineTo(-19, -24); c.lineTo(19, -24); c.lineTo(25, -2); c.closePath(); });
+  c.beginPath(); c.arc(-7, 4, 8, 0, TAU); c.lineWidth = 5; c.strokeStyle = OUT; c.stroke(); c.lineWidth = 2.6; c.strokeStyle = '#e2b84a'; c.stroke();
+  shp(c, '#7fd0dc', () => { c.moveTo(-7, -12); c.lineTo(-1, -6); c.lineTo(-7, 0); c.lineTo(-13, -6); c.closePath(); }, 2);
+  for (const x of [8, 15]) shp(c, '#efe6d2', () => c.arc(x, 5, 3.6, 0, TAU), 1.8);
+};
+I.silver = (c) => {
+  for (const [a, k] of [[-0.42, 0], [0, 1], [0.42, 2]] as const) {
+    c.save();
+    c.rotate(a);
+    shp(c, '#c4cbd2', () => c.roundRect(-2.6, -8, 5.2, 34, 2.4), 2.2);
+    if (k === 1) shp(c, '#d8dde2', () => c.ellipse(0, -17, 7, 11, 0, 0, TAU), 2.4);
+    else shp(c, '#d8dde2', () => c.roundRect(-5, -27, 10, 20, k ? 2 : 5), 2.4);
+    if (!k) for (const x of [-1.8, 1.8]) ln(c, [[x, -27], [x, -15]], 1.4, OUT);
+    c.restore();
+  }
+  shp(c, '#7a4a34', () => c.roundRect(-15, 8, 30, 8, 3), 2.4);
+};
+I.camera = (c) => {
+  shp(c, '#5b5348', () => c.rect(-10, -21, 20, 10), 2.5);
+  shp(c, '#34363b', () => c.roundRect(-27, -13, 54, 34, 4));
+  fl(c, '#a9adb2', () => c.rect(-25, -11, 50, 7));
+  shp(c, '#8a9096', () => c.arc(0, 5, 13, 0, TAU));
+  fl(c, '#1d2733', () => c.arc(0, 5, 9, 0, TAU));
+  fl(c, '#7fa9c9', () => c.arc(-3, 2, 3, 0, TAU));
+  shp(c, '#b23b2b', () => c.rect(16, -18, 7, 5), 1.8);
+};
+I.records = (c) => {
+  shp(c, '#a86a3d', () => c.rect(-25, -22, 38, 42));
+  fl(c, '#d9b27a', () => c.rect(-21, -18, 30, 9));
+  shp(c, '#1f2023', () => c.arc(8, 4, 20, 0, TAU));
+  for (const r of [16, 12]) { c.beginPath(); c.arc(8, 4, r, 0, TAU); c.lineWidth = 1; c.strokeStyle = '#4a4c52'; c.stroke(); }
+  fl(c, '#b23b2b', () => c.arc(8, 4, 7, 0, TAU));
+  fl(c, '#efe8da', () => c.arc(8, 4, 1.8, 0, TAU));
+};
 I.lockpick = (c) => {
   ln(c, [[-22, 18], [18, -18]], 7, OUT); ln(c, [[-22, 18], [18, -18]], 3.4, '#b8bec5');
   ln(c, [[18, -18], [22, -18], [24, -22]], 5, OUT); ln(c, [[18, -18], [22, -18], [24, -22]], 2, '#b8bec5');
   ln(c, [[-22, 6], [18, 18]], 7, OUT); ln(c, [[-22, 6], [18, 18]], 3.4, '#9aa2aa');
   ln(c, [[18, 18], [22, 14]], 5, OUT); ln(c, [[18, 18], [22, 14]], 2, '#9aa2aa');
   shp(c, '#6a3f22', () => c.roundRect(-27, 4, 12, 18, 3), 2.5);
+};
+I.cuffs = (c) => {
+  // Два браслета внахлёст и цепочка между ними.
+  for (const [x, y] of [[-13, 7], [13, -5]]) {
+    c.beginPath(); c.arc(x, y, 11, 0, TAU); c.lineWidth = 9; c.strokeStyle = OUT; c.stroke();
+    c.lineWidth = 4.6; c.strokeStyle = '#c3cad1'; c.stroke();
+    c.beginPath(); c.arc(x, y, 11, Math.PI * 1.05, Math.PI * 1.6); c.lineWidth = 2; c.strokeStyle = '#f2f5f7'; c.stroke();
+  }
+  shp(c, '#9aa2aa', () => c.roundRect(-8, -7, 10, 9, 2), 2.5);
+  shp(c, '#9aa2aa', () => c.roundRect(0, 1, 9, 9, 2), 2.5);
+  ln(c, [[-4, 1], [4, 2]], 5, OUT); ln(c, [[-4, 1], [4, 2]], 2.2, '#e4e8ec');
+  fl(c, '#23262a', () => c.arc(-3, -2.6, 1.5, 0, TAU));
 };
 I.grenade = (c) => {
   shp(c, '#5d6b3a', () => c.ellipse(0, 6, 15, 18, 0, 0, TAU));
@@ -248,56 +311,6 @@ I.rocket = (c) => {
   c.restore();
 };
 // снаряжение
-I.cap = (c) => {
-  shp(c, '#3c5a88', () => { c.moveTo(-20, 6); c.quadraticCurveTo(-20, -18, 2, -18); c.quadraticCurveTo(22, -18, 22, 6); c.closePath(); });
-  shp(c, '#2c4468', () => { c.moveTo(4, 4); c.quadraticCurveTo(26, 0, 30, 8); c.quadraticCurveTo(18, 14, 4, 10); c.closePath(); });
-  fl(c, '#4f71a4', () => c.ellipse(-6, -8, 7, 5, -0.3, 0, TAU));
-  shp(c, '#f0d060', () => c.arc(2, -6, 5, 0, TAU), 2);
-};
-I.gasmask = (c) => {
-  shp(c, '#2f3237', () => { c.moveTo(-18, -16); c.quadraticCurveTo(0, -26, 18, -16); c.quadraticCurveTo(22, 8, 8, 20); c.lineTo(-8, 20); c.quadraticCurveTo(-22, 8, -18, -16); });
-  shp(c, '#7fb0c8', () => c.arc(-8, -6, 6, 0, TAU), 2.5);
-  shp(c, '#7fb0c8', () => c.arc(8, -6, 6, 0, TAU), 2.5);
-  fl(c, 'rgba(255,255,255,0.6)', () => { c.arc(-10, -8, 1.8, 0, TAU); c.arc(6, -8, 1.8, 0, TAU); });
-  shp(c, '#55595f', () => c.roundRect(-7, 8, 14, 16, 3), 2.5);
-  for (const y of [12, 16, 20]) ln(c, [[-5, y], [5, y]], 1.2, '#2a2c30');
-};
-I.helmet = (c) => {
-  shp(c, '#55603a', () => { c.moveTo(-24, 8); c.quadraticCurveTo(-24, -22, 0, -22); c.quadraticCurveTo(24, -22, 24, 8); c.lineTo(18, 8); c.lineTo(18, 14); c.lineTo(-18, 14); c.lineTo(-18, 8); c.closePath(); });
-  fl(c, '#6d7a4a', () => c.ellipse(-8, -10, 9, 6, -0.4, 0, TAU));
-  ln(c, [[-20, 4], [20, 4]], 2, '#3a4226');
-  shp(c, '#2b2d31', () => c.rect(-5, -24, 10, 5), 2);
-};
-I.helmet_cp = (c) => {
-  shp(c, '#3f4a55', () => { c.moveTo(-26, 8); c.quadraticCurveTo(-22, -22, 0, -22); c.quadraticCurveTo(22, -22, 26, 8); c.lineTo(20, 10); c.lineTo(-20, 10); c.closePath(); });
-  fl(c, '#5a6875', () => c.ellipse(-8, -10, 8, 5, -0.4, 0, TAU));
-  shp(c, '#6fa0c8', () => c.rect(-18, -2, 36, 5), 2);
-};
-I.plate_vest = (c) => {
-  shp(c, '#5d6b3a', () => { c.moveTo(-20, -22); c.lineTo(-10, -22); c.lineTo(-6, -14); c.lineTo(6, -14); c.lineTo(10, -22); c.lineTo(20, -22); c.lineTo(22, 22); c.lineTo(-22, 22); c.closePath(); });
-  shp(c, '#4b5730', () => c.roundRect(-14, -10, 28, 20, 3), 2.5);
-  for (let i = 0; i < 3; i++) shp(c, '#6f7e48', () => c.roundRect(-18 + i * 12.5, 12, 11, 9, 2), 2);
-};
-I.vest = (c) => {
-  shp(c, '#5d6b3a', () => { c.moveTo(-20, -22); c.lineTo(-10, -22); c.lineTo(-6, -14); c.lineTo(6, -14); c.lineTo(10, -22); c.lineTo(20, -22); c.lineTo(22, 22); c.lineTo(-22, 22); c.closePath(); });
-  for (let i = 0; i < 3; i++) shp(c, '#4b5730', () => c.roundRect(-18 + i * 12.5, 4, 11, 16, 2), 2.5);
-  fl(c, '#6f7e48', () => c.rect(-14, -8, 28, 8));
-  for (const x of [-12, -6, 0, 6, 12]) ln(c, [[x, -8], [x, 0]], 1, '#3b4524');
-};
-I.backpack = (c) => {
-  shp(c, '#5a6238', () => c.roundRect(-20, -20, 40, 44, 8));
-  shp(c, '#4a5130', () => c.roundRect(-14, 4, 28, 18, 4), 2.5);
-  shp(c, '#4a5130', () => { c.moveTo(-20, -8); c.quadraticCurveTo(0, -2, 20, -8); c.lineTo(20, -14); c.quadraticCurveTo(0, -8, -20, -14); c.closePath(); }, 2.5);
-  shp(c, '#2b2d31', () => c.roundRect(-8, -27, 16, 8, 3), 2.5);
-  ln(c, [[0, 4], [0, 22]], 1.5, '#2e3320');
-};
-I.coat = (c) => {
-  shp(c, '#6b5a40', () => { c.moveTo(-10, -24); c.lineTo(10, -24); c.lineTo(24, -14); c.lineTo(24, 22); c.lineTo(14, 26); c.lineTo(10, 10); c.lineTo(-10, 10); c.lineTo(-14, 26); c.lineTo(-24, 22); c.lineTo(-24, -14); c.closePath(); });
-  fl(c, '#7d6b4f', () => { c.moveTo(-10, -24); c.lineTo(0, -10); c.lineTo(10, -24); c.closePath(); });
-  ln(c, [[0, -10], [0, 22]], 1.6, '#4a3d2a');
-  fl(c, '#e6dcc0', () => { c.arc(-3, -2, 1.6, 0, TAU); c.arc(-3, 9, 1.6, 0, TAU); });
-  ln(c, [[-22, 6], [22, 6]], 2.5, '#3c3121');
-};
 /** Рубаха в крови — значок состояния «в крови». */
 I.bloody_shirt = (c) => {
   shp(c, '#5b6470', () => { c.moveTo(-12, -22); c.lineTo(-22, -14); c.lineTo(-16, -6); c.lineTo(-14, 22); c.lineTo(14, 22); c.lineTo(16, -6); c.lineTo(22, -14); c.lineTo(12, -22); c.quadraticCurveTo(0, -14, -12, -22); c.closePath(); });
@@ -310,12 +323,6 @@ I.search = (c) => {
   ln(c, [[8, 8], [22, 22]], 5, '#6b5a48');
   shp(c, '#cfe3ef', () => c.arc(-5, -5, 16, 0, TAU), 4.5);
   fl(c, 'rgba(255,255,255,0.7)', () => c.arc(-11, -11, 4, 0, TAU));
-};
-I.jumpsuit = (c) => {
-  shp(c, '#3f6a8c', () => { c.moveTo(-10, -24); c.lineTo(10, -24); c.lineTo(24, -14); c.lineTo(20, 4); c.lineTo(14, 0); c.lineTo(14, 26); c.lineTo(2, 26); c.lineTo(0, 6); c.lineTo(-2, 26); c.lineTo(-14, 26); c.lineTo(-14, 0); c.lineTo(-20, 4); c.lineTo(-24, -14); c.closePath(); });
-  fl(c, '#335a78', () => { c.moveTo(-10, -24); c.lineTo(0, -14); c.lineTo(10, -24); c.closePath(); });
-  ln(c, [[0, -14], [0, 6]], 1.6, '#1f3a52');
-  fl(c, '#e6e2d8', () => c.rect(4, -10, 7, 5));
 };
 I.radio = (c) => {
   ln(c, [[8, -18], [10, -30]], 5, OUT); ln(c, [[8, -18], [10, -30]], 2.4, '#3a3d42');
@@ -385,10 +392,6 @@ I.hunger = (c) => {
   ln(c, [[18, -18], [8, 2]], 6, OUT); ln(c, [[18, -18], [8, 2]], 3, '#c9ccd0');
   shp(c, '#c9ccd0', () => c.ellipse(20, -21, 4, 6, 0.5, 0, TAU), 2.5);
 };
-I.mask = (c) => {
-  shp(c, '#3a3d42', () => { c.moveTo(-22, -6); c.quadraticCurveTo(0, -18, 22, -6); c.quadraticCurveTo(18, 8, 0, 6); c.quadraticCurveTo(-18, 8, -22, -6); });
-  fl(c, '#e9e0c8', () => { c.ellipse(-9, -4, 5, 3, 0, 0, TAU); c.ellipse(9, -4, 5, 3, 0, 0, TAU); });
-};
 
 I.cell_ar2 = (c) => {
   shp(c, '#d9dcdf', () => c.roundRect(-10, -22, 20, 44, 5));
@@ -426,98 +429,26 @@ I.mag_straight = (c) => {
 
 /** Какой рисунок у предмета инвентаря (стволы — моделью, см. drawGunIcon). */
 /**
- * Одежда каталога (config/clothes.ts): силуэт по слоту и фасону, цветом вещи. Пустой слот одежды в инвентаре —
- * тот же силуэт бледным (ghost_<слот>).
+ * Одежда каталога и части формы — ui/gearIcons.ts, каждая своим видом и цветом. Пустой слот одежды в инвентаре — тот
+ * же рисунок бледным (ghost_<слот>).
  */
-const LONG_COATS = new Set(['ragcoat', 'trench', 'camel', 'fur']);
-const DRESSES = new Set(['dress', 'chintz', 'gown']);
-function clothIcon(c: C2, slot: ClothSlot, fashion: string, col: string): void {
-  const dark = shade(col, -0.3);
-  switch (slot) {
-    case 'hat':
-      if (fashion === 'fedora' || fashion === 'bowler' || fashion === 'tophat') {
-        shp(c, dark, () => c.ellipse(0, 10, 28, 7, 0, 0, TAU));
-        const top = fashion === 'tophat' ? -26 : -12;
-        shp(c, col, () => { c.moveTo(-14, 10); c.lineTo(-13, top); c.quadraticCurveTo(0, top - (fashion === 'bowler' ? 10 : 2), 13, top); c.lineTo(14, 10); c.closePath(); });
-        fl(c, dark, () => c.rect(-13, 2, 26, 5));
-      } else if (fashion === 'kerchief') {
-        shp(c, col, () => { c.moveTo(-24, 14); c.quadraticCurveTo(-22, -22, 0, -22); c.quadraticCurveTo(22, -22, 24, 14); c.lineTo(0, 24); c.closePath(); });
-        fl(c, 'rgba(255,255,255,0.55)', () => { for (const [x, y] of [[-10, -8], [6, -12], [12, 4], [-4, 6], [-14, 10]]) { c.moveTo(x + 2, y); c.arc(x, y, 2, 0, TAU); } });
-      } else if (fashion === 'flatcap' || fashion === 'beret' || fashion === 'pillbox') {
-        shp(c, col, () => c.ellipse(0, 0, 24, 12, -0.1, 0, TAU));
-        shp(c, dark, () => { c.moveTo(-6, 8); c.quadraticCurveTo(14, 18, 26, 6); c.quadraticCurveTo(14, 10, -6, 4); c.closePath(); });
-      } else {
-        // Вязаная шапка, ушанка: купол с отворотом.
-        shp(c, col, () => { c.moveTo(-20, 10); c.quadraticCurveTo(-20, -22, 0, -22); c.quadraticCurveTo(20, -22, 20, 10); c.closePath(); });
-        shp(c, dark, () => c.roundRect(-22, 4, 44, 12, 4));
-        if (fashion === 'ushanka') { shp(c, col, () => c.roundRect(-26, 8, 9, 18, 4)); shp(c, col, () => c.roundRect(17, 8, 9, 18, 4)); }
-        if (fashion === 'pompom') shp(c, '#ece6d6', () => c.arc(0, -24, 7, 0, TAU));
-      }
-      return;
-    case 'outer': {
-      const bottom = LONG_COATS.has(fashion) ? 28 : 16;
-      shp(c, col, () => { c.moveTo(-10, -24); c.lineTo(10, -24); c.lineTo(24, -14); c.lineTo(24, bottom - 4); c.lineTo(14, bottom); c.lineTo(10, 6); c.lineTo(-10, 6); c.lineTo(-14, bottom); c.lineTo(-24, bottom - 4); c.lineTo(-24, -14); c.closePath(); });
-      if (fashion === 'fur' || fashion === 'camel') shp(c, fashion === 'fur' ? shade(col, 0.15) : '#5a4434', () => { c.moveTo(-12, -26); c.lineTo(12, -26); c.lineTo(4, -8); c.lineTo(-4, -8); c.closePath(); }, 2);
-      else fl(c, shade(col, -0.15), () => { c.moveTo(-10, -24); c.lineTo(0, -10); c.lineTo(10, -24); c.closePath(); });
-      ln(c, [[0, -10], [0, bottom - 2]], 1.6, dark);
-      if (fashion === 'quilted') for (const x of [-16, -8, 8, 16]) ln(c, [[x, -12], [x, bottom - 4]], 1.2, dark);
-      return;
-    }
-    case 'top':
-      if (DRESSES.has(fashion)) {
-        shp(c, col, () => { c.moveTo(-10, -24); c.lineTo(10, -24); c.lineTo(14, -4); c.lineTo(24, 26); c.lineTo(-24, 26); c.lineTo(-14, -4); c.closePath(); });
-        ln(c, [[-14, -4], [14, -4]], 2.4, dark);
-      } else {
-        shp(c, col, () => { c.moveTo(-12, -22); c.lineTo(-22, -14); c.lineTo(-16, -6); c.lineTo(-14, 22); c.lineTo(14, 22); c.lineTo(16, -6); c.lineTo(22, -14); c.lineTo(12, -22); c.quadraticCurveTo(0, -14, -12, -22); c.closePath(); });
-        if (fashion === 'telnyashka') for (const y of [-10, -2, 6, 14]) ln(c, [[-15, y], [15, y]], 2.4, col === '#e2ddd0' ? dark : '#2f3c52');
-        if (fashion === 'argyle') fl(c, '#c9a86a', () => { c.moveTo(0, -6); c.lineTo(6, 2); c.lineTo(0, 10); c.lineTo(-6, 2); c.closePath(); });
-      }
-      return;
-    case 'neck':
-      if (fashion === 'pearls') {
-        for (let k = 0; k < 9; k++) {
-          const a = Math.PI * (k / 8);
-          shp(c, '#efeae0', () => c.arc(-Math.cos(a) * 18, -8 + Math.sin(a) * 18, 3.6, 0, TAU), 1.6);
-        }
-      } else if (fashion === 'tie' || fashion === 'bow') {
-        if (fashion === 'bow') {
-          shp(c, col, () => { c.moveTo(0, 0); c.lineTo(-20, -12); c.lineTo(-20, 12); c.closePath(); c.moveTo(0, 0); c.lineTo(20, -12); c.lineTo(20, 12); c.closePath(); });
-          shp(c, dark, () => c.arc(0, 0, 4, 0, TAU), 2);
-        } else shp(c, col, () => { c.moveTo(-5, -24); c.lineTo(5, -24); c.lineTo(8, 16); c.lineTo(0, 26); c.lineTo(-8, 16); c.closePath(); });
-      } else {
-        shp(c, col, () => c.roundRect(-22, -16, 44, 12, 6));
-        shp(c, col, () => c.roundRect(-16, -8, 11, 32, 3));
-        for (const y of [6, 14]) ln(c, [[-15, y], [-6, y]], 2, shade(col, 0.3));
-      }
-      return;
-    case 'feet':
-      for (const sx of [-1, 1]) shp(c, col, () => { c.moveTo(sx * 4, -18); c.lineTo(sx * 16, -18); c.lineTo(sx * 16, 6); c.lineTo(sx * (fashion === 'shoes' ? 26 : 24), 12); c.lineTo(sx * 4, 14); c.closePath(); });
-      if (fashion === 'shoes') fl(c, 'rgba(255,255,255,0.35)', () => { c.rect(-14, -2, 3, 8); c.rect(11, -2, 3, 8); });
-      return;
-  }
-}
-
-/** #rrggbb светлее (k > 0) или темнее. */
-function shade(hex: string, k: number): string {
-  const n = parseInt(hex.slice(1), 16);
-  const f = (v: number) => Math.round(k >= 0 ? v + (255 - v) * k : v * (1 + k));
-  return `rgb(${f((n >> 16) & 255)},${f((n >> 8) & 255)},${f(n & 255)})`;
-}
-
 for (const it of CLOTH_ITEMS) I[it.id] = (c) => clothIcon(c, it.fashion.slot, it.fashion.id, it.color[2]);
 const GHOST: Record<ClothSlot, string> = { hat: 'beanie', outer: 'zip', top: 'tee', neck: 'scarf', feet: 'boots' };
 for (const slot of CLOTH_SLOTS) I[`ghost_${slot}`] = (c) => clothIcon(c, slot, GHOST[slot], '#8b8662');
 
-// Части формы: ткань — рисунком одежды своего цвета, остальное — иконками снаряжения.
-for (const [id, p] of Object.entries(UNIFORM_PIECES) as [string, UniformPiece][]) {
-  const cloth: Partial<Record<string, [ClothSlot, string]>> = { top: ['top', 'shirt'], outer: ['outer', 'trench'], hat: ['hat', p.kit.head === 'cadet' || p.kit.head === 'beret' ? 'beret' : 'flatcap'] };
-  const c0 = cloth[p.slot];
-  if (c0) I[id] = (c) => clothIcon(c, c0[0], c0[1], p.color);
-}
-const KIT_ICON: Record<string, string> = { head: 'helmet', face: 'gasmask', torso: 'vest', back: 'backpack' };
+for (const [id, p] of Object.entries(UNIFORM_PIECES) as [string, UniformPiece][]) I[id] = (c) => uniformIcon(c, id, p);
+I.vest = (c) => softVestIcon(c, '#4b5663');
+I.coat = (c) => clothIcon(c, 'outer', 'trench', '#6a5a46');
+I.cap = (c) => clothIcon(c, 'hat', 'flatcap', '#3b4048');
+/** Форменная кепка Трудового союза и одежда роли (бледный «форма» в слоте). */
+I.jumpsuit = (c) => jumpsuitIcon(c, '#8f959c');
+I.cwu_cap = (c) => clothIcon(c, 'hat', 'fieldcap', '#c79a33');
+I.ghost_head = (c) => uniformIcon(c, 'helmet', UNIFORM_PIECES.helmet as UniformPiece);
+I.ghost_face = (c) => uniformIcon(c, 'un_gasmask', UNIFORM_PIECES.un_gasmask as UniformPiece);
+I.ghost_torso = (c) => uniformIcon(c, 'plate_vest', UNIFORM_PIECES.plate_vest as UniformPiece);
+I.ghost_back = (c) => uniformIcon(c, 'backpack', UNIFORM_PIECES.backpack as UniformPiece);
 
 const ITEM_ICON: Partial<Record<ItemId, string>> = {
-  ...(Object.fromEntries((Object.entries(UNIFORM_PIECES) as [string, UniformPiece][]).filter(([, p]) => KIT_ICON[p.slot]).map(([id, p]) => [id, p.kit.armor === 'recon' || p.kit.armor === 'marine' || p.kit.armor === 'plate' ? 'plate_vest' : p.kit.face === 'balaclava' ? 'mask' : KIT_ICON[p.slot]])) as Partial<Record<ItemId, string>>),
   ammo_ar2: 'cell_ar2',
   ammo_357: 'rounds',
   ammo_buckshot: 'buckshot',
@@ -526,8 +457,6 @@ const ITEM_ICON: Partial<Record<ItemId, string>> = {
   ammo_545: 'ammo_rifle',
   ammo_338: 'rounds_long',
   ammo_rocket: 'rocket',
-  helmet_cp: 'helmet_cp',
-  plate_vest: 'plate_vest',
   parcel: 'ration',
   parcel_x: 'ration',
 };
@@ -549,6 +478,16 @@ export function drawIcon(ctx: C2, id: string, cx: number, cy: number, s = 1): vo
   ctx.restore();
 }
 
+/** Одежда роли (комбинезон) цветом самой пешки — «форма» в слоте низа. */
+export function drawRoleSuit(ctx: C2, cx: number, cy: number, s: number, color: string): void {
+  ctx.save();
+  ctx.translate(cx, cy);
+  ctx.scale(s, s);
+  ctx.lineJoin = ctx.lineCap = 'round';
+  jumpsuitIcon(ctx, color);
+  ctx.restore();
+}
+
 const cache = new Map<string, HTMLCanvasElement>();
 /** Иконка готовым холстом px×px (для DOM: значки состояний и т.п.), с кэшем. */
 export function iconCanvas(id: string, px: number): HTMLCanvasElement {
@@ -563,48 +502,15 @@ export function iconCanvas(id: string, px: number): HTMLCanvasElement {
   return cv;
 }
 
-const urls = new Map<string, string>();
-/** Иконка картинкой (data URL) для <img>, с кэшем. */
-export function iconUrl(id: string, px: number): string {
-  const key = `${id}@${px}`;
-  let u = urls.get(key);
-  if (!u) {
-    u = iconCanvas(id, px).toDataURL();
-    urls.set(key, u);
-  }
-  return u;
-}
-
-function bbox(parts: readonly SpritePart[]): [number, number, number, number] {
-  let x0 = 1e9;
-  let y0 = 1e9;
-  let x1 = -1e9;
-  let y1 = -1e9;
-  const add = (x: number, y: number, pad = 0) => {
-    x0 = Math.min(x0, x - pad);
-    x1 = Math.max(x1, x + pad);
-    y0 = Math.min(y0, y - pad);
-    y1 = Math.max(y1, y + pad);
-  };
-  for (const p of parts) {
-    if ('r' in p) {
-      add(p.r[0], p.r[1]);
-      add(p.r[2], p.r[3]);
-    } else if ('p' in p) p.p.forEach(([x, y]) => add(x, y));
-    else if ('l' in p) p.l.forEach(([x, y]) => add(x, y, p.w / 2));
-    else add(p.o[0], p.o[1], p.o[2]);
-  }
-  return [x0, y0, x1, y1];
-}
-
-function partPath(ctx: C2, p: SpritePart): void {
-  ctx.beginPath();
-  if ('r' in p) ctx.rect(p.r[0], p.r[1], p.r[2] - p.r[0], p.r[3] - p.r[1]);
-  else if ('p' in p) {
-    p.p.forEach(([x, y], i) => (i ? ctx.lineTo(x, y) : ctx.moveTo(x, y)));
-    ctx.closePath();
-  } else if ('l' in p) p.l.forEach(([x, y], i) => (i ? ctx.lineTo(x, y) : ctx.moveTo(x, y)));
-  else ctx.arc(p.o[0], p.o[1], p.o[2], 0, TAU);
+/**
+ * Иконка — свой холст для страницы (px — точек в нём, показ — стилем). Не картинкой с data URL: чтобы её собрать, холст
+ * читают обратно с видеокарты и ждут, пока та освободится, — первая рана останавливала бой на секунду.
+ */
+export function iconElement(id: string, px: number): HTMLCanvasElement {
+  const cv = document.createElement('canvas');
+  cv.width = cv.height = px;
+  cv.getContext('2d')!.drawImage(iconCanvas(id, px), 0, 0);
+  return cv;
 }
 
 export interface GunIconOpts {
@@ -620,44 +526,13 @@ export interface GunIconOpts {
 
 /** Ствол по центру (cx, cy) длиной до len px — та же модель, что в руках у пешки. */
 export function drawGunIcon(ctx: C2, id: WeaponId, cx: number, cy: number, len: number, o: GunIconOpts = {}): void {
-  const sp = WEAPON_SPRITES[id];
-  const [x0, y0, x1, y1] = bbox(sp.parts);
+  const [x0, y0, x1, y1] = gunBounds(id);
   const k = Math.min(len / (x1 - x0), (o.maxH ?? Infinity) / (y1 - y0));
-  const out = o.outline === undefined ? WEAPON_POSE.outline : o.outline;
-  const ow = o.outlineWidth ?? WEAPON_POSE.outlineWidth;
   ctx.save();
   if (o.alpha !== undefined) ctx.globalAlpha *= o.alpha;
   ctx.translate(cx, cy);
   ctx.scale(k, k);
   ctx.translate(-(x0 + x1) / 2, -(y0 + y1) / 2);
-  ctx.lineJoin = 'round';
-  ctx.lineCap = 'round';
-  if (out) {
-    ctx.strokeStyle = out;
-    ctx.fillStyle = out;
-    for (const p of sp.parts) {
-      partPath(ctx, p);
-      if ('l' in p) {
-        ctx.lineWidth = p.w + ow * 2;
-        ctx.stroke();
-      } else {
-        ctx.lineWidth = ow * 2;
-        ctx.stroke();
-        ctx.fill();
-      }
-    }
-  }
-  for (const p of sp.parts) {
-    partPath(ctx, p);
-    const col = o.silhouette ?? p.c;
-    if ('l' in p) {
-      ctx.lineWidth = p.w;
-      ctx.strokeStyle = col;
-      ctx.stroke();
-    } else {
-      ctx.fillStyle = col;
-      ctx.fill();
-    }
-  }
+  paintGun(ctx, id, { ink: o.outline === undefined ? WEAPON_POSE.outline : o.outline, outline: o.outlineWidth ?? WEAPON_POSE.outlineWidth, k: ctx.getTransform().a, silhouette: o.silhouette });
   ctx.restore();
 }

@@ -20,6 +20,15 @@ export const ROSTER = {
     ['pyro', 1],
     ['demolitionist', 1],
   ] as [ProfessionId, number][],
+  /**
+   * Пополнение армии (тоже в лагере с начала игры): ветеран, солдаты, новобранцы. Появляются последними при заселении —
+   * случайность остального города (дома, банды, знакомства) та же, что без них.
+   */
+  armyExtra: [
+    ['veteran', 1],
+    ['rebel_soldier', 3],
+    ['rebel_recruit', 2],
+  ] as [ProfessionId, number][],
   /** Имя главы восстания (NPC). */
   leaderName: 'Патрик',
   /** Спецотряд HYDRA (красные ники): коммандос (один на сервер), сержанты, RCT, снайпер — при главе. */
@@ -39,7 +48,7 @@ export const ROSTER = {
   ] as [ProfessionId, number][],
   /**
    * Силовой блок города (юниты — config/factions.ts). RCT.PCU на постах: у проходных КПП
-   * (Front.gatePosts), у ворот Управы (nexusPosts) и в людных местах (publicPosts). Патрульные
+   * (Front.gatePosts), у ворот Управы (nexusPosts); publicPosts — наряды по городу (systems/Deployment). Патрульные
    * группы (squads): ведущий PCU.02 или PCU.01 и squadFollowers PCU.03 за ним; следователи SU.01
    * (investigators) ходят с группами. Офицеры PCU.OFC — построения на плацу. SU.02-техники в
    * городе (technicians, сканер). Инспекторы SU.INSP, охрана SU.GUARD (меньше, чем целей), CMD.EPU.
@@ -125,7 +134,7 @@ export const COMMAND = {
   firstMarch: 4,
   /** Отвлекающая группа на второй КПП во время наступления; между наступлениями разведка — scouts бойцов. */
   diversion: 3,
-  scouts: 4,
+  scouts: 6,
   /** Неудачных каптов подряд — и глава пересматривает цель. */
   retargetAfterFails: 2,
   /** spread — идут за главой врассыпную: радиус от spread[0] px, шаг spread[1] px (4 кольца). */

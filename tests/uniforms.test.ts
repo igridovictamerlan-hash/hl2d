@@ -70,7 +70,7 @@ describe('форма по частям', () => {
     expect(p.gear.head).toBe('helmet_cp');
     expect(p.gear.face).toBe('un_gasmask');
     expect(p.gear.top).toBe('un_cp_shirt');
-    expect(p.gear.torso).toBe('un_flak_vest');
+    expect(p.gear.torso).toBe('un_light_vest');
     expect(p.kit?.head).toBe('flak');
     expect(armorOf(p).head).toBeCloseTo(0.35);
     expect(armorOf(p).torso).toBeCloseTo(0.4);
@@ -149,7 +149,7 @@ describe('форма по частям', () => {
     p.profession = 'partisan';
     p.law.wanted = true;
     for (const id of CP_KITS.pcu3) p.inventory.add(id, 1);
-    expect(wear(p, 'un_flak_vest')).toBeNull();
+    expect(wear(p, 'un_light_vest')).toBeNull();
     // Один бронежилет — ещё не стражник.
     expect(cpCoverOf(p.gear)).toBeNull();
     expect(sim.ctx.insurgency.wornCover(p)).toBeNull();

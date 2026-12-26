@@ -7,12 +7,14 @@ import { LIGHTING } from '../config/lighting';
 
 /** Вид окна по зданию: полоса достатка дома, витрина лавки, казённое здание. */
 export type WindowStyle = 'slum' | 'old' | 'upper' | 'shop' | 'civic';
-/** Что видно в окне: просто стекло, шторы, ящик с цветами, ставни открыты / закрыты, заколочено, разбито. */
-export type WindowLook = 'plain' | 'curtains' | 'flowers' | 'shutters' | 'closed' | 'boarded' | 'broken';
+/** Что видно в окне: просто стекло, шторы, задёрнутые шторы (или матовое стекло), ящик с цветами, ставни открыты / закрыты, заколочено, разбито. */
+export type WindowLook = 'plain' | 'curtains' | 'drawn' | 'flowers' | 'shutters' | 'closed' | 'boarded' | 'broken';
 
 /**
- * Окно на тайле стены. out — сторона улицы (0 — север, 1 — восток, 2 — юг, 3 — запад); pair — окно на два тайла:
- * 1 — половина с меньшей координатой вдоль стены, 2 — с большей, 0 — окно в один тайл. tint — номер цвета
+ * Окно на тайле стены. out — сторона улицы (0 — север, 1 — восток, 2 — юг, 3 — запад); pair — куда окно продолжается вдоль стены
+ * (биты: 1 — в тайл с большей координатой, 2 — с меньшей): у парного 1 и 2, у середины витрины 3, у окна в один тайл 0. span —
+ * проём внутри тайла, px, если он не по сетке; curtain и deep — шторы и толщина стены (в клетках): это — у окон фасада
+ * (world/facadeWindows.ts). tint — номер цвета
  * штор / ставен / цветов (общий у комнаты); lit — ночью горит свет; off — час отбоя, wake — час утреннего
  * света (доли суток, после полуночи — больше 1; wake < 0 — утром не зажигается), общие у половин парного окна;
  * room — комната (связный пол) за окном.
@@ -23,7 +25,12 @@ export interface WindowSpot {
   out: 0 | 1 | 2 | 3;
   style: WindowStyle;
   look: WindowLook;
-  pair: 0 | 1 | 2;
+  pair: 0 | 1 | 2 | 3;
+  span?: readonly [number, number];
+  curtain?: string | null;
+  deep?: number;
+  /** Стекло на фасаде: верх и высота, px мира. */
+  glass?: readonly [number, number];
   tint: number;
   lit: boolean;
   off: number;
@@ -59,19 +66,10 @@ function pickLook(style: WindowStyle, r: number): WindowLook {
   return 'plain';
 }
 
-/**
- * Окна города: детерминированно по тайлам и seed (случайность мира не тратится), без DOM — одна расстановка для
- * отрисовки (MapRenderer) и ночного света (Lighting). Кандидат — тайл стены (WALL), у которого ровно один сосед —
- * пол комнаты (INTERIOR), напротив него — улица (OUTDOOR), а вдоль стены с обеих сторон — тоже стена (не угол, не
- * дверь: у двери и угла — простенок; витрина лавки — и у самой двери). Кандидаты идут отрезками вдоль стены; в отрезке окна — через every тайлов,
- * узор посередине отрезка. Комнате, которой иначе окна не досталось бы (тесный дом), — одно окно у самой двери.
- */
-export function computeWindows(map: GameMap): WindowSpot[] {
+/** Комнаты — связные куски пола: номер на тайл, -1 — не пол. */
+export function regionsOf(map: GameMap): Int32Array {
   const { width: w, height: h, tiles } = map;
   const n = w * h;
-  const seed = map.seed | 0;
-  const W = RENDER.windows;
-  // Комнаты — связные куски пола.
   const room = new Int32Array(n).fill(-1);
   let rooms = 0;
   const stack: number[] = [];
@@ -96,6 +94,22 @@ export function computeWindows(map: GameMap): WindowSpot[] {
     }
     rooms++;
   }
+  return room;
+}
+
+/**
+ * Окна города: детерминированно по тайлам и seed (случайность мира не тратится), без DOM — одна расстановка для
+ * отрисовки (MapRenderer) и ночного света (Lighting). Кандидат — тайл стены (WALL), у которого ровно один сосед —
+ * пол комнаты (INTERIOR), напротив него — улица (OUTDOOR), а вдоль стены с обеих сторон — тоже стена (не угол, не
+ * дверь: у двери и угла — простенок; витрина лавки — и у самой двери). Кандидаты идут отрезками вдоль стены; в отрезке окна — через every тайлов,
+ * узор посередине отрезка. Комнате, которой иначе окна не досталось бы (тесный дом), — одно окно у самой двери.
+ */
+export function computeWindows(map: GameMap): WindowSpot[] {
+  const { width: w, height: h, tiles } = map;
+  const n = w * h;
+  const seed = map.seed | 0;
+  const W = RENDER.windows;
+  const room = regionsOf(map);
   // Дома вдоль улиц (POI facade): назначение и сторона фасада.
   const facadeOf = new Int32Array(n).fill(-1);
   const facades = map.poisOf('facade');

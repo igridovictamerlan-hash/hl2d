@@ -167,12 +167,26 @@ export class SupplySystem {
   withdraw(id: ItemId, qty: number): number {
     const n = Math.min(qty, this.count(id));
     if (n > 0) this.stock.set(id, this.count(id) - n);
+    this.issue(id, n);
     return n;
+  }
+
+  /** Сделано в цехе (systems/Workshop): на склад, поверх привоза. */
+  produce(id: ItemId, qty: number): void {
+    this.put(id, qty);
   }
 
   /** Вернуть на склад нераспроданное из коробки (не списывая сверх предела). */
   giveBack(id: ItemId, qty: number): void {
     this.stock.set(id, this.count(id) + qty);
+    this.issue(id, -qty);
+  }
+
+  /** Отпущено со склада (за вычетом возвращённого), штук — по товару: спрос для прейскуранта ТС (systems/Earnings). */
+  readonly issued = new Map<ItemId, number>();
+
+  private issue(id: ItemId, n: number): void {
+    if (n) this.issued.set(id, (this.issued.get(id) ?? 0) + n);
   }
 
   // ——— Курьеры: коробки со склада ———
@@ -185,6 +199,7 @@ export class SupplySystem {
       const n = Math.min(w.qty, this.count(w.item));
       if (n <= 0) continue;
       this.stock.set(w.item, this.count(w.item) - n);
+      this.issue(w.item, n);
       got.push({ item: w.item, qty: n });
     }
     if (!got.length) return false;
@@ -253,9 +268,13 @@ export class SupplySystem {
     c.load = [];
     c.cart = false;
     this.stats.unloaded += n;
-    const paid = this.ctx.ledger.fromCwu(c, SUPPLY.cart.pay * n, 'piece');
+    // Подёнщику (systems/Earnings) — тоже из фонда ТС, потоком «подённая работа».
+    const day = this.ctx.earnings;
+    const paid = this.ctx.ledger.fromCwu(c, SUPPLY.cart.pay * n, day?.flowOf(c) ?? 'piece');
+    day?.earned(c, paid, 'dock');
     this.ctx.economy.markWorked(c);
     adjustLoyalty(c, LOYALTY.points.cwuWork, 'работа ТС', this.ctx.bus);
+    this.ctx.workshop?.note(c, 'dock');
     if (c.isPlayer) this.log(`Склад ТС: сдано ${n} ящ. +${paid} токенов${this.ctx.ledger.shortNote(paid, SUPPLY.cart.pay * n, 'cwu')}`);
     return n;
   }

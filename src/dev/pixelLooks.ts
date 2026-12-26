@@ -2,7 +2,6 @@ import { CLOTHES } from '../config/clothes';
 import { CP_UNIT, colorsOf, rebelUnitOf, type CpUnitId, type FactionId } from '../config/factions';
 import type { WeaponId } from '../config/items';
 import type { ProfessionId } from '../config/professions';
-import { plainclothesOf } from '../config/clothes';
 import type { PawnLook } from '../entities/PawnRenderer';
 
 /**
@@ -40,8 +39,7 @@ export function lookCatalog(): LookEntry[] {
   civ.forEach(([f, p, t, w], i) => out.push({ group: 'Стороны и профессии', title: t, look: look(f, 0, 900 + i * 37, p), weapon: w }));
   for (const u of Object.keys(CP_UNIT) as CpUnitId[]) {
     const rank = CP_UNIT[u];
-    const op = u === 'su1' ? plainclothesOf(4242) : null;
-    out.push({ group: 'Внутренняя стража', title: CP_NAMES[u], look: look('cp', rank, 1234 + rank * 77, null, op ? { clothes: op.clothes, kit: null, clothesKey: op.key } : {}), weapon: CP_WEAPON[u] ?? 'usp' });
+    out.push({ group: 'Внутренняя стража', title: CP_NAMES[u], look: look('cp', rank, 1234 + rank * 77, null), weapon: CP_WEAPON[u] ?? 'usp' });
   }
   REBELS.forEach(([p, t, w], i) => out.push({ group: 'Армия и «Гроза»', title: t, look: look('rebel', rebelUnitOf(p)?.rank ?? 0, 300 + i * 13, p), weapon: w }));
   out.push({ group: 'Легион', title: 'LGN.ALPHA', look: look('ota', 0, 77, 'ota_alpha'), weapon: 'ar2' });

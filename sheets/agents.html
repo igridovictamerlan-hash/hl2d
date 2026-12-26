@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Следователи в синих плащах</title>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Oswald:wght@600&family=PT+Sans+Narrow&display=swap">
+  <style>
+    body { margin: 0; background: #23211e; color: #e8e2d4; font: 16px "PT Sans Narrow", sans-serif; }
+    section { padding: 18px 20px 26px; border-bottom: 2px solid #3a3631; }
+    h2 { font: 600 28px Oswald, sans-serif; margin: 0 0 4px; letter-spacing: .5px; color: #e9c58c; }
+    p.note { margin: 0 0 14px; max-width: 1240px; color: #cbc3b2; line-height: 1.35; }
+    .grid { display: flex; flex-wrap: wrap; gap: 12px; align-items: flex-start; }
+    .card { background: #2e2b27; padding: 6px; }
+    .card div { font-size: 15px; color: #cfc6b4; padding-top: 4px; }
+    .card div b { color: #e9c58c; font-weight: 400; }
+    .card img { display: block; }
+    canvas { display: block; }
+  </style>
+</head>
+<body>
+  <!-- Следователи: npm run dev → http://localhost:5173/sheets/agents.html (?only=main|parts) -->
+  <main id="sheet"></main>
+  <script type="module" src="/src/dev/agentSheet.ts"></script>
+</body>
+</html>

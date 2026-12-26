@@ -1,19 +1,39 @@
 /** Описание системы — docs/rendering.md. */
+import { SCENE_LOOK } from '../config/sceneWork';
+import type { Torch } from '../systems/SceneWork';
+import type { PropLight } from './CordonView';
+import { drawBeam } from './torchBeam';
 import type { View } from '../core/Camera';
-import type { GameMap } from './GameMap';
+import type { GameMap, Poi } from './GameMap';
+import { hash01 } from '../core/rng';
 import type { Character } from '../entities/Character';
 import type { CombatSystem } from '../systems/CombatSystem';
 import type { Barrel, Lamp } from '../systems/StreetLife';
 import { LIGHTING, type Rgb } from '../config/lighting';
 import { MEMORIALS } from '../config/memorials';
+import { INTERIOR } from '../config/interiorLook';
 import { SIDE_DX, SIDE_DY, windowOn, type WindowSpot } from './windows';
 import { FACADES } from '../config/facades';
+import { RENDER } from '../config/render';
+import { WEATHER } from '../config/weather';
+import type { WeatherState } from './weather';
+import { cloudNoise } from './noise';
+import type { LightKind } from '../config/rays';
 
 /**
  * Источник света в мире: где, радиус (px мира), цвет, яркость; night — горит только в темноте
  * (лампы, прожекторы); flicker — мерцание огня; bloom — светится само (плафон, пламя); off — узел
  * Протектората: сломан — не горит.
  */
+/** Цвет вспышки фотоаппарата. */
+const PHOTO_RGB: Rgb = [255, 255, 245];
+/** Светящееся снаряжение пешки на экране (EntityRenderer.glows): точка мира и цвет. */
+export interface PawnGlow {
+  x: number;
+  y: number;
+  color: Rgb;
+}
+
 export interface Light {
   x: number;
   y: number;
@@ -25,6 +45,10 @@ export interface Light {
   bloom: boolean;
   seed: number;
   off?: { broken: boolean };
+  /** Где рисовать ореол, если не в (x, y): плафон фонаря стоит над землёй (вид ¾), а пятно света — на земле. */
+  glow?: { x: number; y: number };
+  /** Лампа комнаты (px мира): горит по часам её окна или пока в комнате игрок; k — насколько разгорелась (at — когда считали). */
+  room?: { x0: number; y0: number; x1: number; y1: number; lit: boolean; off: number; wake: number; k: number; at: number };
 }
 
 /** Состояние суток: свет вокруг (множитель картинки), насколько горят лампы, название, часы. */
@@ -32,6 +56,12 @@ export interface DayState {
   ambient: [number, number, number];
   lamps: number;
   name: string;
+}
+
+/** Сила цветокоррекции дня (LIGHTING.grade) при темноте darkness 0..1: на ярком свету — alpha, к fade — ноль. */
+export function gradeAlpha(darkness: number): number {
+  const G = LIGHTING.grade;
+  return G.alpha * Math.max(0, Math.min(1, 1 - darkness / G.fade));
 }
 
 /** Доля суток 0..1 (0 — полночь) по игровому времени: игра начинается с LIGHTING.start. */
@@ -80,7 +110,9 @@ export function staticLights(
   let seed = 1;
   const L = LIGHTING;
   for (const l of lamps) {
-    out.push({ x: l.x + l.nx * L.lamp.head, y: l.y + l.ny * L.lamp.head, r: L.lamp.radius, color: L.lamp.color, power: L.lamp.power, night: true, flicker: 0, bloom: true, seed: seed++ });
+    // Пятно — на земле чуть в сторону улицы, ореол — у плафона на макушке столба (RENDER.effects.lamp.height).
+    const glow = { x: l.x, y: l.y - RENDER.effects.lamp.lift };
+    out.push({ x: l.x + l.nx * L.lamp.head, y: l.y + l.ny * L.lamp.head, r: L.lamp.radius, color: L.lamp.color, power: L.lamp.power, night: true, flicker: 0, bloom: true, seed: seed++, glow });
   }
   for (const b of barrels) {
     out.push({ x: b.x, y: b.y, r: L.barrel.radius, color: L.barrel.color, power: L.barrel.power, night: false, flicker: L.barrel.flicker, bloom: true, seed: seed++ });
@@ -92,7 +124,10 @@ export function staticLights(
   for (const g of dugouts) {
     out.push({ x: g.x, y: g.y, r: L.dugout.radius, color: L.dugout.color, power: L.dugout.power, night: true, flicker: L.dugout.flicker, bloom: true, seed: seed++, off: g });
   }
+  const roomy = map.poisOf('furn').length > 0;
   for (const p of map.pois) {
+    // В просторном городе у каждой комнаты своя лампа (roomLights).
+    if (roomy && (p.type === 'home' || p.type === 'villa_living')) continue;
     const d = L.pois[p.type];
     if (p.type === 'sewer_hatch') {
       out.push({ x: (p.x + 1) * ts, y: (p.y + 1) * ts, r: L.hatch.radius, color: L.hatch.color, power: L.hatch.power, night: false, flicker: 0, bloom: false, seed: seed++ });
@@ -107,6 +142,47 @@ export function staticLights(
   }
   return out;
 }
+
+/**
+ * Лампы комнат жилья просторного города: по одной на комнату (POI room; комната общежития и студия — сам POI home). Горят вместе с
+ * окном комнаты: светится окно с улицы — светло и внутри.
+ */
+export function roomLights(map: GameMap, windows: readonly WindowSpot[]): Light[] {
+  if (!map.poisOf('furn').length) return [];
+  const R = LIGHTING.rooms;
+  const W = LIGHTING.window;
+  const ts = map.tileSize;
+  const of = new Int32Array(map.width * map.height).fill(-1);
+  const fill = (p: Poi, k: number): void => {
+    for (let y = p.y; y < p.y + (p.h ?? 1); y++) for (let x = p.x; x < p.x + (p.w ?? 1); x++) of[y * map.width + x] = k;
+  };
+  const homes = map.poisOf('home');
+  homes.forEach((h, k) => fill(h, k));
+  const rooms = map.poisOf('room').filter((r) => of[r.y * map.width + r.x] >= 0);
+  const list: Poi[] = [...rooms];
+  // Жильё без своих комнат — одна лампа на всё.
+  const parted = new Set(rooms.map((r) => of[r.y * map.width + r.x]));
+  homes.forEach((h, k) => { if (!parted.has(k)) list.push(h); });
+  of.fill(-1);
+  list.forEach((r, k) => fill(r, k));
+  const seen = new Map<number, WindowSpot>();
+  for (const o of windows) {
+    const k = of[(o.y - SIDE_DY[o.out]) * map.width + o.x - SIDE_DX[o.out]] ?? -1;
+    if (k >= 0 && (!seen.has(k) || (o.lit && !seen.get(k)!.lit))) seen.set(k, o);
+  }
+  return list.map((r, k) => {
+    const o = seen.get(k);
+    const u = hash01(r.x, r.y, map.seed | 0);
+    const [w, h] = [(r.w ?? 1) * ts, (r.h ?? 1) * ts];
+    const [x0, y0] = [r.x * ts, r.y * ts];
+    const d = R.kinds[r.sub ?? ''];
+    const room = { x0: x0 - ts, y0: y0 - ts, x1: x0 + w + ts, y1: y0 + h + ts, lit: o ? o.lit : u >= R.dark, off: o?.off ?? W.off[0] + u * (W.off[1] - W.off[0]), wake: o?.wake ?? -1, k: 0, at: -1 };
+    return { x: x0 + w / 2, y: y0 + h / 2, r: Math.max(R.min, Math.hypot(w, h) / 2 + R.pad), color: d?.color ?? R.color, power: d?.power ?? R.power, night: true, flicker: 0, bloom: true, seed: 90_000 + k, room };
+  });
+}
+
+/** Приёмник источников кадра (Lighting.eachLight). */
+export type LightSink = (x: number, y: number, r: number, color: Rgb, power: number, kind: LightKind, x0: number, y0: number) => void;
 
 /** Свет горящего окна: точка на мостовой перед окном (px мира), час отбоя и утреннего света (WindowSpot). */
 export interface WindowLight {
@@ -136,44 +212,6 @@ const SPRITE = 64;
 const CELL = 512;
 const REACH = 220;
 
-/** Тайлящийся мягкий шум (облака): сумма октав сглаженного значения на решётке с переносом краёв. */
-function cloudNoise(n: number, octaves: number, seed: number): Float32Array {
-  const out = new Float32Array(n * n);
-  let amp = 1;
-  let total = 0;
-  for (let o = 0; o < octaves; o++) {
-    const g = 4 << o;
-    const val = new Float32Array(g * g);
-    let h = (seed + o * 0x9e3779b1) >>> 0;
-    for (let i = 0; i < g * g; i++) {
-      h = Math.imul(h ^ (h >>> 15), 0x2c1b3c6d) >>> 0;
-      h = (h ^ Math.imul(h ^ (h >>> 12), 0x297a2d39)) >>> 0;
-      val[i] = (h >>> 8) / 16777216;
-    }
-    for (let y = 0; y < n; y++) {
-      const fy = (y / n) * g;
-      const y0 = Math.floor(fy);
-      const ty = fy - y0;
-      const sy = ty * ty * (3 - 2 * ty);
-      for (let x = 0; x < n; x++) {
-        const fx = (x / n) * g;
-        const x0 = Math.floor(fx);
-        const tx = fx - x0;
-        const sx = tx * tx * (3 - 2 * tx);
-        const a = val[(y0 % g) * g + (x0 % g)];
-        const b = val[(y0 % g) * g + ((x0 + 1) % g)];
-        const c = val[((y0 + 1) % g) * g + (x0 % g)];
-        const d = val[((y0 + 1) % g) * g + ((x0 + 1) % g)];
-        out[y * n + x] += amp * (a + (b - a) * sx + (c - a) * sy + (a - b - c + d) * sx * sy);
-      }
-    }
-    total += amp;
-    amp *= 0.5;
-  }
-  for (let i = 0; i < out.length; i++) out[i] /= total;
-  return out;
-}
-
 /**
  * Освещение: карта света в доле scale от экрана — заливка светом суток (с подъёмом ночи по настройке), тени облаков,
  * поверх источники сложением (мягкие пятна-спрайты с тёплым ядром), виньетка — и умножение на картинку одним
@@ -189,8 +227,15 @@ export class Lighting {
   haze = true;
   clouds = true;
   vignette = true;
+  /** Цветокоррекция дня (LIGHTING.grade, drawGrade). */
+  grade = true;
   /** Подъём ночи (ATMOSPHERE.night): больше 0 — светлее, меньше — темнее. */
   nightLift = 0;
+  /**
+   * Погода (world/weather.ts, тот же объект каждый кадр): в облачность свет суток серее и холоднее, тени облаков и
+   * тёплая цветокоррекция бледнеют, во вспышку молнии — к белому; в тумане и дожде дымка у огней гуще. null — ясно.
+   */
+  weather: WeatherState | null = null;
   private lights: Light[] = [];
   private grid = new Map<number, Light[]>();
   private windows: WindowLight[] = [];
@@ -198,6 +243,8 @@ export class Lighting {
   private gridW = 1;
   /** Памятные места со свечами (Memorials.list — тот же массив): тёплое пятно света у каждого. */
   memorials: readonly { id: number; x: number; y: number; candles: number }[] = [];
+  /** Включённое в домах (systems/Furnishings.ts lit — тот же массив): торшеры и экраны телевизоров. */
+  homeLamps: readonly { id: number; kind: string; cx: number; cy: number }[] = [];
   /**
    * Свет горящих окон фасадов и фонарей у дверей на мостовую (world/RoofLayer.ts → forEachLight): fn(x, y, сила)
    * в пикселях мира; f — доля суток. null — нет фасадов.
@@ -210,6 +257,12 @@ export class Lighting {
    * сияют сквозь неё (их свет наружу — окна фасадов), у дома в разрезе — светят. null — крыш нет.
    */
   covered: ((x: number, y: number) => number) | null = null;
+  /** Светящееся снаряжение видимых пешек в этом кадре (визоры Легиона и прочее, LIGHTING.gear). */
+  pawnGlows: readonly PawnGlow[] = [];
+  /** Фонарики в руках на этот кадр (entities/flashlights.ts). */
+  torches: readonly Torch[] = [];
+  /** Свет предметов на улице (прожектор места преступления). */
+  props: readonly PropLight[] = [];
   private lm: HTMLCanvasElement | null = null;
   private g: CanvasRenderingContext2D | null = null;
   /** Буфер свечения (как карта света, мелкий): пятна складываются в нём, на экран — одним проходом. */
@@ -229,18 +282,28 @@ export class Lighting {
   /** Рамка нарисованного в буфер свечения за кадр (px буфера): на экран — только она, а не весь буфер. */
   private readonly box = [0, 0, 0, 0];
 
-  /** Новая карта: собрать постоянные источники и свет окон (в сетку по ячейкам). */
-  setWorld(map: GameMap, lamps: readonly Lamp[], barrels: readonly Barrel[], nodes: readonly { x: number; y: number; broken: boolean }[], dugouts: readonly { x: number; y: number; broken: boolean }[] = [], windows: readonly WindowSpot[] = []): void {
-    this.lights = staticLights(map, lamps, barrels, nodes, dugouts);
-    this.windows = windowLights(windows, map.tileSize);
+  /** Новая карта: собрать постоянные источники и свет окон (в сетку по ячейкам); street — какие окна светят на улицу сами. */
+  setWorld(map: GameMap, lamps: readonly Lamp[], barrels: readonly Barrel[], nodes: readonly { x: number; y: number; broken: boolean }[], dugouts: readonly { x: number; y: number; broken: boolean }[] = [], windows: readonly WindowSpot[] = [], street: readonly WindowSpot[] = windows): void {
+    this.lights = [...staticLights(map, lamps, barrels, nodes, dugouts), ...roomLights(map, windows)];
+    this.windows = windowLights(street, map.tileSize);
     this.gridW = Math.ceil((map.width * map.tileSize) / CELL) + 1;
     this.grid = bucket(this.lights, this.gridW);
     this.winGrid = bucket(this.windows, this.gridW);
   }
 
-  /** Свет суток сейчас (для HUD и отрисовки уюта). */
+  /** Свет суток сейчас (для HUD и отрисовки уюта) — с погодой: облачность приглушает, молния высвечивает. */
   day(time: number): DayState {
-    return dayState(dayFraction(time), this.state);
+    const st = dayState(dayFraction(time), this.state);
+    const w = this.weather;
+    if (w && (w.overcast > 0 || w.flash > 0)) {
+      const D = WEATHER.overcast.dim;
+      const F = w.flash * WEATHER.lightning.sky;
+      for (let k = 0; k < 3; k++) {
+        const a = st.ambient[k] * (1 - D[k] * w.overcast);
+        st.ambient[k] = a + (255 - a) * F;
+      }
+    }
+    return st;
   }
 
   /** Насколько темно 0..1 (для свечения ламп, пылинок, дыма). */
@@ -250,7 +313,7 @@ export class Lighting {
   }
 
   /** Свет суток с подъёмом ночи (nightLift): ночью — к белому или темнее, днём — как есть. */
-  private ambientOf(src: readonly number[]): [number, number, number] {
+  ambientOf(src: readonly number[]): [number, number, number] {
     const a = this.amb;
     const lum = (src[0] * 0.3 + src[1] * 0.59 + src[2] * 0.11) / 255;
     const dark = Math.max(0, Math.min(1, (0.78 - lum) / 0.36));
@@ -280,6 +343,18 @@ export class Lighting {
     g.fillRect(0, 0, SPRITE, SPRITE);
     this.sprites.set(key, s);
     return s;
+  }
+
+  /** Лампа комнаты: по часам её окна или пока в комнате не спящий игрок; разгорается и гаснет плавно. */
+  private roomOn(q: NonNullable<Light['room']>, time: number, p: Character): number {
+    const inside = p.alive && !p.asleep && p.x > q.x0 && p.x < q.x1 && p.y > q.y0 && p.y < q.y1;
+    const want = inside || (q.lit && windowOn(q, dayFraction(time))) ? 1 : 0;
+    const dt = time - q.at;
+    q.at = time;
+    // Давно не видели — сразу как надо.
+    if (dt < 0 || dt > 0.5) return (q.k = want);
+    const step = dt / LIGHTING.rooms.fade;
+    return (q.k = want > q.k ? Math.min(want, q.k + step) : Math.max(want, q.k - step));
   }
 
   private flick(L: { flicker: number; seed: number }, t: number): number {
@@ -361,6 +436,11 @@ export class Lighting {
     return p;
   }
 
+  /** Насколько видны тени облаков: в сплошной облачности (погода) отдельных облаков не видно — небо ровно серое. */
+  cloudCover(): number {
+    return 1 - (this.weather?.overcast ?? 0) * WEATHER.overcast.clouds;
+  }
+
   /** Узор облаков в точку мира: плывут по ветру над картой (привязаны к миру), k — масштаб холста к экрану. */
   private placeClouds(p: CanvasPattern, v: View, k: number, time: number): void {
     const C = LIGHTING.clouds;
@@ -389,6 +469,80 @@ export class Lighting {
   }
 
   /**
+   * Все источники света кадра — и постоянные (лампы, огонь, окна, свечи), и мгновенные (пламя, взрывы, вспышки
+   * выстрелов, фонарики, визоры, свой свет игрока): fn(x, y, радиус, цвет, сила, вид, x0, y0). Один перечень на карту
+   * света и на лучи (world/rays); x0, y0 — откуда светит, если не из середины пятна (плафон фонаря, рука с фонариком).
+   */
+  eachLight(v: View, time: number, player: Character, combat: CombatSystem, entities: readonly Character[], lamps: number, fn: LightSink): void {
+    const L = LIGHTING;
+    const cov = this.covered;
+    for (const s of this.inView(this.grid, v, this.near)) {
+      if (s.off?.broken) continue;
+      const on = s.night ? lamps : 1;
+      if (on <= L.lampsOn) continue;
+      const open = cov ? 1 - cov(s.x, s.y) : 1;
+      if (open <= 0.01) continue;
+      const power = s.power * on * open * this.flick(s, time) * (s.room ? this.roomOn(s.room, time, player) : 1);
+      if (power <= 0.01) continue;
+      if (s.glow) fn(s.x, s.y, s.r, s.color, power, 'lamp', s.glow.x, s.glow.y + RENDER.effects.lamp.lift);
+      else fn(s.x, s.y, s.r, s.color, power, s.flicker > 0.15 ? 'fire' : s.off ? 'node' : 'room', s.x, s.y);
+    }
+    // Окна: у каждого свой час отбоя.
+    const W = L.window;
+    const f = dayFraction(time);
+    if (lamps > L.lampsOn) {
+      for (const o of this.inView(this.winGrid, v, this.nearWin)) if (windowOn(o, f)) fn(o.x, o.y, W.radius, W.color, W.power * lamps, 'window', o.x, o.y);
+      const R = FACADES.night.spillR;
+      this.facadeLights?.(v, f, (x, y, p) => fn(x, y, R, W.color, W.power * FACADES.night.spillPower * p * lamps, 'window', x, y));
+    }
+    // Торшеры и телевизоры в домах — если крыша снята.
+    for (const o of this.homeLamps) {
+      const K = INTERIOR.glows[o.kind];
+      const open = cov ? 1 - cov(o.cx, o.cy) : 1;
+      if (!K || open <= 0.01) continue;
+      const flick = 1 - K.flicker + K.flicker * Math.sin(time * 7 + o.id) * Math.sin(time * 3.1);
+      fn(o.cx, o.cy, K.radius, K.color, K.power * open * flick, 'room', o.cx, o.cy - 6);
+    }
+    // Свечи на памятных местах: чем больше свечей, тем ярче; мерцают.
+    const G = MEMORIALS.glow;
+    for (const m of this.memorials) {
+      if (m.candles <= 0) continue;
+      const fl = 1 - G.flicker * 0.5 * (1 + Math.sin(time * 9 + m.id * 3.1) * Math.sin(time * 5.7 + m.id));
+      fn(m.x, m.y, G.radius, G.color, Math.min(G.max, G.power + G.perCandle * (m.candles - 1)) * fl, 'fire', m.x, m.y);
+    }
+    // Пламя, взрывы, горящие, вспышки выстрелов.
+    for (const fr of combat.fires) fn(fr.x, fr.y, fr.r * L.fire.radiusMul, L.fire.color, L.fire.power * (1 - L.fire.flicker * 0.5 * (1 + Math.sin(time * 13 + fr.x))), 'fire', fr.x, fr.y);
+    for (const bl of combat.blasts) fn(bl.x, bl.y, bl.r * L.blast.radiusMul, L.blast.color, L.blast.power * (bl.t / bl.life), 'blast', bl.x, bl.y);
+    // Вспышки выстрелов: эффекты по времени, свежие — в конце списка.
+    const fx = combat.fx;
+    const PF = SCENE_LOOK.flash;
+    for (let i = fx.length - 1; i >= 0; i--) {
+      const e = fx[i];
+      const age = combat.now - e.t;
+      if (age > PF.time) break;
+      // Вспышка камеры на месте преступления.
+      if (e.kind === 'photo') fn(e.x, e.y, PF.light, PHOTO_RGB, PF.power * (1 - age / PF.time), 'muzzle', e.x, e.y);
+      if (age > L.muzzle.time) continue;
+      if (e.kind === 'muzzle') fn(e.x, e.y, L.muzzle.radius, e.cls === 'pulse' ? L.muzzle.pulse : L.muzzle.color, L.muzzle.power * (1 - age / L.muzzle.time), 'muzzle', e.x, e.y);
+      else if (e.kind === 'ricochet') fn(e.x, e.y, L.ricochet.radius, L.ricochet.color, L.ricochet.power * (1 - age / L.muzzle.time), 'muzzle', e.x, e.y);
+    }
+    // Фонарики: лучам — точка впереди и дальность; карта света рисует их конусом (drawBeam).
+    const TL = SCENE_LOOK.torch;
+    for (const t of this.torches) {
+      const B = t.beam;
+      fn(t.x + Math.cos(t.ang) * t.reach, t.y + Math.sin(t.ang) * t.reach, B ? TL.radius * (t.len! / 100) : TL.radius, B?.color ?? TL.color, (B?.power ?? TL.power) * (t.power ?? 1), 'torch', t.x, t.y);
+    }
+    // Прожектор и мигалки козел на месте преступления (world/CordonView.ts).
+    for (const p of this.props) fn(p.x, p.y, p.r, p.color, p.power, 'lamp', p.x, p.y);
+    for (const c of entities) if (c.alive && c.burnUntil > combat.now) fn(c.x, c.y, L.burning.radius, L.burning.color, L.burning.power, 'fire', c.x, c.y);
+    // Визоры, огни шлемов и энергия брони — цветное пятно у головы.
+    const PG = L.gear;
+    for (const p of this.pawnGlows) fn(p.x, p.y + PG.dy, PG.radius, p.color, PG.power, 'gear', p.x, p.y);
+    // Свой свет вокруг игрока (видеть себя и шаг вокруг ночью).
+    if (player.alive) fn(player.x, player.y, L.player.radius, L.player.color, L.player.power, 'player', player.x, player.y);
+  }
+
+  /**
    * Карта света и умножение на картинку. sewer — игрок в канализации (там свои сумерки). Динамические источники:
    * пламя, взрывы, вспышки выстрелов, горящие, свой свет игрока. true — виньетка уже наложена (в карте света).
    */
@@ -405,7 +559,7 @@ export class Lighting {
         const pat = this.cloudsPattern(ctx, true);
         if (pat) {
           this.placeClouds(pat, v, 1, time);
-          ctx.globalAlpha = LIGHTING.clouds.day;
+          ctx.globalAlpha = LIGHTING.clouds.day * this.cloudCover();
           ctx.fillStyle = pat;
           ctx.fillRect(0, 0, v.width, v.height);
           ctx.globalAlpha = 1;
@@ -443,51 +597,17 @@ export class Lighting {
         const dark = Math.max(0, Math.min(1, 1 - (amb[0] + amb[1] + amb[2]) / (3 * 255)));
         this.placeClouds(pat, v, k, time);
         g.globalCompositeOperation = 'multiply';
-        g.globalAlpha = C.day + (C.night - C.day) * dark;
+        g.globalAlpha = (C.day + (C.night - C.day) * dark) * this.cloudCover();
         g.fillStyle = pat;
         g.fillRect(0, 0, w, h);
         g.globalAlpha = 1;
       }
     }
     g.globalCompositeOperation = 'lighter';
-    const cov = this.covered;
-    for (const s of this.inView(this.grid, v, this.near)) {
-      if (s.off?.broken) continue;
-      const on = s.night ? lamps : 1;
-      if (on <= L.lampsOn) continue;
-      const open = cov ? 1 - cov(s.x, s.y) : 1;
-      if (open <= 0.01) continue;
-      this.put(g, v, k, s.x, s.y, s.r, s.color, s.power * on * open * this.flick(s, time));
-    }
-    // Окна: у каждого свой час отбоя.
-    const W = L.window;
-    const f = dayFraction(time);
-    if (lamps > L.lampsOn) {
-      for (const o of this.inView(this.winGrid, v, this.nearWin)) if (windowOn(o, f)) this.put(g, v, k, o.x, o.y, W.radius, W.color, W.power * lamps);
-      const R = FACADES.night.spillR;
-      this.facadeLights?.(v, f, (x, y, p) => this.put(g, v, k, x, y, R, W.color, W.power * FACADES.night.spillPower * p * lamps));
-    }
-    // Свечи на памятных местах: чем больше свечей, тем ярче; мерцают.
-    const G = MEMORIALS.glow;
-    for (const m of this.memorials) {
-      if (m.candles <= 0) continue;
-      const fl = 1 - G.flicker * 0.5 * (1 + Math.sin(time * 9 + m.id * 3.1) * Math.sin(time * 5.7 + m.id));
-      this.put(g, v, k, m.x, m.y, G.radius, G.color, Math.min(G.max, G.power + G.perCandle * (m.candles - 1)) * fl);
-    }
-    // Пламя, взрывы, горящие, вспышки выстрелов.
-    for (const fr of combat.fires) this.put(g, v, k, fr.x, fr.y, fr.r * L.fire.radiusMul, L.fire.color, L.fire.power * (1 - L.fire.flicker * 0.5 * (1 + Math.sin(time * 13 + fr.x))));
-    for (const bl of combat.blasts) this.put(g, v, k, bl.x, bl.y, bl.r * L.blast.radiusMul, L.blast.color, L.blast.power * (bl.t / bl.life));
-    // Вспышки выстрелов: эффекты по времени, свежие — в конце списка.
-    const fx = combat.fx;
-    for (let i = fx.length - 1; i >= 0; i--) {
-      const e = fx[i];
-      const age = combat.now - e.t;
-      if (age > L.muzzle.time) break;
-      if (e.kind === 'muzzle') this.put(g, v, k, e.x, e.y, L.muzzle.radius, L.muzzle.color, L.muzzle.power * (1 - age / L.muzzle.time));
-    }
-    for (const c of entities) if (c.alive && c.burnUntil > combat.now) this.put(g, v, k, c.x, c.y, L.burning.radius, L.burning.color, L.burning.power);
-    // Свой свет вокруг игрока (видеть себя и шаг вокруг ночью).
-    if (player.alive) this.put(g, v, k, player.x, player.y, L.player.radius, L.player.color, L.player.power);
+    this.eachLight(v, time, player, combat, entities, lamps, (x, y, r, color, power, kind) => {
+      if (kind !== 'torch') this.put(g, v, k, x, y, r, color, power);
+    });
+    for (const t of this.torches) drawBeam(g, v, k, t, (t.beam?.power ?? 0) * (t.power ?? 1));
     // Виньетка — тем же проходом: края темнее и теплее.
     if (this.vignette) {
       g.globalCompositeOperation = 'multiply';
@@ -502,6 +622,33 @@ export class Lighting {
     ctx.drawImage(this.lm, 0, 0, v.width, v.height);
     ctx.globalCompositeOperation = 'source-over';
     return this.vignette;
+  }
+
+  /**
+   * Цветокоррекция дня (LIGHTING.grade): тёплое наложение на весь экран одной заливкой — свет теплее, тени глубже,
+   * день не серый. К темноте (darkness до grade.fade) сходит на нет; в канализации и без «Атмосферы» — нет.
+   */
+  drawGrade(ctx: CanvasRenderingContext2D, v: View, time: number, sewer: boolean): void {
+    if (!this.enabled || !this.grade || sewer) return;
+    const G = LIGHTING.grade;
+    const O = WEATHER.overcast;
+    const cloud = this.weather?.overcast ?? 0;
+    // В облачность: тёплое — слабее, картинка блёклая (обесцвечивание серым тем же проходом на весь экран).
+    if (cloud > 0.02) {
+      ctx.globalCompositeOperation = 'saturation';
+      ctx.globalAlpha = cloud * O.saturate;
+      ctx.fillStyle = 'rgb(128,128,128)';
+      ctx.fillRect(0, 0, v.width, v.height);
+    }
+    const a = gradeAlpha(this.darkness(time)) * (1 - cloud * O.grade);
+    if (a > 0.005) {
+      ctx.globalCompositeOperation = G.mode;
+      ctx.globalAlpha = a;
+      ctx.fillStyle = G.color;
+      ctx.fillRect(0, 0, v.width, v.height);
+    }
+    ctx.globalAlpha = 1;
+    ctx.globalCompositeOperation = 'source-over';
   }
 
   /**
@@ -533,7 +680,10 @@ export class Lighting {
     box[0] = box[1] = Infinity;
     box[2] = box[3] = -Infinity;
     const cov = this.covered;
-    const haze = this.haze && dark > 0.15 ? H.alpha * dark : 0;
+    // Дымка у огней: в темноте; в тумане и дожде — гуще (свет рассеивается во влажном воздухе).
+    const wx = this.weather;
+    const damp = wx ? 1 + wx.mist * WEATHER.bloomHaze.mist + wx.rain * WEATHER.bloomHaze.rain : 1;
+    const haze = this.haze && dark > 0.15 ? H.alpha * dark * damp : 0;
     for (const L of this.inView(this.grid, v, this.near)) {
       if (L.off?.broken) continue;
       const on = L.night ? lamps : 1;
@@ -541,9 +691,12 @@ export class Lighting {
       const open = cov ? 1 - cov(L.x, L.y) : 1;
       if (open <= 0.01) continue;
       const fl = this.flick(L, time);
-      if (L.bloom && this.put(g, v, k, L.x, L.y, L.r * B.radius, L.color, a * on * L.power * open * fl)) any = true;
+      if (L.bloom && this.put(g, v, k, L.glow?.x ?? L.x, L.glow?.y ?? L.y, L.r * B.radius, L.color, a * on * L.power * open * fl)) any = true;
       if (haze > 0 && this.put(g, v, k, L.x, L.y, L.r * H.radius, L.color, haze * on * L.power * open * fl)) any = true;
     }
+    // Ореолы светящегося снаряжения: в темноте визор и ядро брони сияют.
+    const PG = LIGHTING.gear;
+    if (dark > 0.05) for (const p of this.pawnGlows) if (this.put(g, v, k, p.x, p.y + PG.dy, PG.bloomRadius, p.color, PG.bloom * dark)) any = true;
     // Ореолы окон и фонарей фасадов: тёплые, тем ярче, чем темнее.
     if (lamps > LIGHTING.lampsOn && this.facadeGlows) {
       const W = LIGHTING.window.color;

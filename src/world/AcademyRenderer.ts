@@ -45,6 +45,12 @@ export class AcademyRenderer {
     return this.f;
   }
 
+  /** Мебель рисует макет дома (world/interior) — здесь только плац, мишени, доска, разметка и надписи. */
+  bare = false;
+  /** Место без мебели рядом с (x, y) в доме-макете (Game — InteriorLayer.gap): туда ложится надпись; null — на обычное место. */
+  gap: (x: number, y: number, w: number, h: number, reach: number) => Vec2 | null = () => null;
+  private readonly labelAt = new Map<string, Vec2>();
+
   /** Пол академии и всё, что на нём (до персонажей). */
   drawGround(ctx: CanvasRenderingContext2D, v: View, A: AcademySystem, map: GameMap, now: number): void {
     const r = A.rect;
@@ -102,7 +108,10 @@ export class AcademyRenderer {
       ctx.strokeStyle = L.lineSoft;
       ctx.setLineDash(DASH.map((d) => d * s));
       ctx.beginPath();
-      ctx.moveTo(X(l.spot.x), Y(l.spot.y));
+      // Рубеж макета — с высотой: черта полосы начинается за ним.
+      const d = Math.hypot(l.target.x - l.spot.x, l.target.y - l.spot.y) || 1;
+      const from = this.bare ? Math.min(1, 36 / d) : 0;
+      ctx.moveTo(X(l.spot.x + (l.target.x - l.spot.x) * from), Y(l.spot.y + (l.target.y - l.spot.y) * from));
       ctx.lineTo(X(l.target.x), Y(l.target.y));
       ctx.stroke();
       ctx.setLineDash(NO_DASH);
@@ -111,7 +120,7 @@ export class AcademyRenderer {
       this.text(ctx, s, String(k + 1), X(l.spot.x + Math.cos(l.spot.facing + Math.PI) * 18), Y(l.spot.y + Math.sin(l.spot.facing + Math.PI) * 18));
     });
     for (const t of A.targets) this.target(ctx, X(t.x), Y(t.y), s);
-    for (const p of F.line) this.plank(ctx, X(p.x), Y(p.y), ts * s, L.woodDark, L.wood);
+    if (!this.bare) for (const p of F.line) this.plank(ctx, X(p.x), Y(p.y), ts * s, L.woodDark, L.wood);
 
     // ——— Класс: доска, парты, кафедра ———
     for (const p of F.board) {
@@ -134,9 +143,11 @@ export class AcademyRenderer {
       });
       ctx.stroke();
     }
-    for (const p of F.desks) this.plank(ctx, X(p.x), Y(p.y), ts * s, L.woodDark, L.woodLight);
-    for (const p of A.seats) this.stool(ctx, X(p.x), Y(p.y), s);
-    if (A.lectern) {
+    if (!this.bare) {
+      for (const p of F.desks) this.plank(ctx, X(p.x), Y(p.y), ts * s, L.woodDark, L.woodLight);
+      for (const p of A.seats) this.stool(ctx, X(p.x), Y(p.y), s);
+    }
+    if (A.lectern && !this.bare) {
       ctx.strokeStyle = L.outline;
       ctx.lineWidth = 1.2 * s;
       ctx.fillStyle = L.wood;
@@ -147,19 +158,21 @@ export class AcademyRenderer {
     }
 
     // ——— Кубрик: двухъярусные койки, шкафчики ———
-    A.bunks.forEach((b, k) => this.bunk(ctx, X(b.x), Y(b.y), ts * s, k));
-    for (const p of F.lockers) this.locker(ctx, X(p.x), Y(p.y), ts * s);
+    if (!this.bare) {
+      A.bunks.forEach((b, k) => this.bunk(ctx, X(b.x), Y(b.y), ts * s, k));
+      for (const p of F.lockers) this.locker(ctx, X(p.x), Y(p.y), ts * s);
+    }
 
     // ——— Столовая: столы с подносами ———
-    for (const p of F.tables) {
+    if (!this.bare) for (const p of F.tables) {
       this.plank(ctx, X(p.x), Y(p.y), ts * s, L.woodDark, L.wood);
       ctx.fillStyle = L.tray;
       ctx.fillRect(X(p.x) - 3 * s, Y(p.y) - 2.5 * s, 6 * s, 5 * s);
     }
 
     // ——— Кабинет: стол начальника курса с лампой и бумагами ———
-    for (const p of F.headDesk) this.plank(ctx, X(p.x), Y(p.y), ts * s, L.woodDark, L.wood);
-    if (F.headDesk.length) {
+    if (!this.bare) for (const p of F.headDesk) this.plank(ctx, X(p.x), Y(p.y), ts * s, L.woodDark, L.wood);
+    if (F.headDesk.length && !this.bare) {
       const p = F.headDesk[0];
       ctx.fillStyle = L.paper;
       ctx.fillRect(X(p.x) - 4 * s, Y(p.y) - 3 * s, 7 * s, 5 * s);
@@ -170,7 +183,7 @@ export class AcademyRenderer {
     }
 
     // ——— Вахта: ограждение, турникет, стойка дежурного ———
-    for (const p of F.rail) {
+    if (!this.bare) for (const p of F.rail) {
       const e = (ts / 2) * s;
       ctx.fillStyle = L.metalDark;
       ctx.fillRect(X(p.x) - e, Y(p.y) - 2 * s, e * 2, 4 * s);
@@ -178,7 +191,7 @@ export class AcademyRenderer {
       ctx.fillStyle = L.metal;
       ctx.fillRect(X(p.x) - e, Y(p.y) - 1 * s, e * 2, 2 * s);
     }
-    for (const p of F.turnstile) {
+    if (!this.bare) for (const p of F.turnstile) {
       ctx.fillStyle = L.metalDark;
       ctx.beginPath();
       ctx.arc(X(p.x), Y(p.y), 3 * s, 0, Math.PI * 2);
@@ -193,7 +206,7 @@ export class AcademyRenderer {
       }
       ctx.stroke();
     }
-    for (const p of F.counter) {
+    if (!this.bare) for (const p of F.counter) {
       this.plank(ctx, X(p.x), Y(p.y), ts * s, L.woodDark, L.wood);
       ctx.fillStyle = L.glass;
       ctx.fillRect(X(p.x) - (ts / 2) * s, Y(p.y) - 1.5 * s, ts * s, 3 * s);
@@ -204,7 +217,7 @@ export class AcademyRenderer {
     this.labels(ctx, v, A);
   }
 
-  private text(ctx: CanvasRenderingContext2D, s: number, t: string, x: number, y: number): void {
+  private text(ctx: CanvasRenderingContext2D, s: number, t: string, x: number, y: number, max?: number): void {
     const q = Math.round(s * 8) / 8;
     if (q !== this.fontScale) {
       this.fontScale = q;
@@ -213,7 +226,8 @@ export class AcademyRenderer {
     ctx.font = this.font;
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
-    ctx.fillText(t, x, y);
+    if (max === undefined) ctx.fillText(t, x, y);
+    else ctx.fillText(t, x, y, max);
   }
 
   /** Надписи по трафарету — у края помещения. */
@@ -224,7 +238,10 @@ export class AcademyRenderer {
     for (const [k, r] of Object.entries(A.areas)) {
       const text = labels[k];
       if (!r || !text) continue;
-      this.text(ctx, s, text, (r.x + r.w / 2 - v.left) * s, (r.y + r.h - 7 - v.top) * s);
+      const at = { x: r.x + r.w / 2, y: r.y + r.h - 7 };
+      let q = this.bare ? this.labelAt.get(k) : at;
+      if (!q) this.labelAt.set(k, (q = this.gap(at.x, at.y, Math.min(r.w - 4, text.length * L.labelSize * 0.8), L.labelSize, Math.max(r.w, r.h)) ?? at));
+      this.text(ctx, s, text, (q.x - v.left) * s, (q.y - v.top) * s, (r.w + 8) * s);
     }
   }
 

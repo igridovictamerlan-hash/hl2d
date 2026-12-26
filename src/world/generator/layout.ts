@@ -3,6 +3,8 @@ import { clamp, rectsOverlap, type Rect, type Vec2 } from '../../core/math';
 import { GENERATOR, type CheckpointType } from '../../config/generator';
 import { NEXUS_TEMPLATE, CWU_HQ_TEMPLATE } from './templates';
 import { CHECKPOINTS } from './checkpoints';
+import { PRECINCT_TEMPLATE } from './precinct';
+import { entryRect } from './entry';
 import type { District } from '../GameMap';
 
 /**
@@ -57,6 +59,8 @@ export interface CityLayout {
   plazaSide: 'N' | 'S';
   nexus: Rect;
   nexusRot: 0 | 180;
+  /** Въездной КПП: сколько занимает в городе на северном конце поперечной магистрали (generator/entry.ts). */
+  entry: Rect | null;
   /** Штаб ТС: фасадом (face — куда вход) на главный проспект, вдали от Управы, площади и КПП. */
   cwuHq: { rect: Rect; face: 'N' | 'S' } | null;
   /**
@@ -347,8 +351,9 @@ export function planLayout(rng: Rng, W: number, H: number, cpTypes: readonly [Ch
   if (rectsOverlap(checkpoints[0].rect, checkpoints[1].rect, 6)) throw new Error('layout: КПП пересекаются');
 
   // Управа: рядом с площадью или напротив неё, воротами к магистрали.
-  const nw = NEXUS_TEMPLATE[0].length;
-  const nh = NEXUS_TEMPLATE.length;
+  const nexusRows = GENERATOR.homes === 'roomy' ? PRECINCT_TEMPLATE : NEXUS_TEMPLATE;
+  const nw = nexusRows[0].length;
+  const nh = nexusRows.length;
   const R2 = avenueReach() + facadeReach();
   const h2 = hAvenue2.band;
   const blocked: Rect[] = [restricted, industrial, plaza, ...checkpoints.map((c) => c.rect), vAvenue.band, { x: h2.x, y: h2.y - R2, w: h2.w, h: h2.h + 2 * R2 }];
@@ -384,6 +389,10 @@ export function planLayout(rng: Rng, W: number, H: number, cpTypes: readonly [Ch
   if (!inMap(plaza) || rectsOverlap(plaza, restricted, 4) || rectsOverlap(plaza, industrial, 4) || rectsOverlap(plaza, vAvenue.band, 1)) {
     throw new Error('layout: площадь не помещается');
   }
+
+  // Въездной КПП — на северном конце поперечной магистрали; ни Управа, ни угловой район его не задевают.
+  const entry = G.entry.build ? entryRect(vAvenue).yard : null;
+  if (entry && [restricted, industrial, plaza, pick.rect].some((r) => rectsOverlap(entry, r, 4))) throw new Error('layout: въездной КПП не помещается');
 
   // Граница Верхнего города: стена восточнее площади и Управы (и восточнее ряда домов поперечного проспекта),
   // западнее запретной зоны и промзоны. Её линия решётки пуста — соседние линии в side тайлах.
@@ -476,6 +485,7 @@ export function planLayout(rng: Rng, W: number, H: number, cpTypes: readonly [Ch
     plazaSide,
     nexus: pick.rect,
     nexusRot: pick.rot,
+    entry,
     cwuHq,
     checkpoints,
     quarterSeeds,

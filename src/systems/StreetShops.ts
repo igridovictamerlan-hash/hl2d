@@ -304,7 +304,7 @@ export class StreetShops {
   }
 
   private busySupplier(c: Character): boolean {
-    return c.alive && (c.isPlayer || c.profession === 'courier');
+    return c.alive && (c.isPlayer || c.profession === 'courier' || !!this.ctx.earnings?.working(c));
   }
 
   /** Забронировать доставку за курьером. */
@@ -364,7 +364,11 @@ export class StreetShops {
     this.releaseSupply(c);
     this.stats.delivered++;
     if (commerce && 'shop' in t) commerce.delivered();
-    this.ctx.ledger.fromCwu(c, S.pay, 'piece');
+    // Подёнщику (systems/Earnings) — тоже из фонда ТС, потоком «подённая работа».
+    const day = this.ctx.earnings;
+    day?.earned(c, this.ctx.ledger.fromCwu(c, S.pay, day.flowOf(c)), 'supply');
+    if (!day) this.ctx.ledger.fromCwu(c, S.pay, 'piece');
+    this.ctx.workshop?.note(c, 'supply');
     this.ctx.economy.markWorked(c);
     adjustLoyalty(c, LOYALTY.points.cwuWork, 'работа ТС', this.ctx.bus);
     return true;

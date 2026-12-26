@@ -1,5 +1,6 @@
 /** Описание системы — docs/rendering.md. */
 import { WEAPON_POSE } from '../config/weaponSprites';
+import { stampEllipse } from '../core/stamps';
 import type { FactionId } from '../config/factions';
 import { PAWN } from '../config/pawns';
 import { cpUnit } from '../config/factions';
@@ -9,8 +10,10 @@ import { bodyPath, fillStroke, headPath, roundRect, stroke, tint } from './pawnS
 import { balaclava, gasMaskS10, michHelmet, tacticalBody, tacticalFace } from './pawnTactical';
 import { clothedBody, clothesHead, clothesNeck, faceMask, hidesHair, hood } from './pawnClothes';
 import { REBEL_KITS, kitFrom, rebelKitIds, unitKit, type KitLook } from '../config/uniforms';
+import { agentKitIds } from './agentKit';
 import type { ClothesLook } from '../config/clothes';
 
+export { lookSeed } from './lookSeed';
 export { tint };
 
 export type PawnDir = 'S' | 'N' | 'E' | 'W';
@@ -23,9 +26,13 @@ export interface PawnLook {
   seed: number;
   /** Профессия — своя одежда поверх фракционной (халат, колпак, капюшон…). */
   profession?: ProfessionId | null;
+  /** Женщина ли (по имени): причёска, лицо и мелочи горожан; нет — по вещам. */
+  fem?: boolean;
   /** Семья: зерно общей внешности (кожа, волосы) и цвет повязки на рукаве. */
   kin?: number;
   band?: string;
+  /** Повязка поверх формы и брони (временный боец десанта, systems/Airlift): на левом рукаве при любой форме. */
+  armband?: string;
   /** Надетые шлем и бронежилет (systems/Gear): цвет; поверх гражданской одежды. */
   helmet?: string;
   vest?: string;
@@ -60,7 +67,9 @@ const GLOVED_REBELS = new Set(['rebel_soldier', 'veteran', 'rebel_medic', 'pyro'
 
 /** Цвет рук на оружии: перчатки у силовиков, OTA и армии, иначе кожа (как у головы). */
 export function handColor(look: Pick<PawnLook, 'faction' | 'profession' | 'seed' | 'kin' | 'clothes' | 'kit'>): string {
-  if (look.kit && look.faction === 'cp') return WEAPON_POSE.gloves;
+  // Следователь в костюме — без перчаток формы.
+  if (look.kit && look.faction === 'cp' && !look.kit.suit) return WEAPON_POSE.gloves;
+  if (look.kit?.suit) return pick(PAWN.skins, look.kin ?? look.seed, 3);
   if (look.clothes) return pick(PAWN.skins, look.kin ?? look.seed, 3);
   if (look.faction === 'cp' || look.faction === 'ota') return WEAPON_POSE.gloves;
   if (look.faction === 'rebel' && look.profession && GLOVED_REBELS.has(look.profession)) return WEAPON_POSE.gloveRebel;
@@ -81,14 +90,6 @@ export function pawnDir(facing: number): PawnDir {
   const s = Math.sin(facing);
   if (Math.abs(c) >= Math.abs(s)) return c >= 0 ? 'E' : 'W';
   return s >= 0 ? 'S' : 'N';
-}
-
-/** Зерно внешности из строки (имя тела) или числа (id персонажа). */
-export function lookSeed(v: string | number): number {
-  if (typeof v === 'number') return Math.imul(v ^ 0x9e3779b9, 2654435761) >>> 0;
-  let h = 2166136261;
-  for (let i = 0; i < v.length; i++) h = Math.imul(h ^ v.charCodeAt(i), 16777619);
-  return h >>> 0;
 }
 
 export function pick<T>(list: readonly T[], seed: number, salt: number): T {
@@ -140,7 +141,8 @@ export function drawPawn(ctx: Ctx, look: PawnLook, x: number, y: number, s: numb
   // Форма по частям (ВС и всякий, кто надел её части): слоями поверх одежды.
   const K = kitLookOf(look, O);
   if (K) {
-    kitPawn(ctx, d, look, K, base, skin, hair, style, hx);
+    const [who, kit] = K.suit || K.coat === 'agent' ? beanAgent(look, K) : [look, K];
+    kitPawn(ctx, d, who, kit, base, skin, hair, style, hx);
     ctx.restore();
     return;
   }
@@ -153,6 +155,7 @@ export function drawPawn(ctx: Ctx, look: PawnLook, x: number, y: number, s: numb
     else if (O.style === 'flak') flakBody(ctx, d, O, trim, acc);
     else reconBody(ctx, d, O, trim, acc);
     accBody(ctx, d, O, trim, acc);
+    if (look.armband) professionBody(ctx, d, { armband: look.armband });
     if (O.head === 'helmet') marineHelmet(ctx, d, O, trim, hx);
     else if (O.head === 'beret' || O.head === 'cadet') {
       // Глава восстания: броня как у OTA, но без шлема — лицо, короткая стрижка, красный берет; курсант — пилотка.
@@ -225,8 +228,12 @@ export function drawPawn(ctx: Ctx, look: PawnLook, x: number, y: number, s: numb
   }
 
   // Комплект одежды по достатку: свой рисунок туловища и головного убора (pawnClothes).
-  const C = look.clothes;
-  if (C) {
+  const C0 = look.clothes;
+  // Своего низа нет — под пальто одежда роли; только убор, шея и обувь — поверх неё целиком (ниже).
+  const C = C0 && C0.noTop ? { ...C0, topColor: base, pants: base } : C0;
+  const over = C?.bare ? C : null;
+  if (over?.hat && (head === 'cap' || head === 'chef' || head === 'hood' || head === 'bandana' || head === 'beret')) head = 'hair';
+  if (C && !over) {
     const hairOn = !hidesHair(C);
     if (hairOn && d !== 'N') backHair(ctx, d, style, hair, hx);
     if (hairOn && style === 'bun' && !C.hat) bun(ctx, hair, hx);
@@ -306,6 +313,10 @@ export function drawPawn(ctx: Ctx, look: PawnLook, x: number, y: number, s: numb
   if (head === 'chef') chefHat(ctx, d, O.chef as string, hx);
   if (head === 'hood') hood(ctx, d, O.hood as string, hx);
   if (O.goggles && d !== 'N') goggles(ctx, d, O.goggles as string, hx);
+  if (over) {
+    clothesNeck(ctx, d, over);
+    clothesHead(ctx, d, over, hx, !look.helmet);
+  }
   if (look.helmet) michHelmet(ctx, d, { helmet: look.helmet }, hx, look.seed);
   if (O.convict) convict(ctx, d, O);
   ctx.restore();
@@ -316,18 +327,35 @@ function maskRoll(seed: number): number {
   return ((Math.imul(seed ^ 0x5bd1e995, 2654435761) >>> 0) % 1000) / 1000;
 }
 
-const rebelKits = new Map<string, KitLook | null>();
+/** Костюм и плащ следователя в этом рисунке — обычной одеждой: рубашка с галстуком, синий плащ, убор. */
+function beanAgent(look: PawnLook, K: KitLook): [PawnLook, KitLook] {
+  const C = look.clothes ?? null;
+  const clothes: ClothesLook = { tier: 'middle', top: 'shirt', topColor: '#e6e3da', ...C, bare: false };
+  if (K.suit) Object.assign(clothes, { top: 'shirt', topColor: '#e6e3da', pants: '#2b2e37', noTop: false, neck: C?.neck ?? 'tie', neckColor: C?.neckColor ?? '#2b2e36' });
+  if (K.coat === 'agent') Object.assign(clothes, { outer: 'trench', outerColor: K.coatColor });
+  const hat = K.head === 'fedora' || K.head === 'beanie' || K.head === 'flatcap' ? K.head : null;
+  if (hat) Object.assign(clothes, { hat, hatColor: K.headColor });
+  return [{ ...look, clothes }, hat ? { ...K, head: undefined } : K];
+}
+
+const kitCache = new Map<string, KitLook | null>();
+/** Комплект по списку вещей (кэш). */
+function kitOfIds(ids: readonly string[]): KitLook | null {
+  const key = ids.join('|');
+  if (!kitCache.has(key)) kitCache.set(key, kitFrom(ids));
+  return kitCache.get(key)!;
+}
 /**
- * Форма стороны по умолчанию (без предметов): ВС — форма юнита по рангу, армия сопротивления и «Грозы» — экипировка
+ * Форма стороны по умолчанию (без предметов): ВС — форма юнита по рангу (следователь — свой набор вещей по внешности), армия сопротивления и «Грозы» — экипировка
  * профессии (REBEL_KITS; балаклава — по внешности); у остальных — нет.
  */
 export function defaultKit(faction: FactionId, rank: number, profession: ProfessionId | null | undefined, seed: number): KitLook | null {
-  if (faction === 'cp') return unitKit(cpUnit(rank).unit);
+  if (faction === 'cp') {
+    const { unit } = cpUnit(rank);
+    return unit === 'su1' ? kitOfIds(agentKitIds(seed)) : unitKit(unit);
+  }
   if (faction !== 'rebel' || !profession || !REBEL_KITS[profession]) return null;
-  const ids = rebelKitIds(profession, maskRoll(seed), PAWN.tactical.maskChance);
-  const key = ids.join('|');
-  if (!rebelKits.has(key)) rebelKits.set(key, kitFrom(ids));
-  return rebelKits.get(key)!;
+  return kitOfIds(rebelKitIds(profession, maskRoll(seed), PAWN.tactical.maskChance));
 }
 
 /**
@@ -391,7 +419,8 @@ function kitPawn(ctx: Ctx, d: PawnDir, look: PawnLook, K: KitLook, fallback: str
   // Низ: гражданское, полевая форма или рубаха (у формы ВС без своей одежды — одним проходом с бронёй, как прежде).
   const own = !civil && !K.fatigues;
   const tactical = K.armor === 'plate' || K.armor === 'chest';
-  if (civil) clothedBody(ctx, d, C!, skin, look.band);
+  // Гражданская куртка поверх рубахи формы — под курткой рубаха формы, а не серая футболка.
+  if (civil) clothedBody(ctx, d, C!.noTop && (K.fatigues || K.shirt) ? { ...C!, top: 'shirt', topColor: (K.fatigues ?? K.shirt)! } : C!, skin, look.band);
   else if (K.fatigues) tacticalBody(ctx, d, { base: K.fatigues, camo: K.camo ?? '', belt: K.belt ?? PAWN.tactical.belt, lambda: army?.lambda ?? false }, look.seed);
   else if (!K.armor || tactical) flakBody(ctx, d, { ...O, vest: false }, trim, acc);
   const over: Outfit = own ? O : { ...O, base: '' };
@@ -411,9 +440,11 @@ function kitPawn(ctx: Ctx, d: PawnDir, look: PawnLook, K: KitLook, fallback: str
     stroke(ctx, PAWN.outlineWidth);
     shoulderPads(ctx, d, look.vest);
   }
-  if (C?.bare) clothesNeck(ctx, d, C);
+  // Шея поверх формы: галстук, бабочка и жемчуг — под бронежилетом не видны, шарф и шаль — поверх.
+  if (C?.bare) clothesNeck(ctx, d, K.armor && (C.neck === 'tie' || C.neck === 'bow' || C.neck === 'pearls') ? { ...C, neck: undefined } : C);
   accBody(ctx, d, O, trim, acc);
   if (army) professionBody(ctx, d, { bandolier: army.bandolier ?? false, nade: army.nade ?? false, armband: army.armband ?? false });
+  if (look.armband) professionBody(ctx, d, { armband: look.armband });
   if (K.head === 'marine') marineHelmet(ctx, d, O, trim, hx);
   else if (K.head === 'recon') reconHelmet(ctx, d, { armor: O.helmet }, trim, hx);
   else {
@@ -443,7 +474,7 @@ function kitPawn(ctx: Ctx, d: PawnDir, look: PawnLook, K: KitLook, fallback: str
     else if (C && !K.head) clothesHead(ctx, d, { ...C, neck: undefined, glasses: false }, hx, true);
     if (K.head === 'flak') flakHelmet(ctx, d, trim, hx);
     else if (K.head === 'peaked') peakedCap(ctx, d, trim, hx);
-    else if (K.head === 'cadet' || K.head === 'fieldcap') cap(ctx, d, O.helmet as string, hx);
+    else if (K.head === 'cadet' || K.head === 'fieldcap' || K.head === 'cap') cap(ctx, d, O.helmet as string, hx);
     else if (K.head === 'beret') beret(ctx, d, O.helmet as string, hx);
     else if (K.head === 'mich') michHelmet(ctx, d, { helmet: O.helmet, helmetCamo: !!K.headCamo, camo: K.headCamo ?? '', hgoggles: K.hgoggles ?? false, nvg: !!K.nvg }, hx, look.seed);
     else if (look.helmet) michHelmet(ctx, d, { helmet: look.helmet }, hx, look.seed);
@@ -1535,8 +1566,5 @@ function cremator(ctx: Ctx, d: PawnDir, O: Outfit): void {
 /** Тень под ногами пешки. */
 export function drawPawnShadow(ctx: Ctx, x: number, y: number, s: number): void {
   const S = PAWN.shadow;
-  ctx.fillStyle = S.color;
-  ctx.beginPath();
-  ctx.ellipse(x, y + S.y * s, S.rx * s, S.ry * s, 0, 0, Math.PI * 2);
-  ctx.fill();
+  stampEllipse(ctx, x, y + S.y * s, S.rx * s, S.ry * s, 0, S.color);
 }

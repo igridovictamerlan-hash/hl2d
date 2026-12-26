@@ -4,6 +4,9 @@ import type { Character } from '../entities/Character';
 import { CitizenBrain } from '../ai/brains/CitizenBrain';
 import { CpBrain } from '../ai/brains/CpBrain';
 import { BRAWL } from '../config/brawl';
+import { LETHAL, MARTIAL } from '../config/martial';
+import { fightRank, fightText } from '../entities/martial';
+import type { ShowKind } from './Melee';
 import { FACTIONS } from '../config/factions';
 import { inCustody } from './CombatSystem';
 import { lineOfSight } from '../world/visibility';
@@ -12,6 +15,8 @@ export interface Brawl {
   a: Character;
   b: Character;
   until: number;
+  /** Сколько раз каждый падал, когда последний раз решал, не сдаться ли (часть мира martial). */
+  downs: [number, number];
 }
 
 interface Vendetta {
@@ -33,7 +38,8 @@ export class Brawls {
   readonly vendettas: Vendetta[] = [];
   /** Случайные драки (ссоры, задиры); в безголовых тестах выключены — свой тест. */
   enabled = true;
-  readonly stats = { brawls: 0, kos: 0, insults: 0, backups: 0 };
+  readonly stats = { brawls: 0, kos: 0, insults: 0, backups: 0, yields: 0 };
+  private cheerAt = 0;
   private nextRandom: number = BRAWL.every;
   private watchTick = 0;
   private readonly backupAt = new WeakMap<Character, number>();
@@ -43,6 +49,8 @@ export class Brawls {
     const combat = ctx.combat;
     combat.vendettaHostile = (a, b) => this.vendetta(a, b);
     combat.onPunch = (t, a) => this.punched(t, a);
+    combat.melee.foes = (a, b) => this.list.some((x) => (x.a === a && x.b === b) || (x.a === b && x.b === a));
+    combat.melee.onShow = (kind, by, target) => this.cheer(kind, by, target);
     const prev = combat.onDamage;
     combat.onDamage = (t, a, killed) => {
       prev(t, a, killed);
@@ -55,37 +63,109 @@ export class Brawls {
     return this.ctx.law.now;
   }
 
+  /** С кем дерётся; навалились несколько — ближайший, что на ногах (часть мира martial; без неё — первый). */
   opponentOf(c: Character): Character | null {
+    const melee = this.ctx.combat.melee;
+    let best: Character | null = null;
+    let bestD = Infinity;
     for (const b of this.list) {
-      if (b.a === c) return b.b;
-      if (b.b === c) return b.a;
+      const o = b.a === c ? b.b : b.b === c ? b.a : null;
+      if (!o) continue;
+      if (!melee.arts) return o;
+      const d = Math.hypot(o.x - c.x, o.y - c.y) + (melee.lying(o) ? 500 : 0);
+      if (d < bestD) {
+        bestD = d;
+        best = o;
+      }
     }
-    return null;
+    return best;
   }
 
   fighting(c: Character): boolean {
-    return this.opponentOf(c) !== null;
+    for (const b of this.list) if (b.a === c || b.b === c) return true;
+    return false;
   }
 
   /** Может ли драться: жив, на ногах, не сотрудник Протектората, не задержан; NPC — житель. */
   canBrawl(c: Character): boolean {
     if (!c.alive || !c.fit || FACTIONS[c.faction].authority || inCustody(c) || c.law.phase !== 'none') return false;
-    return c.isPlayer || c.brain instanceof CitizenBrain;
+    return c.isPlayer || c.brain instanceof CitizenBrain || c.brain?.brawler === true;
   }
 
-  /** Начать драку a против b (pile — b уже дерётся с другим: «навалились»). */
-  start(a: Character, b: Character, pile = false): boolean {
+  /** Разнять: драки, подходящие под which, кончаются сразу (бармен, вышибала). */
+  part(which: (b: Brawl) => boolean): void {
+    for (let i = this.list.length - 1; i >= 0; i--) {
+      const b = this.list[i];
+      if (!which(b)) continue;
+      this.list.splice(i, 1);
+      for (const c of [b.a, b.b]) if (!this.fighting(c) && c.brain instanceof CitizenBrain && !c.isPlayer) c.brain.endBrawl(false);
+    }
+  }
+
+  /** Начать драку a против b (pile — b уже дерётся с другим: «навалились»; silent — без строки в журнале). */
+  start(a: Character, b: Character, pile = false, silent = false): boolean {
     if (a === b || this.fighting(a) || (!pile && this.fighting(b)) || !this.canBrawl(a) || !this.canBrawl(b)) return false;
     const L = BRAWL.lines;
-    this.list.push({ a, b, until: this.now + this.ctx.rng.range(BRAWL.time[0], BRAWL.time[1]) });
+    const time = this.ctx.combat.melee.arts ? MARTIAL.brawl.time : BRAWL.time;
+    if (!this.fighting(b)) b.melee.downs = 0;
+    a.melee.downs = 0;
+    this.list.push({ a, b, until: this.now + this.ctx.rng.range(time[0], time[1]), downs: [0, b.melee.downs] });
     for (const c of [a, b]) if (!c.isPlayer && c.brain instanceof CitizenBrain) c.brain.startBrawl();
     if (!a.isPlayer) a.say(this.ctx.rng.pick(L.start), this.now, 2);
     this.stats.brawls++;
     const p = this.ctx.player;
-    if (p && (p === a || p === b || Math.hypot(p.x - a.x, p.y - a.y) < 600)) {
-      this.ctx.bus.emit('log', { text: `Драка: ${a.isPlayer ? 'вы' : a.name} и ${b.isPlayer ? 'вы' : b.name}.`, kind: 'world' });
+    if (!silent && p && (p === a || p === b || Math.hypot(p.x - a.x, p.y - a.y) < 600)) {
+      // Кто против вас — по стойке видно, а о Смертоносном и так все знают.
+      const foe = this.ctx.combat.melee.arts ? (a.isPlayer ? b : b.isPlayer ? a : null) : null;
+      const deadly = !!foe && fightRank(foe) === LETHAL;
+      this.ctx.bus.emit('log', { text: `Драка: ${a.isPlayer ? 'вы' : a.name} и ${b.isPlayer ? 'вы' : b.name}${foe ? ` (${fightText(foe)})` : ''}.${deadly ? ' Говорят, с ним лучше не связываться.' : ''}`, kind: 'world' });
     }
     return true;
+  }
+
+  /** Зрелищный приём: кто глазеет — ахает и вскидывает руки (часть мира martial). */
+  private cheer(kind: ShowKind, by: Character, target: Character): void {
+    const C = MARTIAL.crowd;
+    const { ctx } = this;
+    if ((this.now < this.cheerAt && kind !== 'kill') || (!this.fighting(by) && !this.fighting(target))) return;
+    this.cheerAt = this.now + C.every;
+    const lines = MARTIAL.lines[kind];
+    for (const o of ctx.entities.near(target.x, target.y, BRAWL.watch, near)) {
+      if (o === by || o === target || o.isPlayer || !(o.brain instanceof CitizenBrain) || !o.brain.watching || this.fighting(o)) continue;
+      if (kind === 'kill') {
+        if (ctx.rng.chance(0.6)) o.say(ctx.rng.pick(lines), this.now, 2.2);
+        continue;
+      }
+      if (!ctx.rng.chance(kind === 'ko' ? C.cheer * 1.6 : kind === 'dodge' ? C.cheer * 0.5 : C.cheer)) continue;
+      o.cheerUntil = ctx.combat.now + C.hands * ctx.rng.range(0.7, 1.4);
+      if (ctx.rng.chance(0.45)) o.say(ctx.rng.pick(lines), this.now, 1.6);
+    }
+  }
+
+  /** Поднялся избитый — не хватит ли с него? Сдался — убегает, победитель доволен. */
+  private yields(b: Brawl): boolean {
+    const Y = MARTIAL.brawl;
+    const { combat, rng, bus } = this.ctx;
+    for (let i = 0; i < 2; i++) {
+      const c = i ? b.b : b.a;
+      if (c.melee.downs <= b.downs[i] || combat.melee.lying(c)) continue;
+      b.downs[i] = c.melee.downs;
+      if (c.isPlayer || c.gang >= 0 || !(c.brain instanceof CitizenBrain) || c.health > c.maxHealth * Y.hp || !rng.chance(Y.yield)) continue;
+      const w = i ? b.a : b.b;
+      this.stats.yields++;
+      c.brain.fleeFrom(w);
+      c.say(rng.pick(MARTIAL.lines.yield), this.now, 2.5);
+      this.triumph(w);
+      if (w.isPlayer) bus.emit('log', { text: `${c.name} больше не хочет драться.`, kind: 'world' });
+      return true;
+    }
+    return false;
+  }
+
+  private triumph(w: Character): void {
+    if (w.isPlayer || !w.fit || !this.ctx.combat.melee.arts) return;
+    w.cheerUntil = this.ctx.combat.now + 1.6;
+    w.say(this.ctx.rng.pick(MARTIAL.lines.win), this.now, 2.2);
   }
 
   /** Вражда банды с обидчиком (для CombatSystem.isHostile). */
@@ -108,6 +188,8 @@ export class Brawls {
         t.brain.fleeFrom(a);
       }
     }
+    // Наёмник, грабитель, должник (временный мозг) — всегда отвечает.
+    else if (!t.isPlayer && t.brain?.brawler && !this.fighting(t) && this.canBrawl(a)) this.start(t, a, true, true);
     if (t.gang >= 0) this.backup(t, a, true);
   }
 
@@ -146,6 +228,13 @@ export class Brawls {
     this.stats.backups++;
     if (attacker.isPlayer) this.ctx.bus.emit('log', { text: `«${g.def.name}» впрягаются за своего!`, kind: 'law' });
     else if (victim.isPlayer) this.ctx.bus.emit('log', { text: `Братва «${g.def.name}» впрягается за вас.`, kind: 'world' });
+  }
+
+  /** Вражда банды с человеком на time с (разбор со стукачом — systems/Informants). */
+  feud(gang: number, foe: Character, time: number): void {
+    const v = this.vendettas.find((x) => x.gang === gang && x.foe === foe);
+    if (v) v.until = Math.max(v.until, this.now + time);
+    else this.vendettas.push({ gang, foe, until: this.now + time });
   }
 
   private addVendetta(gang: number, foe: Character): void {
@@ -215,13 +304,15 @@ export class Brawls {
     for (let i = this.list.length - 1; i >= 0; i--) {
       const b = this.list[i];
       const ko = ctx.combat.knockedOut(b.a) ? b.a : ctx.combat.knockedOut(b.b) ? b.b : null;
+      const arts = ctx.combat.melee.arts;
       const over =
-        ko || now > b.until || !this.canBrawl(b.a) || !this.canBrawl(b.b) || Math.hypot(b.a.x - b.b.x, b.a.y - b.b.y) > BRAWL.lose;
+        ko || (arts && this.yields(b)) || now > b.until || !this.canBrawl(b.a) || !this.canBrawl(b.b) || Math.hypot(b.a.x - b.b.x, b.a.y - b.b.y) > BRAWL.lose;
       if (!over) continue;
       this.list.splice(i, 1);
       if (ko) {
         this.stats.kos++;
         ko.say(ctx.rng.pick(BRAWL.lines.ko), now, 2.5);
+        this.triumph(ko === b.a ? b.b : b.a);
         if (ko.isPlayer) ctx.bus.emit('log', { text: 'Вас отправили в нокаут.', kind: 'world' });
       }
       for (const c of [b.a, b.b]) if (!this.fighting(c) && c.brain instanceof CitizenBrain && !c.isPlayer) c.brain.endBrawl(c === ko);

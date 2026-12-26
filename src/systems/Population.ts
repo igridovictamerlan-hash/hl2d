@@ -1,3 +1,4 @@
+import { LOYALTY } from '../config/loyalty';
 import type { Poi } from '../world/GameMap';
 import { ARSENAL } from '../config/arsenal';
 import { PRISON } from '../config/prison';
@@ -15,6 +16,7 @@ import { KITS, ITEMS, type WeaponId } from '../config/items';
 import { cpUnit, CP_UNIT, rebelUnitOf, type CpUnitId } from '../config/factions';
 import { PROFESSIONS, type ProfessionId } from '../config/professions';
 import { ROSTER } from '../config/roster';
+import { FIRETEAMS } from '../config/fireteams';
 import { ECONOMY } from '../config/economy';
 import { HOUSING } from '../config/housing';
 import { HOODS } from '../config/crowd';
@@ -106,7 +108,7 @@ export function spawnPopulation(ctx: AiContext, citizens: number, scale = 1): vo
   const P = AI.population;
   // Сколько при множителе: при 1 — ровно как в конфиге; было хоть одно — останется хоть одно.
   const sc = (n: number): number => (scale === 1 ? n : n > 0 ? Math.max(1, Math.round(n * scale)) : 0);
-  const civAvoid = zoneIds(ctx, ['nexus', 'cells', 'restricted', 'ges', 'checkpoint', 'outlands', 'wasteland', 'rebel_camp', 'arsenal', 'prison', 'academy', 'hospital']);
+  const civAvoid = zoneIds(ctx, ['nexus', 'cells', 'restricted', 'ges', 'checkpoint', 'outlands', 'wasteland', 'rebel_camp', 'arsenal', 'prison', 'academy', 'hospital', 'entry']);
   const plaza = poiWorld(ctx, 'plaza_center') ?? { x: ctx.map.worldWidth / 2, y: ctx.map.worldHeight / 2 };
   const anywhere = { x: ctx.map.worldWidth / 2, y: ctx.map.worldHeight / 2 };
   // Силовой блок — постоянный состав: не нашлось места у точки — появляется там же, где при возрождении.
@@ -134,7 +136,11 @@ export function spawnPopulation(ctx: AiContext, citizens: number, scale = 1): vo
       ctx.law.declare(c, 'fugitive');
     }
     // Часть обычных граждан — лоялисты (ходят в канцелярию Управы на бумажную работу).
-    if (prof === 'citizen' && ctx.rng.chance(P.loyalistShare)) c.loyalty = Math.round(ctx.rng.range(P.loyalistLoyalty[0], P.loyalistLoyalty[1]));
+    if (prof === 'citizen' && ctx.rng.chance(P.loyalistShare)) {
+      c.loyalty = Math.round(ctx.rng.range(P.loyalistLoyalty[0], P.loyalistLoyalty[1]));
+      // Лоялист не в розыске (случайный розыск при создании — factory — ему не к лицу).
+      if (c.law.wanted && c.loyalty >= LOYALTY.uniform.min) ctx.law.pardon(c);
+    }
     if (c.role) c.role.loyalty = c.loyalty;
     if (prof !== 'fugitive') residents.push(c);
   }
@@ -170,8 +176,17 @@ export function spawnPopulation(ctx: AiContext, citizens: number, scale = 1): vo
       if (c) shops.cook = c;
     }
   }
+  // Бар «Перекат»: бармен, официант, вышибала, музыкант.
+  const bar = ctx.tavern;
+  if (bar?.present && bar.enabled) {
+    for (const prof of ['barman', 'bar_waiter', 'bouncer', 'musician'] as const) {
+      const at = bar.spots[prof === 'bar_waiter' ? 'waiter' : prof] ?? bar.spots.outside!;
+      const c = put({ kind: 'citizen', faction: 'citizen', profession: prof, division: null, rank: 0, kit: 'citizen' }, at);
+      if (c?.law.wanted) ctx.law.pardon(c);
+    }
+  }
   // Жители — семьями: фамилия, цвет повязки, дом (Арбат, общежитие или особняк). Рабочие ТС — на работе.
-  ctx.families?.assign(residents);
+  ctx.families?.assign(ctx.households?.enabled ? ctx.households.familyPool(residents) : residents);
   for (let k = 0; k < sc(P.vorts); k++) {
     put({ kind: 'vort', faction: 'vort', profession: 'vort_slave', division: null, rank: 0, kit: 'vort' }, freeSpot(ctx, anywhere, 10, 110, civAvoid));
   }
@@ -186,15 +201,21 @@ export function spawnPopulation(ctx: AiContext, citizens: number, scale = 1): vo
     const rank = CP_UNIT[unit];
     return { kind, faction: 'cp', profession: null, division: cpUnit(rank).group, rank, kit: cpUnit(rank).kit, ...extra };
   };
-  const cityAvoid = zoneIds(ctx, ['nexus', 'cells', 'checkpoint', 'outlands', 'wasteland', 'rebel_camp', 'restricted', 'ges', 'arsenal', 'prison', 'academy', 'hospital']);
-  const patrolAvoid = zoneIds(ctx, ['checkpoint', 'outlands', 'wasteland', 'rebel_camp']);
+  const cityAvoid = zoneIds(ctx, ['nexus', 'cells', 'checkpoint', 'outlands', 'wasteland', 'rebel_camp', 'restricted', 'ges', 'arsenal', 'prison', 'academy', 'hospital', 'entry']);
+  const patrolAvoid = zoneIds(ctx, ['checkpoint', 'outlands', 'wasteland', 'rebel_camp', 'entry']);
   // RCT.PCU на постах: у ворот Управы (лицом наружу) и в людных местах — площадь и улицы.
   const inside = zoneIds(ctx, ['nexus', 'cells']);
   // Нет места у самой точки — чуть дальше, в крайнем случае у площади: состав постов всегда полный.
   const postSpot = (p: { x: number; y: number }, r0: number, r1: number, avoid: ReadonlySet<number>) =>
     freeSpot(ctx, p, r0, r1, avoid, 28) ?? freeSpot(ctx, p, r0, r1 * 3, avoid, 20) ?? freeSpot(ctx, plaza, 2, 30, cityAvoid, 16);
   // RCT у ворот Управы — вахтёры (пропускной режим: внутрь — по пропуску).
-  for (let k = 0; k < C.nexusPosts; k++) {
+  // Участок просторного города — свои посты (config/precinct.ts): гнёзда, досмотр, двери, турникет, стойка, патруль.
+  const post = ctx.precinct?.present ? ctx.precinct.posts : [];
+  for (const p of post) {
+    const at = { x: p.x, y: p.y };
+    put(cpSpec('post', p.unit, { post: at, facing: p.facing, access: 'nexus', precinct: p.id, border: p.id === 'check' || undefined }), freeSpot(ctx, at, 0, 1, none, 12) ?? at);
+  }
+  for (let k = 0; k < (post.length ? 0 : C.nexusPosts); k++) {
     const at = postSpot(nexus, 2, 4, inside);
     if (at) put(cpSpec('post', 'rct', { post: at, facing: Math.atan2(at.y - nexus.y, at.x - nexus.x), access: 'nexus' }), at);
   }
@@ -246,7 +267,7 @@ export function spawnPopulation(ctx: AiContext, citizens: number, scale = 1): vo
   // Командование в Управе: офицеры на плацу, инспекторы у канцелярии, охрана и глава — у кабинета.
   const yard = poiWorld(ctx, 'nexus_yard') ?? nexus;
   const office = poiWorld(ctx, 'nexus_desk') ?? nexus;
-  const desk = poiWorld(ctx, 'clerk_desk') ?? office;
+  const desk = poiWorld(ctx, 'clerk_desk') ?? ctx.precinct?.desks[0] ?? office;
   // Комендант — первым, за своим столом (охрана и глава встают рядом).
   if (P.admin > 0) {
     const desk = poiWorld(ctx, 'nexus_desk');
@@ -290,6 +311,11 @@ export function spawnPopulation(ctx: AiContext, citizens: number, scale = 1): vo
       const facing = Math.atan2(f.exit.y - post.y, f.exit.x - post.x);
       put(cpSpec('guard', 'su3', { front: f.index, post, facing }), freeSpot(ctx, post, 0, 0, none, 20));
     });
+    // Гарнизон сверх постов — у блоков и стен обоих дворов (WAR.battle.garrison).
+    for (const post of ctx.war.garrisonSpots(f)) {
+      const facing = Math.atan2(f.exit.y - post.y, f.exit.x - post.x);
+      put(cpSpec('guard', 'su3', { front: f.index, post, facing }), freeSpot(ctx, post, 0, 0, none, 20));
+    }
     // Проходная со стороны города: RCT.PCU на постах лицом к КПП — проверяют входящих.
     for (const post of f.gatePosts) {
       const facing = Math.atan2(f.innerGate.y - post.y, f.innerGate.x - post.x);
@@ -365,6 +391,18 @@ export function spawnPopulation(ctx: AiContext, citizens: number, scale = 1): vo
       }
     }
   }
+  // Въездной КПП: свой гарнизон (config/entry.ts) — после остальных: заселение города от него не меняется.
+  for (const p of ctx.entry?.posts ?? []) {
+    const at = { x: p.x, y: p.y };
+    put(cpSpec('post', p.unit, { post: at, facing: p.facing, access: 'entry', entry: p.id, border: p.id === 'check' || undefined }), at);
+  }
+  // Пополнение армии — в лагерь, последними (ROSTER.armyExtra): заселение города от него не меняется.
+  if (camp) {
+    const outsideCamp = new Set(ctx.map.zones.filter((z) => z.kind !== 'rebel_camp').map((z) => z.id));
+    for (const [prof, n] of ctx.fireteams?.enabled ? [...ROSTER.armyExtra, ...FIRETEAMS.army.extra] : ROSTER.armyExtra) {
+      for (let k = 0; k < n; k++) put(armySpec(prof, armyKit(prof), rebelUnitOf(prof)?.rank ?? 0), freeSpot(ctx, camp, 0, 9, outsideCamp, 20));
+    }
+  }
 }
 
 /**
@@ -396,6 +434,11 @@ export function workplaceOf(ctx: AiContext, c: Character): { x: number; y: numbe
   switch (c.profession) {
     case 'vendor':
       return ctx.shops?.shops.find((s) => s.vendor === c)?.front ?? null;
+    case 'barman':
+    case 'bar_waiter':
+    case 'bouncer':
+    case 'musician':
+      return ctx.tavern?.spots.outside ?? null;
     case 'canteen_cook':
       return ctx.shops?.cookSpot ?? null;
     case 'loader':
@@ -427,9 +470,19 @@ export function needsHome(c: Character): boolean {
 export function settleAll(ctx: AiContext): void {
   const H = ctx.housing;
   if (!H) return;
-  for (const c of ctx.entities.list) if (needsHome(c) && c.home < 0) H.house(c, workplaceOf(ctx, c));
+  // Домохозяйства (systems/Households): кто-то живёт на улице, у остальных дома — деньги и вещи по достатку.
+  const hh = ctx.households?.enabled ? ctx.households : null;
+  const street = hh?.pickHomeless();
+  for (const c of ctx.entities.list) if (needsHome(c) && c.home < 0 && !street?.has(c)) H.house(c, workplaceOf(ctx, c));
+  hh?.stockAll();
+  if (hh && street) {
+    for (const c of street) {
+      const n = hh.nookOf(c);
+      if (n) [c.x, c.y] = [c.prevX, c.prevY] = [n.x, n.y];
+    }
+  }
   // Куда горожанину не встать на старте (как в CitizenBrain): режимные объекты, фронт, пустошь.
-  const closed = ctx.hoods?.enabled ? zoneIds(ctx, ['nexus', 'cells', 'restricted', 'ges', 'checkpoint', 'outlands', 'wasteland', 'rebel_camp', 'arsenal', 'prison', 'academy']) : null;
+  const closed = ctx.hoods?.enabled ? zoneIds(ctx, ['nexus', 'cells', 'restricted', 'ges', 'checkpoint', 'outlands', 'wasteland', 'rebel_camp', 'arsenal', 'prison', 'academy', 'entry']) : null;
   for (const c of ctx.entities.list) {
     if (c.isPlayer || c.faction !== 'citizen' || c.profession !== 'citizen' || c.home < 0) continue;
     const d = H.of(c)!;
@@ -465,7 +518,7 @@ export function roleSpawn(ctx: AiContext, faction: FactionId, profession: Profes
     spot = freeSpot(ctx, poiWorld(ctx, 'rebel_camp')!, 0, 6, none, 30);
   } else if (faction === 'rebel') {
     // Подальше от Управы, в жилых кварталах.
-    const avoid = zoneIds(ctx, ['nexus', 'cells', 'restricted', 'ges', 'checkpoint', 'outlands', 'plaza', 'avenue', 'wasteland', 'rebel_camp', 'arsenal', 'prison', 'academy']);
+    const avoid = zoneIds(ctx, ['nexus', 'cells', 'restricted', 'ges', 'checkpoint', 'outlands', 'plaza', 'avenue', 'wasteland', 'rebel_camp', 'arsenal', 'prison', 'academy', 'entry']);
     const nexus = poiWorld(ctx, 'nexus_gate') ?? plaza;
     for (let k = 0; k < 20 && !spot; k++) {
       const s = freeSpot(ctx, { x: ctx.map.worldWidth / 2, y: ctx.map.worldHeight / 2 }, 20, 110, avoid);

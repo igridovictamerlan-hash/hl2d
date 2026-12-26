@@ -4,7 +4,7 @@ import { bark } from '../../systems/Barks';
 import type { AiContext } from '../AiContext';
 import type { Character } from '../../entities/Character';
 import { Mover } from '../Mover';
-import { Gunner } from '../Gunner';
+import { Gunner, friendInLineAt } from '../Gunner';
 import { faceMovement, faceTowards } from '../facing';
 import { randomAnchorAround, randomAnchorInZone, zoneIds } from '../destinations';
 import { canSeeCircle } from '../../world/visibility';
@@ -19,9 +19,11 @@ import { FireDiscipline } from '../FireDiscipline';
 import type { Vec2 } from '../../core/math';
 import type { Front } from '../../systems/WarSystem';
 import { Tactician, followColumn, watchSector } from '../Tactics';
+import { followSpot } from '../following';
 import { TACTICS, SUPPRESS } from '../../config/tactics';
 import { PRISON } from '../../config/prison';
 import type { Cell } from '../../systems/LawSystem';
+import type { AssaultSlot } from '../../systems/StreetAssault';
 
 const DEG = Math.PI / 180;
 const nearRebels: Character[] = [];
@@ -244,7 +246,7 @@ export class RebelBrain implements Brain {
 
   /** Из лагеря — на линию фронта: огневая позиция pos на фронте front (WAR.line). */
   joinLine(front: number, pos: LinePos, now: number): void {
-    if (this.mode !== 'camp' && this.mode !== 'bunker') return;
+    if (this.mode !== 'camp' && this.mode !== 'bunker' && this.mode !== 'gather') return;
     if (this.mode === 'camp') this.outSince = this.ctx.war.command.now;
     this.ctx.war.dugouts.releaseBunk(this.self);
     this.front = front;
@@ -294,7 +296,8 @@ export class RebelBrain implements Brain {
   /** В блиндаж фронта front с задачей task (из лагеря в резерв линии, с линии за патронами или отдыхать). */
   toBunker(task: BunkerTask, front: number = this.front): void {
     if (this.mode === 'camp') this.outSince = this.ctx.war.command.now;
-    else if (this.mode !== 'line' && this.mode !== 'bunker') return;
+    else if (this.mode !== 'line' && this.mode !== 'bunker' && this.mode !== 'capture') return;
+    this.team = -1;
     this.front = front;
     this.mode = 'bunker';
     this.bunkerTask = task;
@@ -333,12 +336,38 @@ export class RebelBrain implements Brain {
 
   orderAssault(): void {
     if (this.mode === 'hold' || this.mode === 'capture') {
+      this.exitAt = null;
       this.mode = 'assault';
       this.goal = -1;
       return;
     }
     if (this.mode === 'gather') this.mode = 'raid';
     if (this.mode === 'raid') this.assaultAt = 0;
+  }
+
+  /** Наступление кончилось: со двора — сперва на сбор, вне огня, а стихнет — в лагерь (не толпой через простреливаемый двор). */
+  private leaving = false;
+  pullBack(): void {
+    if (this.mode === 'capture' || this.mode === 'assault') {
+      this.team = -1;
+      this.mode = 'gather';
+      this.goal = -1;
+      this.assaultAt = Infinity;
+      this.leaving = true;
+    } else if (this.mode === 'gather' || this.mode === 'raid') this.withdraw();
+  }
+
+  /** Залёг у своего укрытия во дворе: бой оттуда, пока не пора вперёд. */
+  private dug = false;
+  /** Свой выход в город (бой за проходную, WarSystem.updateGate). */
+  private exitAt: Vec2 | null = null;
+
+  /** Оба двора наши — со сбора прямо в проходную, пробиваться в город. */
+  pushOut(): void {
+    if (this.mode !== 'gather' && this.mode !== 'raid') return;
+    this.mode = 'assault';
+    this.goal = -1;
+    this.exitAt = null;
   }
 
   /** Собираться на точке сбора до начала капта. */
@@ -356,7 +385,8 @@ export class RebelBrain implements Brain {
     this.routeFor = -1;
     this.team = -1;
     this.advance = this.ctx.rng.range(0, WAR.capture.advanceStep);
-    this.coverLeft = this.ctx.rng.range(WAR.capture.coverWait[0], WAR.capture.coverWait[1]);
+    this.coverLeft = this.ctx.rng.range(WAR.battle.coverWait[0], WAR.battle.coverWait[1]);
+    this.dug = false;
     this.shooting = false;
     this.phaseLeft = 0;
   }
@@ -427,6 +457,15 @@ export class RebelBrain implements Brain {
     this.holdPost = post;
     this.holdFace = face;
     this.goal = -1;
+  }
+
+  /** Сломлен — назад на точку сбора (там придёт в себя и снова пойдёт в капт). */
+  private fallBack(): void {
+    this.team = -1;
+    this.mode = 'gather';
+    this.goal = -1;
+    this.assaultAt = Infinity;
+    this.tactics.reset(this.self);
   }
 
   /** Капт отбит / КПП отбит — назад на точку сбора, ждать подхода своих. */
@@ -521,10 +560,14 @@ export class RebelBrain implements Brain {
   /** Выход в город: дошёл до сбора волны во внутреннем дворе и ждёт; точка сбора выбрана. */
   staged = false;
   private stageSpot = false;
+  /** Свой выход в город уже выбран (WarSystem.pickCityExit). */
+  private exitPicked = false;
 
   /** Штурм Управы (выход в город при всех точках D). */
   storm(): void {
     this.mode = 'storm';
+    this.exitPicked = false;
+    this.streetFace = null;
     this.staged = false;
     this.stageSpot = false;
     this.goal = -1;
@@ -591,9 +634,17 @@ export class RebelBrain implements Brain {
   /** Очередь по видимому посту, где стоит часовой (за укрытием — не видно, но известно). */
   private suppress(f: NonNullable<AiContext['war']['fronts'][number]>, dt: number): void {
     const { ctx, self } = this;
+    if (ctx.combat.mercy && self.profession === 'rebel_medic') return;
     this.suppressIn -= dt;
     if (this.suppressIn > 0) {
       if (this.suppressLeft > 0 && this.suppressAt && ctx.combat.canFire(self)) {
+        const w = ctx.combat.weaponOf(self);
+        // Свой встал на линию огня — очередь прервана (сквозь своих по посту не бьют).
+        if (!w || friendInLineAt(self, this.suppressAt.x, this.suppressAt.y, ctx, w)) {
+          this.suppressLeft = 0;
+          return;
+        }
+        this.gunner.clearLine(self, this.suppressAt, ctx, true);
         ctx.combat.fire(self, this.suppressAt.x + ctx.rng.range(-10, 10), this.suppressAt.y + ctx.rng.range(-10, 10));
         this.suppressLeft--;
       }
@@ -664,6 +715,10 @@ export class RebelBrain implements Brain {
       faceTowards(self, at.x, at.y, 1);
       if (now - this.peekStart >= H.aim && ctx.combat.canFire(self)) {
         const w = ctx.combat.weaponOf(self);
+        if (w && friendInLineAt(self, at.x, at.y, ctx, w)) {
+          this.harassLeft = 0;
+          return;
+        }
         const dx = at.x - self.x;
         const dy = at.y - self.y;
         const err = (ctx.rng.next() + ctx.rng.next() - 1) * (w ? ctx.combat.spreadOf(self, w) : 0) * H.spreadMul * DEG;
@@ -768,6 +823,57 @@ export class RebelBrain implements Brain {
     this.openStreets ??= zoneIds(ctx, ['avenue', 'plaza']);
     this.mover.avoidZones = far ? this.openStreets : undefined;
     this.mover.avoidCost = WAR.nexus.alleyCost;
+  }
+
+  /** Уличный штурм: куда смотрит на своём месте (следующий рубеж); null — не в уличном штурме. */
+  private streetFace: Vec2 | null = null;
+
+  /**
+   * Уличный штурм (WAR.assault): своё место за углом у рубежа. Держащий рубеж — бой из-за угла у места (поводок
+   * поста), в тишине смотрит на следующий рубеж; подтягивается к нему под огнём — встаёт на очередь. Идущий перекатом —
+   * бегом к своему углу, без остановок: его прикрывают держащие; у места — бой из-за угла.
+   */
+  private streetStep(self: Character, ctx: AiContext, dt: number, fighting: boolean, s: AssaultSlot): void {
+    const A = WAR.assault;
+    const C = WAR.capture;
+    this.streetFace = s.face;
+    const d = Math.hypot(s.spot.x - self.x, s.spot.y - self.y);
+    const engaged = fighting && !!this.gunner.target;
+    // Тихая улица: звено идёт к рубежу колонной (systems/Fireteams); контакт — из укрытия рядом, пока звено расходится по углам.
+    if (ctx.fireteams.of(self)) {
+      this.goal = -1;
+      this.shooting = false;
+      if (engaged && this.tactics.fight(self, ctx, this.gunner, this.mover, dt, self, TACTICS.leash)) return;
+      if (ctx.fireteams.walk(self, this.mover, dt)) return;
+    }
+    if (engaged && (!s.bounding || d <= A.reach) && d <= A.leash && this.tactics.fight(self, ctx, this.gunner, this.mover, dt, s.spot, TACTICS.postLeash)) {
+      this.goal = -1;
+      return;
+    }
+    if (d <= A.atSpot) {
+      this.mover.stop();
+      this.shooting = false;
+      return;
+    }
+    this.phaseLeft -= dt;
+    if (engaged && !s.bounding) {
+      if (this.phaseLeft <= 0) {
+        this.shooting = !this.shooting;
+        this.phaseLeft = this.shooting ? ctx.rng.range(C.shootStop[0], C.shootStop[1]) : ctx.rng.range(C.dash[0], C.dash[1]);
+      }
+    } else this.shooting = false;
+    if (this.shooting) {
+      this.mover.stop();
+      return;
+    }
+    const a = ctx.nav.nearestWalkable(s.spot.x, s.spot.y, 3);
+    const st = this.mover.status;
+    if (a >= 0 && (this.goal !== a || st === 'idle' || (st === 'arrived' && d > A.reach) || (st === 'failed' && this.repath <= 0))) {
+      this.repath = 1;
+      this.approach(s.spot);
+      this.go(a);
+    }
+    this.mover.speed = CHARACTER.runSpeed * (s.bounding ? A.dash : 0.75);
   }
 
   /** Выручка своих: какую камеру тюрьмы вскрывает и сколько уже возится с дверью. */
@@ -945,6 +1051,16 @@ export class RebelBrain implements Brain {
       this.mode = 'retreat';
       this.goal = -1;
     }
+    // Ранен на приступе — не дерётся до смерти: стихло у него — в блиндаж (нет — в лагерь), на его место встанет другой.
+    if (this.mode === 'capture' && self.health < self.maxHealth * COMBAT.woundedFraction && ctx.combat.now - self.lastHurt > WAR.line.hurtCalm / 2) this.leaveLine('hurt');
+    // Сломлен (ИИ отряда, systems/Morale.ts) — атака у него захлебнулась: с подхода, штурма и капта — назад на точку сбора
+    // (вне видимости постов; там приходит в себя и снова идёт в капт — gather), а не в лагерь через всю пустошь; с линии —
+    // в блиндаж (нет — в лагерь). Держащий взятый пост, в блиндаже, подносчик и в городе — бой из укрытий (Tactician: на
+    // посту вжимается, иначе бежит).
+    if (self.moraleState === 2 && ctx.morale.enabled) {
+      if (this.mode === 'line') this.leaveLine('hurt');
+      else if (this.mode === 'raid' || this.mode === 'capture' || (this.mode === 'assault' && !ctx.war.cityPush)) this.fallBack();
+    }
     if (this.mode === 'raid' && ctx.combat.now >= this.assaultAt) {
       this.mode = 'assault';
       this.goal = -1;
@@ -961,7 +1077,8 @@ export class RebelBrain implements Brain {
       return;
     }
     // Свой тяжелораненый рядом — оттащить из-под огня и поднять.
-    if (this.mode !== 'retreat' && this.mode !== 'infiltrate' && this.tactics.rescue(self, ctx, this.gunner, this.mover, dt)) {
+    // В городе на штурме — и под огнём (DOWNED.fire): прижатый тоже идёт, дым, за угол, прикрытие.
+    if (this.mode !== 'retreat' && this.mode !== 'infiltrate' && (this.tactics.rescue(self, ctx, this.gunner, this.mover, dt, Infinity, null, this.mode === 'storm' || this.mode === 'capture' || this.mode === 'assault' || this.mode === 'hold') || (this.mode !== 'camp' && ctx.scavenge.step(self, this.gunner, this.mover, dt)))) {
       this.mover.update(self, ctx, dt);
       if (!this.gunner.look(self, ctx, dt)) faceMovement(self, ctx, dt);
       return;
@@ -978,25 +1095,20 @@ export class RebelBrain implements Brain {
     this.rallied = false;
     if (lead && leadBrain && (this.mode === 'gather' || this.mode === 'raid' || this.mode === 'capture')) {
       // Клич NPC-главы: все звенья разом вперёд до рубежа главы — но каждое своей полосой, не кучей.
-      if (this.mode !== 'capture') this.orderCapture();
-      this.rallied = true;
+      if (this.mode !== 'capture' && f && ctx.war.takePlace(f)) this.orderCapture();
+      this.rallied = this.mode === 'capture';
       if (leadBrain.progress > this.advance) {
         this.advance = leadBrain.progress;
         this.goal = -1;
       }
-    } else if (lead && (this.mode === 'gather' || this.mode === 'raid' || this.mode === 'capture')) {
+    } else if (lead?.isPlayer && (this.mode === 'gather' || this.mode === 'raid' || this.mode === 'capture')) {
       // За игроком-главой — врассыпную вокруг него.
       if (this.mode !== 'capture') this.orderCapture();
       this.following = true;
-      const st = this.mover.status;
-      if (this.repath <= 0 || st === 'idle' || st === 'failed' || st === 'arrived') {
-        this.repath = 0.5;
-        // Врассыпную вокруг главы, а не кучей.
-        const ang = (self.id * 2.39996) % (Math.PI * 2);
-        const r = COMMAND.rally.spread[0] + (self.id % 4) * COMMAND.rally.spread[1];
-        this.go(ctx.nav.nearestWalkable(lead.x + Math.cos(ang) * r, lead.y + Math.sin(ang) * r, 3));
-      }
-      this.mover.speed = CHARACTER.runSpeed * 0.8 * COMMAND.rally.speedMul;
+      // Врассыпную вокруг главы, а не кучей.
+      const ang = (self.id * 2.39996) % (Math.PI * 2);
+      const r = COMMAND.rally.spread[0] + (self.id % 4) * COMMAND.rally.spread[1];
+      followSpot(self, ctx, this.mover, lead, lead.x + Math.cos(ang) * r, lead.y + Math.sin(ang) * r, dt, this.column, CHARACTER.runSpeed * 0.8 * COMMAND.rally.speedMul);
       this.mover.update(self, ctx, dt);
       if (!this.gunner.look(self, ctx, dt)) faceMovement(self, ctx, dt);
       return;
@@ -1052,6 +1164,21 @@ export class RebelBrain implements Brain {
           }
           if (fighting && this.gunner.target) this.mover.stop();
           break;
+        }
+        // Капт уже идёт: подошедший из лагеря, пришедший в себя после отхода — в капт (звено даст RebelCommand.formTeams),
+        // а не ждать на сборе конца капта. Раненый и не пришедший в себя ждут.
+        const cap = f.capture;
+        if (cap && cap.attackers < WAR.battle.front && self.moraleState === 0 && self.health >= self.maxHealth * COMBAT.woundedFraction && ctx.combat.maxRange(self) > 0 && ctx.war.frontAt(self.x, self.y) === f) {
+          if (ctx.war.takePlace(f)) this.orderCapture(cap.point > 0);
+          break;
+        }
+        if (this.leaving) {
+          if (ctx.war.command.offensive) this.leaving = false;
+          else if (this.mover.status === 'arrived' && ctx.combat.now - self.lastHurt > WAR.line.hurtCalm) {
+            this.leaving = false;
+            this.withdraw();
+            break;
+          }
         }
         if (!covered && (this.goal < 0 || this.mover.status === 'failed')) this.go(this.pickGather(f));
         // Заметили — отстреливается из укрытия рядом, но вперёд не лезет.
@@ -1130,6 +1257,22 @@ export class RebelBrain implements Brain {
         break;
       case 'assault': {
         if (!f) break;
+        // Оба двора наши, а в город ещё не пробились: каждый — через свой выход, а за ним — бой из укрытий, пока не подтянутся остальные.
+        if (!ctx.war.cityPush && ctx.war.atGate(f)) {
+          const e = (this.exitAt ??= ctx.war.pickCityExit(f) ?? f.apron);
+          const d = Math.hypot(e.x - self.x, e.y - self.y);
+          if (fighting && this.gunner.target && d < TACTICS.leash * 1.5 && this.tactics.fight(self, ctx, this.gunner, this.mover, dt, e, TACTICS.leash)) {
+            this.goal = -1;
+            break;
+          }
+          this.mover.speed = CHARACTER.runSpeed * 0.85;
+          if (d < 28) this.mover.stop();
+          else if (this.goal < 0 || this.mover.status === 'failed' || this.mover.status === 'idle' || this.mover.status === 'arrived') {
+            this.mover.avoidZones = undefined;
+            this.go(ctx.nav.nearestWalkable(e.x, e.y, 4));
+          }
+          break;
+        }
         // Все точки D наши — сначала сбор волны во внутреннем дворе (он наш), потом все разом на Управу.
         if (ctx.war.cityPush && !ctx.war.nexus.wave) {
           const yard = f.points[f.points.length - 1]?.floor ?? [];
@@ -1148,6 +1291,7 @@ export class RebelBrain implements Brain {
               }
             }
             this.stageSpot = true;
+            this.exitPicked = false;
             this.go(best);
           }
           if (this.mover.status === 'arrived' || (this.stageSpot && this.goal >= 0 && Math.hypot(ctx.nav.worldX(this.goal) - self.x, ctx.nav.worldY(this.goal) - self.y) < 20)) {
@@ -1162,8 +1306,14 @@ export class RebelBrain implements Brain {
         const stalled = this.goal < 0 || this.mover.status === 'failed' || this.mover.status === 'arrived' || (this.mover.status === 'idle' && !(fighting && this.gunner.target));
         if (ctx.war.cityPush && (this.stageSpot || stalled)) {
           this.stageSpot = false;
+          const exit = this.exitPicked ? null : ctx.war.pickCityExit(f);
+          this.exitPicked = true;
           // Цель волны — Управа или (своих в тюрьме много) тюрьма.
-          if (ctx.prison?.rescue && ctx.prison.center) {
+          if (exit) {
+            // Сперва наружу через свой выход; за ним — уличный штурм.
+            this.mover.avoidZones = undefined;
+            this.go(ctx.nav.nearestWalkable(exit.x, exit.y, 4));
+          } else if (ctx.prison?.rescue && ctx.prison.center) {
             this.approach(ctx.prison.center);
             this.go(ctx.nav.nearestWalkable(ctx.prison.center.x, ctx.prison.center.y, 6));
           } else {
@@ -1261,16 +1411,26 @@ export class RebelBrain implements Brain {
           // Точка маршрута пройдена — дальше без остановки.
           this.route.shift();
           this.go(target());
-        } else if (arrived) {
-          this.mover.stop();
+        } else if (arrived || this.dug) {
           // Прижали огнём — из укрытия не высовывается, но огрызается и давит огнём в ответ.
+          this.dug = true;
           const pinned = self.suppress >= SUPPRESS.pinned;
           this.coverLeft -= pinned ? 0 : dt;
-          if (!(fighting && this.gunner.target)) this.suppress(f, dt);
-          if (this.coverLeft <= 0 && this.advance < 1 && this.boundTurn(f)) {
+          // Вперёд — в свой перекат и только пока своих во дворе хватает (WAR.battle.press); иначе бьётся с места.
+          if (this.coverLeft <= 0 && this.advance < 1 && this.boundTurn(f) && (f.capture?.press || this.rallied)) {
             this.advance = Math.min(1, this.advance + C.advanceStep);
-            this.coverLeft = ctx.rng.range(C.coverWait[0], C.coverWait[1]);
+            this.coverLeft = ctx.rng.range(WAR.battle.coverWait[0], WAR.battle.coverWait[1]);
+            this.dug = false;
+            this.tactics.reset(self);
             this.go(at(Math.max(0, this.advance - lag)));
+            break;
+          }
+          const spot = this.goal >= 0 ? { x: ctx.nav.worldX(this.goal), y: ctx.nav.worldY(this.goal) } : self;
+          if (fighting && this.gunner.target) {
+            if (!this.tactics.fight(self, ctx, this.gunner, this.mover, dt, spot, TACTICS.leash * 0.6, FRONT_ZONES)) this.mover.stop();
+          } else {
+            if (this.mover.status !== 'moving' || arrived) this.mover.stop();
+            this.suppress(f, dt);
           }
           break;
         }
@@ -1305,6 +1465,17 @@ export class RebelBrain implements Brain {
           break;
         }
         this.jailCell = null;
+        // Улица за улицей: звено держит свои углы у рубежа или перекатом идёт к следующему (systems/StreetAssault).
+        const slot = ctx.war.assault.slotOf(self);
+        if (slot) {
+          this.streetStep(self, ctx, dt, fighting, slot);
+          break;
+        }
+        if (this.streetFace) {
+          // Рубежи пройдены — на Управу.
+          this.streetFace = null;
+          this.goal = -1;
+        }
         // Перебежками к Управе; внутри — меняет позицию, держит зону.
         const N = WAR.nexus;
         const C = WAR.capture;
@@ -1400,6 +1571,8 @@ export class RebelBrain implements Brain {
     this.mover.update(self, ctx, dt);
     if (this.gunner.look(self, ctx, dt)) return;
     if (this.tactics.face(self, dt)) return;
+    // В колонне звена стоит — смотрит в свой сектор (systems/Fireteams).
+    if (ctx.vanguard.steady(self)) return;
     // В колонне на месте — каждый смотрит в свой сектор.
     if (this.inCol && this.colLead && self.moveSpeed < 8) {
       watchSector(self, this.colLead, this.colK, this.colLast, dt);
@@ -1413,6 +1586,7 @@ export class RebelBrain implements Brain {
       const at = this.harassLeft > 0 && this.harassAt ? this.harassAt : this.linePos.aim;
       faceTowards(self, at.x, at.y, dt);
     } else if (this.mode === 'hold' && this.holdFace && self.moveSpeed < 8) faceTowards(self, this.holdFace.x, this.holdFace.y, dt);
+    else if (this.mode === 'storm' && this.streetFace && self.moveSpeed < 8) faceTowards(self, this.streetFace.x, this.streetFace.y, dt);
     else faceMovement(self, ctx, dt);
   }
 }

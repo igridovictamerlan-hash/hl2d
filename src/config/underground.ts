@@ -39,7 +39,7 @@ export const INSURGENCY = {
   /** Тайник убежища: патронов до стольких магазинов к каждому стволу. */
   cacheMags: 4,
   /** Разведка и цели операций — не у Управы и КПП (в кварталах). */
-  ambushAvoidZones: ['nexus', 'cells', 'checkpoint', 'outlands', 'restricted', 'ges', 'wasteland', 'rebel_camp', 'prison', 'academy'] as const,
+  ambushAvoidZones: ['nexus', 'cells', 'checkpoint', 'outlands', 'restricted', 'ges', 'wasteland', 'rebel_camp', 'prison', 'academy', 'entry'] as const,
   /** Бойцы убежища бродят в пределах… */
   baseWander: [2, 7] as const,
 } as const;
@@ -134,7 +134,7 @@ export const PARTISANS = {
    * Куда под личиной горожанина не пойти ставить растяжку (там это нарушение режима — задержат у входа):
    * патрульный в этих зонах (охрана склада и тюрьмы, гарнизоны) — не цель, место в них — не место.
    */
-  mineAvoid: ['nexus', 'cells', 'arsenal', 'prison', 'restricted', 'ges', 'checkpoint', 'outlands', 'wasteland', 'academy'] as const,
+  mineAvoid: ['nexus', 'cells', 'arsenal', 'prison', 'restricted', 'ges', 'checkpoint', 'outlands', 'wasteland', 'academy', 'entry'] as const,
   /**
    * Оружие бандиту: партизан через люк идёт к бандиту, передаёт ствол и патроны (reach — вплотную) —
    * бандит на hired с идёт бить ВС чужими руками (HiredGunBrain): ищет патрульного не дальше seek,
@@ -206,7 +206,7 @@ export const PARTISANS = {
   },
 } as const;
 
-/** Тревога Коменданта при нападениях и саботаже в городе (код жёлтый). */
+/** Тревога при нападениях, убийствах и саботаже в городе: точка, к которой стягиваются патрули; сроки кода жёлтого. */
 export const ALARM = {
   /** Минимальная длительность, отбой после стольких секунд без известных нападавших. */
   minTime: 40,
@@ -217,6 +217,6 @@ export const ALARM = {
   respondRadius: 1100,
   /** Сколько ближайших патрульных групп идут на тревогу, даже если они дальше respondRadius. */
   minSquads: 2,
-  /** Как часто (с) ВС осматривается в поисках тел убитых патрульных (код жёлтый). */
+  /** Как часто (с) ВС осматривается в поисках тел убитых. */
   corpseScan: 0.5,
 } as const;

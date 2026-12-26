@@ -26,7 +26,9 @@ export type ZoneKind =
   /** ГЭС за восточной стеной города: двор, машинный зал, плотина (посторонним нельзя). */
   | 'ges'
   /** Городская больница (Старый город): палаты, ординаторская, приёмный покой. */
-  | 'hospital';
+  | 'hospital'
+  /** Въездной КПП на северном конце поперечной магистрали (посторонним нельзя). */
+  | 'entry';
 
 /** Уровень: город или канализация под ним. */
 export type Level = 'city' | 'sewer';
@@ -49,6 +51,93 @@ export type PoiType =
   | 'nexus_desk'
   | 'code_terminal'
   | 'nexus_yard'
+  /**
+   * Управа просторного города (generator/precinct.ts): здание целиком (x, y, w, h; face — куда фасад), её помещения
+   * (прямоугольники) и места службы по клеткам — мебель, посты, снаряды плаца, мешки с песком.
+   */
+  | 'nexus'
+  | 'nexus_interrogation'
+  | 'nexus_sally'
+  | 'nexus_booking'
+  | 'nexus_evidence'
+  | 'nexus_armory'
+  | 'nexus_lockers'
+  | 'nexus_range'
+  | 'nexus_briefing'
+  | 'nexus_detectives'
+  | 'nexus_office'
+  | 'nexus_guardroom'
+  | 'nexus_duty'
+  | 'nexus_lobby'
+  | 'nexus_reports'
+  | 'nexus_plac'
+  | 'nexus_forecourt'
+  | 'nexus_check'
+  | 'nexus_target'
+  | 'nexus_line'
+  | 'nexus_lane'
+  | 'nexus_board'
+  | 'nexus_lectern'
+  | 'nexus_school'
+  | 'nexus_flag'
+  | 'nexus_beam'
+  | 'nexus_bag'
+  | 'nexus_table'
+  | 'nexus_locker'
+  | 'nexus_bookcase'
+  | 'nexus_safe'
+  | 'nexus_sofa'
+  | 'nexus_plant'
+  | 'nexus_longtable'
+  | 'nexus_counter'
+  | 'nexus_clerk'
+  | 'nexus_rail'
+  | 'nexus_turnstile'
+  | 'nexus_bench'
+  | 'nexus_intake'
+  | 'nexus_shelf'
+  | 'nexus_itable'
+  | 'nexus_rack'
+  | 'nexus_ammo'
+  | 'nexus_window'
+  | 'nexus_sandbag'
+  | 'nexus_spike'
+  | 'entry'
+  | 'entry_booth'
+  | 'entry_office'
+  | 'entry_armory'
+  | 'entry_hall'
+  | 'entry_search'
+  | 'entry_cell'
+  | 'entry_guardroom'
+  | 'entry_issue'
+  | 'entry_queue'
+  | 'entry_outer'
+  | 'entry_yard'
+  | 'entry_bus'
+  | 'entry_truck'
+  | 'entry_tower'
+  | 'entry_check'
+  | 'entry_boom'
+  | 'entry_rail'
+  | 'entry_sandbag'
+  | 'entry_spike'
+  | 'entry_mast'
+  | 'entry_vehicle'
+  | 'entry_tower_side'
+  | 'entry_window'
+  | 'entry_safe'
+  | 'entry_bookcase'
+  | 'entry_table'
+  | 'entry_locker'
+  | 'entry_rack'
+  | 'entry_longtable'
+  | 'entry_shelf'
+  | 'entry_plant'
+  | 'entry_crate'
+  | 'entry_cot'
+  | 'entry_counter'
+  | 'entry_bench'
   | 'cell'
   | 'common_cell'
   | 'dorm'
@@ -61,6 +150,7 @@ export type PoiType =
   | 'industrial_yard'
   | 'checkpoint_post'
   | 'gate_post'
+  | 'city_exit'
   | 'outlands_exit'
   | 'dugout'
   | 'dugout_cache'
@@ -157,6 +247,11 @@ export type PoiType =
    * id — дом, POI facade).
    */
   | 'room'
+  /**
+   * Мебель просторных домов (generator/furnishing.ts, config/homeFurniture.ts): прямоугольник клеток, sub — вид, face —
+   * куда обращена (от стены; стул — к столу). Под твёрдой — BARRIER; ковёр (sub: rug), стулья и вешалки — на полу.
+   */
+  | 'furn'
   | 'shop_fixture'
   | 'kiosk'
   | 'planter'
@@ -228,6 +323,14 @@ export type PoiType =
   | 'hospital_hub'
   | 'hospital_reception'
   | 'hospital_lobby'
+  /** Бар «Перекат» (docs/tavern.md): зал, обстановка (sub — вид, id — номер), места у неё (якорь 2×2, sub — у чего, id —
+   *  номер обстановки), места персонала и порог (sub), лампы и вывеска. */
+  | 'bar'
+  | 'bar_fixture'
+  | 'bar_seat'
+  | 'bar_spot'
+  | 'bar_lamp'
+  | 'bar_sign'
   | 'district'
   | 'border_gate'
   | 'border_post'
@@ -300,6 +403,8 @@ export class GameMap {
   readonly grate: Uint8Array;
   /** Дым от дымовых гранат: сколько облаков накрывает тайл (> 0 — не видно насквозь, пули летят). */
   readonly smoke: Uint8Array;
+  /** Сквозь сколько px дыма видно (config/blindfire.ts; 0 — ни сквозь один тайл, как раньше). */
+  smokeNear = 0;
   /** Прямоугольник канализации в тайлах (null — карта без неё). */
   readonly underground: Rect | null;
   readonly hatches: HatchPair[];
@@ -389,6 +494,13 @@ export class GameMap {
     return OPAQUE[this.tiles[i]] === 1 || (this.doorClosed[i] === 1 && this.grate[i] === 0) || this.smoke[i] > 0;
   }
 
+  /** Перекрывает ли тайл обзор без дыма: стена, закрытая дверь (кроме решётки). */
+  blocksView(tx: number, ty: number): boolean {
+    if (!this.inBounds(tx, ty)) return true;
+    const i = ty * this.width + tx;
+    return OPAQUE[this.tiles[i]] === 1 || (this.doorClosed[i] === 1 && this.grate[i] === 0);
+  }
+
   /** Останавливает ли тайл пулю и гранату (стены и закрытые двери; дым — нет). */
   blocksShot(tx: number, ty: number): boolean {
     if (!this.inBounds(tx, ty)) return true;
@@ -413,7 +525,7 @@ export class GameMap {
   private byType: Map<PoiType, Poi[]> | null = null;
 
   /**
-   * POI одного типа в порядке карты — общий массив из кэша (POI после создания карты не меняются; зовут сотни раз за
+   * POI одного типа в порядке карты — общий массив из кэша (POI после создания карты меняет только addPoi; зовут сотни раз за
    * тик — фильтр всего списка на каждый вызов был заметной долей тика). Не менять.
    */
   poisOf(type: PoiType): readonly Poi[] {
@@ -427,6 +539,22 @@ export class GameMap {
       this.byType = m;
     }
     return this.byType.get(type) ?? NO_POIS;
+  }
+
+  /** Вещь обстановки, которую внесли (Furnishings.place) или вынесли по ходу игры: в список карты и в кэш по типам. */
+  addPoi(p: Poi): void {
+    this.pois.push(p);
+    if (!this.byType) return;
+    const list = this.byType.get(p.type);
+    if (list) list.push(p);
+    else this.byType.set(p.type, [p]);
+  }
+
+  removePoi(p: Poi): void {
+    for (const list of [this.pois, this.byType?.get(p.type)]) {
+      const i = list?.indexOf(p) ?? -1;
+      if (i >= 0) list!.splice(i, 1);
+    }
   }
 
   private districts: readonly Poi[] | null = null;

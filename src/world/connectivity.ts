@@ -89,7 +89,7 @@ export function ensureConnectivity(
   g: GenGrid,
   refX: number,
   refY: number,
-  opts: { minFragment: number; maxIterations: number },
+  opts: { minFragment: number; maxIterations: number; indoor?: number },
 ): ConnectivityReport {
   const { w, h } = g;
   const aw = w - 1;
@@ -104,20 +104,23 @@ export function ensureConnectivity(
   const heap = new MinHeap();
 
   const anchorCost = (ax: number, ay: number): number => {
-    // Цена входа в якорь: 1 + 4 за каждую стену, Infinity — если там заблокированная стена.
+    // Цена входа в якорь: 1 + 4 за каждую стену (и indoor — за пол и дверь помещения), Infinity — если там заблокированная стена.
     let c = 1;
+    const indoor = opts.indoor ?? 0;
     for (let dy = 0; dy < 2; dy++) {
       for (let dx = 0; dx < 2; dx++) {
         const i = (ay + dy) * w + ax + dx;
         if (SOLID[g.tiles[i]] === 1) {
           if (g.locked[i]) return Infinity;
           c += 4;
-        }
+        } else if (indoor && (g.tiles[i] === T.INTERIOR || g.tiles[i] === T.DOOR)) c += indoor;
       }
     }
     return c;
   };
 
+  /** Первые якоря кусков, которые ни засыпать, ни соединить (комната внутри штампа), — их пропускаем. */
+  const sealed = new Set<number>();
   for (let iter = 0; iter < opts.maxIterations; iter++) {
     const walk = buildAnchorWalk(g.tiles, w, h);
     const { labels, sizes } = labelComponents(walk, aw, ah);
@@ -128,12 +131,18 @@ export function ensureConnectivity(
 
     // Берём самый крупный фрагмент, не считая главного.
     let frag = -1;
-    for (let c = 0; c < sizes.length; c++) if (c !== main && (frag < 0 || sizes[c] > sizes[frag])) frag = c;
+    for (let c = 0; c < sizes.length; c++) {
+      if (c !== main && (frag < 0 || sizes[c] > sizes[frag]) && !(sealed.size && sealed.has(labels.indexOf(c)))) frag = c;
+    }
+    if (frag < 0) break;
 
     if (sizes[frag] < opts.minFragment) {
-      if (fillComponent(g, labels, frag, main) === 0) break;
-      report.fragmentsFilled++;
-      continue;
+      if (fillComponent(g, labels, frag, main) > 0) {
+        report.fragmentsFilled++;
+        continue;
+      }
+      // Мелочь, которую не засыпать, — ворота штампа в глухой застройке: просторный город ведёт от них переулок.
+      if (!opts.indoor) break;
     }
 
     // Дейкстра от всех якорей фрагмента до любого якоря главной компоненты.
@@ -172,8 +181,12 @@ export function ensureConnectivity(
       }
     }
     if (found < 0) {
-      if (fillComponent(g, labels, frag, main) === 0) break;
-      report.fragmentsFilled++;
+      if (fillComponent(g, labels, frag, main) > 0) {
+        report.fragmentsFilled++;
+        continue;
+      }
+      if (!opts.indoor) break;
+      sealed.add(labels.indexOf(frag));
       continue;
     }
     for (let i = found; i >= 0 && labels[i] !== frag; i = prev[i]) {

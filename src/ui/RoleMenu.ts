@@ -1,6 +1,7 @@
 import { FACTIONS, cpUnit, cpGroup, rebelUnitOf, type FactionId, type DivisionId } from '../config/factions';
 import { PROFESSIONS, DEFAULT_PROFESSION, professionsOf, type ProfessionId } from '../config/professions';
 import { ROLE_MENU, type RoleCardDef } from '../config/menus';
+import { ENTRY_ARRIVAL } from '../config/entryWork';
 import { drawPortrait, previewLook, previewWeapon } from './menuArt';
 import type { PawnDir } from '../entities/PawnRenderer';
 
@@ -28,6 +29,7 @@ export class RoleMenu {
   private readonly closeBtn: HTMLButtonElement;
   private readonly nameInput: HTMLInputElement;
   private readonly diceBtn: HTMLButtonElement;
+  private readonly busBox: HTMLInputElement;
   private readonly playBtn: HTMLButtonElement;
   private readonly newBtn: HTMLButtonElement;
   private readonly factions: FactionId[];
@@ -72,6 +74,7 @@ export class RoleMenu {
         <footer class="rm-foot">
           <label class="rm-name">Имя <input maxlength="${ROLE_MENU.nameMax}" spellcheck="false" autocomplete="off"></label>
           <button class="rm-dice" type="button">Другое имя</button>
+          <label class="rm-bus" hidden><input type="checkbox"> ${ENTRY_ARRIVAL.option}</label>
           <button class="rm-new" type="button" data-new>${ROLE_MENU.newGame}</button>
           <button class="rm-play" type="button" data-play></button>
         </footer>
@@ -81,6 +84,19 @@ export class RoleMenu {
     this.closeBtn = this.el.querySelector('.rm-close')!;
     this.nameInput = this.el.querySelector('.rm-name input')!;
     this.diceBtn = this.el.querySelector('.rm-dice')!;
+    this.busBox = this.el.querySelector('.rm-bus input')!;
+    try {
+      this.busBox.checked = localStorage.getItem(ENTRY_ARRIVAL.key) !== '0';
+    } catch {
+      this.busBox.checked = true;
+    }
+    this.busBox.addEventListener('change', () => {
+      try {
+        localStorage.setItem(ENTRY_ARRIVAL.key, this.busBox.checked ? '1' : '0');
+      } catch {
+        /* нет хранилища */
+      }
+    });
     this.playBtn = this.el.querySelector('[data-play]')!;
     this.newBtn = this.el.querySelector('[data-new]')!;
     this.closeBtn.addEventListener('click', () => this.close());
@@ -116,7 +132,14 @@ export class RoleMenu {
       if (id && id !== this.turnId) this.startTurn(id);
     });
     this.cardsEl.addEventListener('mouseleave', () => this.stopTurn());
-    window.addEventListener('resize', () => this.isOpen && this.paint());
+  }
+
+  /** Первый выбор роли в новой игре — можно приехать на автобусе (systems/EntryPlayer). */
+  private first = false;
+
+  /** Приехать ли на автобусе: новая игра, мирная роль, галочка стоит. */
+  byBus(faction: FactionId, prof: ProfessionId | null): boolean {
+    return this.first && (faction === 'citizen' || faction === 'cwu') && prof !== 'bandit' && prof !== 'thief' && this.busBox.checked;
   }
 
   /** first — стартовый выбор: закрыть без выбора нельзя. */
@@ -124,6 +147,7 @@ export class RoleMenu {
     this.isOpen = true;
     this.el.hidden = false;
     this.closeBtn.hidden = first;
+    this.first = first;
     this.nameInput.value = this.names.current() || this.names.suggest();
     this.render();
     this.playBtn.focus({ preventScroll: true });
@@ -220,6 +244,11 @@ export class RoleMenu {
     this.onNewGame();
   }
 
+  /** Карточка раздвигается плавно, окно меняет размер — портрет перерисовать под новую ширину, иначе он растянут. */
+  private readonly resized = new ResizeObserver((list) => {
+    if (this.isOpen) for (const e of list) this.paint((e.target as HTMLElement).dataset.portrait as FactionId);
+  });
+
   private render(): void {
     const sel = this.selected;
     this.cardsEl.style.gridTemplateColumns = this.factions.map((id) => (id === sel ? `minmax(0, ${ROLE_MENU.selectedSpan}fr)` : 'minmax(0, 1fr)')).join(' ');
@@ -227,12 +256,15 @@ export class RoleMenu {
     const cp = sel === 'cp';
     this.nameInput.disabled = cp;
     this.diceBtn.disabled = cp;
+    (this.busBox.parentElement as HTMLElement).hidden = !this.first || (sel !== 'citizen' && sel !== 'cwu') || this.prof[sel] === 'bandit' || this.prof[sel] === 'thief';
     this.nameInput.placeholder = cp ? ROLE_MENU.cpName : '';
     if (cp) this.nameInput.value = '';
     else if (!this.nameInput.value) this.nameInput.value = this.names.current() || this.names.suggest();
     this.playBtn.textContent = `ИГРАТЬ ЗА ${ROLE_MENU.playAs[sel] ?? FACTIONS[sel].role.toUpperCase()}`;
     this.playBtn.style.setProperty('--rm-accent', this.def(sel).accent);
     this.paint();
+    this.resized.disconnect();
+    this.cardsEl.querySelectorAll('canvas[data-portrait]').forEach((cv) => this.resized.observe(cv));
   }
 
   private def(id: FactionId): RoleCardDef {

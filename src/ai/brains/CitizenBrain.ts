@@ -4,15 +4,19 @@ import { phrase } from '../../systems/phrases';
 import { ARSENAL } from '../../config/arsenal';
 import type { HaulTask, ArmorerTask } from '../../systems/Arsenal';
 import type { Brain } from '../Brain';
+import { HomeLife } from './homeLife';
 import { BARKS } from '../../config/barks';
 import { streetBark } from '../streetBark';
 import type { AiContext } from '../AiContext';
 import type { Character } from '../../entities/Character';
 import type { ZoneKind } from '../../world/GameMap';
 import { Mover } from '../Mover';
+import { Evader } from '../Evader';
 import { StateMachine, type State } from '../StateMachine';
 import { randomAnchorAround, randomAnchorInZone, zoneIds } from '../destinations';
 import { faceMovement, faceTowards, turnTowards } from '../facing';
+import { WallStand } from '../leaning';
+import type { LeanSpot } from '../../systems/StreetLife';
 import { AI } from '../../config/ai';
 import { CHARACTER } from '../../config/entities';
 import { LAW } from '../../config/law';
@@ -27,12 +31,19 @@ import { RATIONS } from '../../config/rations';
 import { goodsOf, type CanteenSeat, type StreetShop, type SupplyTarget } from '../../systems/StreetShops';
 import { ROUTINE } from '../../config/routine';
 import { BRAWL } from '../../config/brawl';
+import { MARTIAL } from '../../config/martial';
 import { MELEE } from '../../config/melee';
 import { MeleeFighter } from '../MeleeFighter';
 import { HOUSING } from '../../config/housing';
+import { HOUSEHOLDS } from '../../config/households';
+import { HOME_MARKET } from '../../config/homeMarket';
+import { burglaryFor, burgleGo, burgleStep, type BurgleJob } from './burglary';
+import { tripFor, tripGo, tripStep, type TripJob } from './homeErrand';
+import { visitEnd, visitFor, visitGo, visitStep, type VisitJob } from './precinctVisit';
 import { ITEMS, WEAPONS, type ItemId } from '../../config/items';
 import type { RepairSpot } from '../../systems/EconomySystem';
 import type { TrashPile } from '../../systems/LaborSystem';
+import type { Bench as WorkBench } from '../../systems/Workshop';
 import type { Corpse } from '../../systems/CombatSystem';
 import { CrimeScenes } from '../../systems/CrimeScenes';
 import { LABOR } from '../../config/labor';
@@ -47,6 +58,7 @@ import { FAMILIES } from '../../config/families';
 import { RELATIONS } from '../../config/relations';
 import { lineOfSight } from '../../world/visibility';
 import { CWU_HQ } from '../../config/cwuHq';
+import { WORKSHOP } from '../../config/workshop';
 import { PARTISANS } from '../../config/underground';
 import { GANGS } from '../../config/gangs';
 import { Gunner } from '../Gunner';
@@ -59,6 +71,12 @@ import { ESCALATION } from '../../config/escalation';
 import type { Memorial } from '../../systems/Memorials';
 import { HOODS, CROWD } from '../../config/crowd';
 import { workplaceOf } from '../../systems/Population';
+import type { DayTask } from '../../systems/Earnings';
+import { DAY_PLAN } from '../../config/dayPlan';
+import { PROTESTS } from '../../config/protests';
+import { BAR } from './tavernState';
+import type { Slot, HauntSpot } from '../../systems/DayPlan';
+import type { Protest } from '../../systems/Protests';
 
 /** Работа по профессии (ТС, поднадзорный, отброс общества). */
 type Job =
@@ -78,6 +96,11 @@ type Job =
   | { kind: 'vend'; shop: StreetShop; until: number; nextLine: number }
   | { kind: 'cookpot'; until: number; nextLine: number }
   | { kind: 'clean'; pile: TrashPile }
+  /** Смена в цехе штаба ТС (systems/Workshop): t — сколько работает над партией. */
+  | { kind: 'shift'; bench: WorkBench; t: number }
+  | BurgleJob
+  | TripJob
+  | VisitJob
   | { kind: 'scavenge'; pile: TrashPile; left: number }
   | { kind: 'heal'; patient: Character; repath: number }
   | { kind: 'pickpocket'; victim: Character; left: number; until: number; repath: number }
@@ -89,7 +112,7 @@ type Job =
   | { kind: 'armory'; task: ArmorerTask; stage: 'pick' | 'bench' | 'drop'; until: number; t: number; done?: boolean; fails?: number };
 
 /** Что делает руками на работе (отрисовка): инструмент, письмо, нагнулся. */
-const WORK_TASK: Partial<Record<string, 'tool' | 'write' | 'crouch'>> = { repair: 'tool', armory: 'tool', cookpot: 'tool', clean: 'tool', scavenge: 'tool', paper: 'write', clerk: 'write', office: 'write', heal: 'crouch', loot: 'crouch' };
+const WORK_TASK: Partial<Record<string, 'tool' | 'write' | 'crouch'>> = { repair: 'tool', armory: 'tool', cookpot: 'tool', clean: 'tool', shift: 'tool', scavenge: 'tool', paper: 'write', clerk: 'write', office: 'write', heal: 'crouch', loot: 'crouch' };
 
 /** Чем отличаются гражданин, рабочий ТС и повстанец в поведении «на улице». */
 export interface StreetProfile {
@@ -112,10 +135,13 @@ const near2: Character[] = [];
 
 /** Состояния, в которых мозг сам решает, куда смотреть (не «по ходу движения»). */
 /** Досуг, который голод прерывает (работу, сон, очередь и дела — нет). */
-const LEISURE: ReadonlySet<string> = new Set(['walk', 'idle', 'home', 'bench', 'barrel', 'smoke', 'notice', 'listen', 'cards', 'chat', 'mourn']);
+const LEISURE: ReadonlySet<string> = new Set(['walk', 'idle', 'home', 'bench', 'barrel', 'smoke', 'notice', 'listen', 'cards', 'chat', 'mourn', 'haunt', 'lounge']);
 /** Состояния, где житель на улице обязан идти или ждать недолго: стоит без движения дольше STREET.freeze.after — застрял. */
 const FREE_STATES: ReadonlySet<string> = new Set(['idle', 'walk', 'shop', 'shelter']);
-const SELF_FACING = new Set(['brawl', 'crew', 'stopped', 'chat', 'barrel', 'listen', 'bench', 'cards', 'smoke', 'notice', 'canteen', 'shopping']);
+/** Из чего уходят, когда вокруг натянули ленту штурма (Response). */
+const LEAVABLE: ReadonlySet<string> = new Set(['idle', 'walk', 'bench', 'barrel', 'smoke', 'notice', 'chat', 'haunt', 'listen', 'mourn', 'gawk', 'cards', 'lounge']);
+const LINES_TAPE = ['Тут штурм… пошли отсюда.', 'Ой, стреляют. Уходим.', 'Перекрыли всё. Обойду.'];
+const SELF_FACING = new Set(['brawl', 'crew', 'stopped', 'chat', 'barrel', 'listen', 'bench', 'cards', 'smoke', 'notice', 'canteen', 'shopping', 'haunt', 'protest', 'bar', 'lounge']);
 
 /**
  * Житель города (гражданин, ТС, повстанец): стоит → идёт → стоит. Иногда нарушает:
@@ -141,6 +167,11 @@ export class CitizenBrain implements Brain {
   private cpCheck = 0;
   /** Уличная жизнь: собеседник (ведущий заговорил первым), время беседы, реплики. */
   partner: Character | null = null;
+  /** Место у стены (занятие lounge и перекур) и как у неё стоит. */
+  leanSpot: LeanSpot | null = null;
+  readonly wall = new WallStand();
+  private leanDir = 0;
+  private leanLook = 0;
   chatLead = false;
   chatUntil = 0;
   chatPair: readonly [string, string] | null = null;
@@ -165,20 +196,40 @@ export class CitizenBrain implements Brain {
   heardBroadcast = 0;
   /** Остановился оглядеться: до какого времени, куда смотрит, куда шёл. */
   glanceUntil = 0;
+  /** Драка, на которую глазеет (часть мира martial): где и до какого времени. */
+  ring: { x: number; y: number; until: number } | null = null;
   /** Ствол в упор: замер до этого времени лицом к стрелку (sawArmed). */
   private freezeUntil = 0;
   private freezeBy: Character | null = null;
+  /** Замер начался (подряд) и от кого больше не замирать до какого времени (SENSES.armed.aim.hold/cool). */
+  private freezeSince = 0;
+  private freezeCoolBy: Character | null = null;
+  private freezeCoolUntil = 0;
   private armedBarkAt = -1e9;
   glanceDir = 0;
   glanceGoal = -1;
   /** Бунт (спецагент поднял): вокруг какой точки и до какого времени. */
   riotAt: Vec2 | null = null;
   riotUntil = 0;
+  /**
+   * План дня (systems/DayPlan): дело, по которому идёт (в гости); место на любимом месте; ждёт гостя дома до…; беседа
+   * в гостях — во столько раз дольше уличной.
+   */
+  slot: Slot | null = null;
+  hauntSpot: HauntSpot | null = null;
+  hostUntil = 0;
+  /** Поесть из домашнего запаса — не раньше этого времени. */
+  private homeMeal = 0;
+  chatMul = 1;
+  /** Митинг (systems/Protests), куда идёт или где стоит. */
+  protest: Protest | null = null;
   /** Продавец и повар столовой: перерыв после смены до… */
   offUntil = 0;
   /** Когда пора заглянуть домой; дома — спит ли. */
   nextHome = 0;
   sleeping = false;
+  /** Дела у своей мебели, пока дома. */
+  readonly homeLife = new HomeLife();
   /** Распорядок: идёт домой спать до утра; была ли смена на прошлом решении. */
   nightSleep = false;
   /** Раз в секунду: не пора ли бросить досуг и пойти поесть. */
@@ -192,6 +243,8 @@ export class CitizenBrain implements Brain {
   private turfWarnAt = 0;
   /** Горюет: чередовать «домой» и обычные дела. */
   private mournTurn = 0;
+  /** Беглец от ВС (systems/Pursuit): бегом, пока видят; оторвался — шагом в укрытие. */
+  readonly evader = new Evader();
   /** Столовая: сперва за супом к раздаче. */
   soupFirst = false;
   /**
@@ -210,8 +263,10 @@ export class CitizenBrain implements Brain {
   gunner: Gunner | null = null;
   private inFight = false;
   private fightRepath = 0;
-  /** Бой бандита из укрытий и на ходу (операции ВС включены). */
+  /** Бой бандита из укрытий и на ходу (операции ВС включены); его же Tactician поднимает своих раненых. */
   private bandit: BanditFight | null = null;
+  /** Боец банды занят своим тяжелораненым (gangRescue). */
+  private rescuing = false;
   /**
    * Банда: по городу — не меньше GANGS.pairs.min. Ведущий — escort (кто идёт за ним колонной), ведомый —
    * crewLead (за кем идёт, состояние 'crew'). crewLegs — сколько ещё точек города обойти; waitGoal —
@@ -258,11 +313,11 @@ export class CitizenBrain implements Brain {
     this.mover = new Mover(this.walkSpeed);
     // Людное место — в обход по соседним улицам (карта толпы; выключена — путь прежний).
     this.mover.crowdAware = true;
-    this.avoid = zoneIds(ctx, ['nexus', 'cells', 'restricted', 'ges', 'checkpoint', 'outlands', 'wasteland', 'rebel_camp', 'arsenal', 'prison', 'academy', 'hospital']);
+    this.avoid = zoneIds(ctx, ['nexus', 'cells', 'restricted', 'ges', 'checkpoint', 'outlands', 'wasteland', 'rebel_camp', 'arsenal', 'prison', 'academy', 'hospital', 'entry']);
     this.mover.avoidZones = this.avoid;
     const f = self.faction === 'cwu' || self.faction === 'rebel' || self.faction === 'vort' ? self.faction : 'citizen';
     this.profile = PROFILES[f];
-    this.fsm = new StateMachine<CitizenBrain>(this, [CREW, IDLE, WALK, STOPPED, FLEE, QUEUE, SHOP, WORK, SHELTER, PANIC, CHAT, BARREL, HOME, LISTEN, BENCH, CARDS, SMOKE, NOTICE, RIOT, CANTEEN, SHOPPING, BRAWL_STATE, HIDE, GAWK, REPORT, MOURN], 'idle');
+    this.fsm = new StateMachine<CitizenBrain>(this, [LOUNGE, BAR, CREW, IDLE, WALK, STOPPED, FLEE, QUEUE, SHOP, WORK, SHELTER, PANIC, CHAT, BARREL, HOME, LISTEN, BENCH, CARDS, SMOKE, NOTICE, RIOT, CANTEEN, SHOPPING, BRAWL_STATE, HIDE, GAWK, REPORT, MOURN, HAUNT, VISIT, PROTEST], 'idle');
     // Разносим начальные таймеры, чтобы толпа не двинулась синхронно.
     this.idleLeft = ctx.rng.range(0, AI.citizen.idleTime[1]);
     this.nextHome = ctx.law.now + ctx.rng.range(HOUSING.visit.first[0], HOUSING.visit.first[1]);
@@ -278,8 +333,18 @@ export class CitizenBrain implements Brain {
     const phase = self.law.phase;
     // Банда: стычка с чужими (или с ВС, раз напал) — бой поверх любого занятия.
     if (self.gang >= 0 && phase === 'none' && this.gangFight(dt)) return;
+    // Бежит на выстрелы к своему (GangAid.runTo): занятия — потом.
+    if (this.rushUntil > 0) {
+      const st = this.mover.status;
+      if (phase !== 'none' || ctx.law.now > this.rushUntil || st === 'arrived' || st === 'failed' || st === 'idle') this.rushUntil = -1;
+      else {
+        this.mover.update(self, ctx, dt);
+        faceMovement(self, ctx, dt);
+        return;
+      }
+    }
     // Ведёт своих по городу: отстали — ждёт (решения не принимаются, пока стоит).
-    if (this.fsm.current !== 'brawl' && (this.escort.length || (self.gang >= 0 && phase === 'none')) && this.crewTick(dt)) {
+    if (this.fsm.current !== 'brawl' && this.fsm.current !== 'bar' && (this.escort.length || (self.gang >= 0 && phase === 'none')) && this.crewTick(dt)) {
       this.mover.update(self, ctx, dt);
       return;
     }
@@ -328,7 +393,7 @@ export class CitizenBrain implements Brain {
         self.panicUntil = now + ctx.rng.range(4, 6) * (ctx.relations?.panicMul(self) ?? 1);
         this.panicFrom = { x: shot.x, y: shot.y };
         this.fsm.change('panic');
-      } else if (curfew && cur !== 'shelter') {
+      } else if (curfew && cur !== 'shelter' && !ctx.tavern?.holds(self)) {
         // Квартальный час: запомнить, где он (точка внутри квартала — по ней держим путь до крыши).
         this.shelterFear = false;
         this.shelterPt = ctx.war.curfew ? null : this.curfewPoint();
@@ -444,6 +509,33 @@ export class CitizenBrain implements Brain {
   }
 
   /**
+   * Боец банды: свой из банды тяжело ранен рядом — оттащить из-под огня и поднять (Tactician.rescue; в бою — если
+   * лежит близко). Дело (job) бросает — свой важнее; спит — не слышит. true — занят этим.
+   */
+  private gangRescue(g: Gunner, dt: number): boolean {
+    const { self, ctx } = this;
+    if (self.asleep) return false;
+    this.bandit ??= newBanditFight();
+    if (this.bandit.tactics.rescue(self, ctx, g, this.mover, dt)) {
+      if (!this.rescuing) {
+        this.rescuing = true;
+        // Со скамейки, из-за стола, с перекура, с дела — встаёт (выход из состояния снимает брони и дело); ведомый потом —
+        // снова за своим.
+        if (this.fsm.current !== 'crew' && this.fsm.current !== 'idle') this.fsm.change('idle');
+      }
+      this.mover.update(self, ctx, dt);
+      if (!g.look(self, ctx, dt)) faceMovement(self, ctx, dt);
+      return true;
+    }
+    if (this.rescuing) {
+      this.rescuing = false;
+      this.mover.stop();
+      this.idleLeft = ctx.rng.range(1, 3);
+    }
+    return false;
+  }
+
+  /**
    * Боец банды: Gunner ищет врагов (бойцы чужой банды в стычке, ВС — если сам напал). Бой — стоять и
    * стрелять (далеко — подойти); кончился — ствол в карман, снова своими делами. true — сейчас в бою.
    */
@@ -451,6 +543,7 @@ export class CitizenBrain implements Brain {
     const { self, ctx } = this;
     const g = (this.gunner ??= new Gunner(ctx.rng));
     const fighting = g.update(self, ctx, dt) && !!g.target;
+    if (this.gangRescue(g, dt)) return true;
     if (!fighting) {
       if (this.bandit?.home) endBanditFight(self, this.bandit);
       if (this.inFight) {
@@ -459,6 +552,14 @@ export class CitizenBrain implements Brain {
         this.idleLeft = ctx.rng.range(1, 3);
         // Ведомый после боя — снова за своим.
         if (this.fsm.current !== 'crew') this.fsm.change('idle');
+        // Стрелял по ВС (враг, в розыске) — не стоять у тел: бегом домой, на район (ВС на пути — снова бой).
+        const g2 = ctx.gangs?.of(self);
+        // Банды на районе (GANGS.life) — не в общагу, куда придут ВС, а в дальний угол района.
+        const to = (g2 && ctx.gangs.life ? ctx.gangs.lieLow(g2, self.x, self.y) : null) ?? ctx.housing?.of(self)?.at ?? g2?.hq ?? null;
+        if (to && (self.hostile || self.law.wanted) && Math.hypot(to.x - self.x, to.y - self.y) > 120) {
+          this.runTo(to);
+          self.say(ctx.rng.pick(GANGS.lines.leave), ctx.law.now, 2);
+        }
       }
       return false;
     }
@@ -488,6 +589,21 @@ export class CitizenBrain implements Brain {
     if (!g.look(self, ctx, dt)) faceMovement(self, ctx, dt);
     return true;
   }
+
+  /**
+   * Бежать к точке (GangAid: свои стреляют за углом — на выстрелы): путь туда бегом; бой Gunner найдёт сам, как увидит ВС.
+   */
+  runTo(p: { x: number; y: number }): void {
+    const { self, ctx } = this;
+    const a = ctx.nav.nearestWalkable(p.x, p.y, 3);
+    if (a < 0) return;
+    this.mover.speed = CHARACTER.runSpeed * 0.85;
+    this.mover.goTo(self, ctx, a);
+    this.rushUntil = ctx.law.now + 20;
+  }
+
+  /** Бежит на выстрелы (runTo): до этого времени, пока не добежал или не увидел ВС (тогда — бой). */
+  private rushUntil = -1;
 
   /**
    * Магазин ТС торгует: продавец на месте и товар есть (лавка проспекта; магазин-комната старых карт — всегда).
@@ -550,6 +666,21 @@ export class CitizenBrain implements Brain {
     if (o === this.self || !o.alive || o.isPlayer || !(b instanceof CitizenBrain) || !b.street || o.gang >= 0) return false;
     if (b.fsm.current !== 'idle' && b.fsm.current !== 'walk') return false;
     return o.law.phase === 'none' && this.ctx.law.now - b.lastChat > STREET.chat.cooldown && b.glanceUntil <= this.ctx.law.now;
+  }
+
+  /** Можно ли остановить вопросом (следователь на месте преступления, SceneWork). */
+  get askable(): boolean {
+    return ASKABLE.has(this.fsm.current);
+  }
+
+  /** Попросили подождать: идущий останавливается и смотрит в сторону dir, потом идёт дальше к той же цели. */
+  holdOn(until: number, dir: number): void {
+    if (this.fsm.current === 'walk') {
+      if (this.glanceGoal < 0) this.glanceGoal = this.mover.goal;
+      this.mover.stop();
+      this.glanceUntil = until;
+      this.glanceDir = dir;
+    } else if (this.fsm.current === 'idle') this.idleLeft = Math.max(this.idleLeft, until - this.ctx.law.now);
   }
 
   /** Заговорить с ближайшим свободным жителем (он останавливается и ждёт). */
@@ -685,7 +816,8 @@ export class CitizenBrain implements Brain {
     const friend = rel?.enabled && rel.circle(this.self, 'friends', false).length ? RELATIONS.friends.weight * m('family') * (0.4 + rel.persona(this.self).social) * lonely * out : 0;
     // Памятные места: близкие погибшего идут охотно, чужие — изредка, если мемориал рядом.
     const mourn = this.mournWeight();
-    let r = ctx.rng.range(0, chat + barrel + homeW + bench + family + cards + smoke + notice + shopping + friend + mourn);
+    const lounge = st.leaning ? W.lounge * out : 0;
+    let r = ctx.rng.range(0, chat + barrel + homeW + bench + family + cards + smoke + notice + shopping + friend + mourn + lounge);
     if ((r -= shopping) < 0) return 'shopping';
     if ((r -= chat) < 0) return this.startChat() ? 'chat' : null;
     if ((r -= barrel) < 0) return 'barrel';
@@ -696,6 +828,7 @@ export class CitizenBrain implements Brain {
     if ((r -= smoke) < 0) return 'smoke';
     if ((r -= notice) < 0) return 'notice';
     if ((r -= mourn) < 0) return this.memorial ? 'mourn' : null;
+    if ((r -= lounge) < 0) return 'lounge';
     return 'home';
   }
 
@@ -852,6 +985,7 @@ export class CitizenBrain implements Brain {
     const { self, ctx } = this;
     const S = ctx.senses;
     if (self.isPlayer || self.faction === 'rebel' || self.gang >= 0) return false;
+    if (ctx.tavern?.snug(self)) return false;
     const now = ctx.law.now;
     const tier = S.tier(self);
     const brk = this.fearBreak(cur);
@@ -940,6 +1074,7 @@ export class CitizenBrain implements Brain {
       case 'shelter':
       case 'riot':
       case 'report':
+      case 'protest':
         return 3;
       case 'gawk':
         return this.gawk?.grieve ? 3 : 2;
@@ -958,6 +1093,22 @@ export class CitizenBrain implements Brain {
    * Увидел человека со стволом (Senses, SENSES.armed): ствол на него вплотную — замер, руки вверх («Не стреляй!»);
    * иначе — вскрик «у него ствол!» (не чаще barkEvery с). Испуг и бегство решает страх (react).
    */
+  /**
+   * Держат на месте под стволом (рейд — «лицом в пол», заложник): руки вверх, лицом к by, sec с (продлевается);
+   * by = null — отпустить.
+   */
+  holdStill(by: Character | null, sec: number): void {
+    const now = this.ctx.law.now;
+    if (!by || sec <= 0) {
+      this.freezeUntil = 0;
+      this.freezeBy = null;
+      return;
+    }
+    if (this.freezeUntil <= now || this.freezeBy !== by) this.freezeSince = now;
+    this.freezeUntil = Math.max(this.freezeUntil, now + sec);
+    this.freezeBy = by;
+  }
+
   sawArmed(actor: Character, aimed: boolean, d: number): void {
     const { self, ctx } = this;
     if (self.isPlayer || self.gang >= 0 || self.faction === 'rebel' || self.law.phase !== 'none') return;
@@ -966,7 +1117,16 @@ export class CitizenBrain implements Brain {
     const now = ctx.law.now;
     const cur = this.fsm.current;
     const quiet = !(self.speech && self.speech.until > now);
-    if (aimed && d < A.aim.freeze && cur !== 'brawl' && cur !== 'crew' && cur !== 'report') {
+    const cooled = this.freezeCoolBy === actor && now < this.freezeCoolUntil;
+    if (aimed && d < A.aim.freeze && !cooled && cur !== 'brawl' && cur !== 'crew' && cur !== 'report') {
+      // Стоит под стволом дольше hold — хватит: дальше страх решает (отступить, спрятаться), этот стрелок не замораживает.
+      if (this.freezeUntil > now && this.freezeBy === actor && now - this.freezeSince > A.aim.hold) {
+        this.freezeUntil = 0;
+        this.freezeCoolBy = actor;
+        this.freezeCoolUntil = now + A.aim.cool;
+        return;
+      }
+      if (this.freezeUntil <= now || this.freezeBy !== actor) this.freezeSince = now;
       if (this.freezeUntil <= now) {
         S.stats.freezes++;
         if (quiet) self.say(phrase(S.rng, self, SENSES.lines.aimed), now, 2);
@@ -1083,6 +1243,7 @@ export class CitizenBrain implements Brain {
   /** Зевака: остановиться и поглазеть на драку. */
   watchFight(x: number, y: number): void {
     const cur = this.fsm.current;
+    if (this.ctx.combat.melee.arts && this.street && (cur === 'walk' || cur === 'idle')) this.ring = { x, y, until: this.ctx.law.now + 1.5 };
     if ((cur !== 'walk' && cur !== 'idle') || this.glanceUntil > this.ctx.law.now || !this.street) return;
     const now = this.ctx.law.now;
     if (cur === 'walk') {
@@ -1093,6 +1254,35 @@ export class CitizenBrain implements Brain {
     this.glanceDir = Math.atan2(y - this.self.y, x - this.self.x);
     this.self.facing = this.glanceDir;
     if (this.ctx.rng.chance(0.25)) this.self.say(this.ctx.rng.pick(BRAWL.lines.watch), now, 2);
+  }
+
+  /** Глазеет на драку (стоит в кругу или сидит в баре) — может ахнуть. */
+  get watching(): boolean {
+    return (this.ring !== null && this.ring.until > this.ctx.law.now) || this.fsm.current === 'bar';
+  }
+
+  /** Круг зевак: подошёл поближе, но не под удар; лицом к драке. true — смотрит. */
+  ringStep(dt: number): boolean {
+    const g = this.ring;
+    const { self } = this;
+    if (!g) return false;
+    if (g.until <= this.ctx.law.now) {
+      this.ring = null;
+      return false;
+    }
+    const C = MARTIAL.crowd;
+    const dx = g.x - self.x;
+    const dy = g.y - self.y;
+    const d = Math.hypot(dx, dy) || 1;
+    const r = C.ring[0] + (C.ring[1] - C.ring[0]) * ((self.pid * 0.6180339) % 1);
+    this.glanceDir = Math.atan2(dy, dx);
+    turnTowards(self, this.glanceDir, dt, 6);
+    const off = d - r;
+    if (Math.abs(off) > 9) {
+      const v = this.walkSpeed * C.speed * Math.sign(off);
+      this.mover.drive((dx / d) * v, (dy / d) * v);
+    }
+    return true;
   }
 
   /**
@@ -1113,16 +1303,29 @@ export class CitizenBrain implements Brain {
    */
   private resumeHaul(): Job | null {
     const { ctx, self } = this;
+    // Подёнщик после проверки ВС — обратно к своему наряду (systems/Earnings), если тот ещё свободен.
+    const back = ctx.earnings?.enabled && !self.isPlayer ? ctx.earnings.resume(self) : null;
+    if (back) return this.dayJob(back);
     if (!ctx.commerce?.enabled || self.isPlayer || self.law.phase !== 'none') return null;
-    if (self.profession === 'packer' && self.cart && self.load.length && ctx.supply.store) {
+    // Подёнщик (systems/Earnings) тоже доносит груз своего наряда.
+    const day = !!ctx.earnings?.working(self);
+    if ((self.profession === 'packer' || day) && self.cart && self.load.length && ctx.supply.store) {
       return { kind: 'dock', until: ctx.law.now + SUPPLY.cart.giveUp, dock: null, t: 0 };
     }
-    if (self.profession !== 'courier' || !self.carrying || !self.load.length) return null;
+    if ((self.profession !== 'courier' && !day) || !self.carrying || !self.load.length) return null;
     if (self.load.some((r) => r.item === 'ration')) return { kind: 'deliver', carry: true };
     const t = ctx.shops?.supplyNeed(self.load);
     if (!t) return null;
     ctx.shops.claimSupply(self, t);
     return { kind: 'supply', target: t, carry: true };
+  }
+
+  /** Наряд подёнщика (systems/Earnings) — работа мозга: тележка у штабеля, коробка в лавку, уборка. */
+  private dayJob(t: DayTask): Job {
+    if (t.kind === 'dock') return { kind: 'dock', until: this.ctx.law.now + SUPPLY.cart.giveUp, dock: t.dock, t: 0 };
+    if (t.kind === 'supply') return { kind: 'supply', target: t.target, carry: false };
+    if (t.kind === 'shift') return { kind: 'shift', bench: t.bench, t: 0 };
+    return { kind: 'clean', pile: t.pile };
   }
 
   /** Что делать после паузы: работа, очередь, магазин или прогулка. */
@@ -1134,6 +1337,8 @@ export class CitizenBrain implements Brain {
       this.job = haul;
       return 'work';
     }
+    // Бар «Перекат» (systems/Tavern): гость или работник — туда (и досиживает за полночь).
+    if (ctx.tavern?.wants(self) && self.law.phase === 'none') return 'bar';
     // Распорядок: пора спать — домой, в кровать (до утра).
     if (this.bedtime()) {
       this.nightSleep = true;
@@ -1145,8 +1350,24 @@ export class CitizenBrain implements Brain {
       if (ctx.rng.chance(0.35)) self.say(ctx.rng.pick(ROUTINE.lines.bed), ctx.law.now, 2);
       return 'home';
     }
+    // Митинг (systems/Protests): позвали — освободился от дела и идёт к месту.
+    if (this.protest && this.protest.phase !== 'over' && self.law.phase === 'none') return 'protest';
     // Горе: пока горюет по близкому — больше сидит дома, а не бродит по улицам (каждое второе решение).
     if (ctx.relations?.mourning(self) && ctx.housing?.of(self) && this.mournTurn++ % 2 === 0) return 'home';
+    // Ушёл от погони (Pursuit): залёг — больше сидит дома, на улицу реже.
+    if (((ctx.pursuit?.enabled && ctx.pursuit.lyingLow(self)) || ctx.underworld?.lyingLow(self)) && ctx.housing?.of(self) && this.mournTurn++ % 2 === 0) return 'home';
+    // Семейный ужин (systems/Households): час настал — домой, за стол; голодный с запасом дома — тоже домой.
+    const hh = ctx.households?.enabled && self.law.phase === 'none' && !this.inCrew ? ctx.households : null;
+    if (hh) {
+      const hungry = this.starving();
+      const fed = hungry && hh.fedAtHome(self);
+      const table = !hungry || fed ? hh.supperCall(self) : 0;
+      if (table > 0 || (fed && ctx.law.now >= this.homeMeal)) {
+        this.homeMeal = ctx.law.now + 90;
+        this.hostUntil = table > 0 ? table : ctx.law.now + 45;
+        return 'home';
+      }
+    }
     // Голод важнее дел: без еды и голоднее seekBelow — в очередь за пайком, в столовую за супом или в лавку.
     if (this.starving()) {
       // Паёк по карточке (systems/Rations): и к окну, которое вот-вот откроется.
@@ -1163,11 +1384,21 @@ export class CitizenBrain implements Brain {
         if (w && this.pairedFor(w.shop.front)) return this.goShopping(w);
       } else if (this.shopSells() && self.money >= (ITEMS.bread.price ?? 6) && this.pairedFor(eco.shopCounter!)) return 'shop';
     }
-    const job = this.pickJob();
+    // План дня (systems/DayPlan): ждёт гостя — дома; подошёл час своего дела — любимое место, в гости, искать работу.
+    const plan = this.planned();
+    if (plan) return plan;
+    // Дела дома (systems/HomeMarket, systems/HotGoods): с отложенным — в жилконтору, обокрали — к скупщику.
+    if (hh && ctx.homeMarket?.fetch(self)) {
+      this.hostUntil = ctx.law.now + HOME_MARKET.trip.home;
+      return 'home';
+    }
+    const job = (hh && tripFor(this)) ?? visitFor(this) ?? this.pickJob() ?? this.benchJob();
     if (job) {
       this.job = job;
       return 'work';
     }
+    // Жёлтый код или режим в квартале: боец банды не отсиживается в общаге — гуляет по своему району.
+    if (this.roaming && ctx.rng.chance(GANGS.life.roam)) return 'walk';
     // Пора заглянуть домой (свой дом — у каждого жителя).
     const home = ctx.housing?.of(self);
     if (home && ctx.law.now >= this.nextHome && Math.hypot(home.at.x - self.x, home.at.y - self.y) < HOUSING.visit.seek) return 'home';
@@ -1194,6 +1425,128 @@ export class CitizenBrain implements Brain {
     if (self.faction === 'citizen' && !hustler && ctx.war.code !== 'red' && ctx.shops?.wantsMeal(self) && ctx.rng.chance(ctx.shops.foodOf(self) ? ARBAT.meal.chance : ARBAT.meal.soupChance)) return 'canteen';
     if (!ctx.needs?.enabled && eco.shopCounter && self.money >= 6 && self.hunger < 75 && ctx.rng.chance(ECONOMY.shop.npcVisitChance) && this.shopSells() && this.pairedFor(eco.shopCounter)) return 'shop';
     return this.streetActivity() ?? 'walk';
+  }
+
+  /** Боец банды при жёлтом коде или режиме в своём квартале (GANGS.life): держится улиц своего района. */
+  private get roaming(): boolean {
+    const { ctx, self } = this;
+    return self.gang >= 0 && self.profession === 'bandit' && !!ctx.gangs?.life && (ctx.war.code === 'yellow' || (ctx.war.code === 'green' && ctx.sectors?.enabled && ctx.escalation.tierAt(self.x, self.y) >= 2));
+  }
+
+  /** План дня: что делать по нему сейчас (состояние) или null — дел нет. */
+  private planned(): string | null {
+    const { ctx, self } = this;
+    const dp = ctx.dayPlan;
+    if (!dp?.enabled || self.law.phase !== 'none') return null;
+    const now = ctx.law.now;
+    // Шёл в гости, остановила проверка — после неё дальше, если ещё не поздно.
+    const v = this.slot;
+    if (v?.kind === 'visit' && v.other?.alive && !this.visitLate(v)) return 'visit';
+    this.slot = null;
+    const host = dp.hosting(self);
+    if (host > now && ctx.housing?.of(self)) {
+      if (this.hostUntil <= now && ctx.rng.chance(0.4)) self.say(phrase(ctx.rng, self, DAY_PLAN.lines.host), now, 2);
+      this.hostUntil = host;
+      return 'home';
+    }
+    const s = dp.due(self);
+    return s ? this.startSlot(s) : null;
+  }
+
+  /** Начать дело по плану: любимое место, в гости, в штаб ТС за работой. */
+  private startSlot(s: Slot): string | null {
+    const { ctx, self } = this;
+    const dp = ctx.dayPlan!;
+    const L = DAY_PLAN.lines;
+    const now = ctx.law.now;
+    if (ctx.war.code === 'red' || ctx.war.curfew || this.districtCurfew()) return null;
+    if (s.kind === 'haunt') {
+      dp.stats.hauntGo++;
+      if (ctx.rng.chance(0.3)) self.say(phrase(ctx.rng, self, L.haunt), now, 2);
+      return 'haunt';
+    }
+    if (s.kind === 'visit') {
+      const host = s.other;
+      if (!host?.alive || !ctx.housing?.of(host)) return null;
+      this.slot = s;
+      dp.stats.visitGo++;
+      ctx.locks?.invite(self, host);
+      if (ctx.rng.chance(0.35)) {
+        const h = (s.at + DAY_PLAN.dayStart) % 24;
+        const hh = `${Math.floor(h)}:${String(Math.floor(((h % 1) * 60) / 10) * 10).padStart(2, '0')}`;
+        self.say(phrase(ctx.rng, self, L.visit).replace('{name}', host.name).replace('{hour}', hh), now, 2.4);
+      }
+      return 'visit';
+    }
+    if (s.kind === 'job') {
+      const hq = ctx.cwuHq;
+      if (!hq?.present) return null;
+      dp.stats.jobGo++;
+      if (hq.vacancy() && hq.apply(self)) {
+        dp.stats.applied++;
+        if (ctx.rng.chance(0.4)) self.say(phrase(ctx.rng, self, L.job), now, 2);
+        this.job = { kind: 'apply', until: now + CWU_HQ.hire.waitMax };
+        return 'work';
+      }
+      // В штат не берут — смена в цехе (systems/Workshop); станки заняты — зайдёт позже.
+      const shop = ctx.workshop;
+      const day = ctx.earnings?.enabled ? ctx.earnings.shift(self) : null;
+      if (day) {
+        if (ctx.rng.chance(0.4)) self.say(phrase(ctx.rng, self, WORKSHOP.lines.come), now, 2);
+        this.job = this.dayJob(day);
+        return 'work';
+      }
+      if (shop?.enabled && shop.refusal(self) === 'full') {
+        shop.stats.turned++;
+        const again = ctx.routine.hour() + WORKSHOP.later.hours;
+        if (again < WORKSHOP.later.until) {
+          dp.add(self, 'job', again);
+          self.say(phrase(ctx.rng, self, WORKSHOP.lines.full), now, 2.4);
+          return null;
+        }
+      }
+      // Мест нет — к доске объявлений, вдруг что есть.
+      dp.stats.noJob++;
+      ctx.relations?.think(self, 'jobless');
+      self.say(phrase(ctx.rng, self, L.noJob), now, 2.4);
+      return ctx.street?.boards.length ? 'notice' : null;
+    }
+    return null;
+  }
+
+  /** Визит уже не к месту: прошло больше часа после условленного (DayPlan: час — 1/24 суток). */
+  private visitLate(s: Slot): boolean {
+    const dp = this.ctx.dayPlan;
+    return !dp || dp.hourNow() > s.end;
+  }
+
+  /**
+   * Зона штурма (Response): был внутри, когда натянули ленту, — к точке p за лентой, дальше по своим делам. Занят
+   * (работа, очередь, страх, проверка) — не трогать. true — пошёл.
+   */
+  leaveArea(p: Vec2): boolean {
+    const cur = this.fsm.current;
+    if (!LEAVABLE.has(cur) || this.inCrew || this.self.law.phase !== 'none') return false;
+    this.fsm.change('walk');
+    this.errandRoute();
+    if (!this.goToPoint(p)) return false;
+    if (this.ctx.rng.chance(0.3)) this.self.say(phrase(this.ctx.rng, this.self, LINES_TAPE), this.ctx.law.now, 2);
+    return true;
+  }
+
+  /** Перешёл натянутую ленту — его вернули: путь заново (в обход зоны штурма). */
+  turnBack(): void {
+    const cur = this.fsm.current;
+    this.mover.stop();
+    if (LEAVABLE.has(cur) || cur === 'shopping' || cur === 'visit') {
+      this.idleLeft = this.ctx.rng.range(0.4, 1.2);
+      this.fsm.change('idle');
+    }
+  }
+
+  /** В гости (план дня): беседа с хозяином, когда подошёл к нему. */
+  visitChat(host: Character): boolean {
+    return this.beginChat(host);
   }
 
   /** В лавку за нужным (systems/Needs): лавка и товар выбраны заранее. */
@@ -1236,6 +1589,9 @@ export class CitizenBrain implements Brain {
         return { kind: 'rest', spot: ctx.rng.pick(hq.restSpots), until: ctx.law.now + ctx.rng.range(H.rest.time[0], H.rest.time[1]), lines: H.lines.rest };
       }
     }
+    // Подёнщина (systems/Earnings): горожанину не хватает на квартплату и нужное — наряд ТС (пирс, лавка, мусор).
+    const day = ctx.earnings?.enabled && !rationsFirst && awake ? ctx.earnings.offer(self) : null;
+    if (day) return this.dayJob(day);
     // Распорядок: смена кончилась — работа ждёт до утра (склад и раздача — без смен).
     if (!ctx.routine.onShift(self)) {
       if (this.wasOnShift && ctx.rng.chance(0.5)) self.say(ctx.rng.pick(ROUTINE.lines.off), ctx.law.now, 2);
@@ -1244,6 +1600,11 @@ export class CitizenBrain implements Brain {
     }
     if (!this.wasOnShift && ctx.routine.enabled && ctx.rng.chance(0.4)) self.say(ctx.rng.pick(ROUTINE.lines.work), ctx.law.now, 2);
     this.wasOnShift = true;
+    // Бездомный (systems/Households) кормится с мусорных куч, как отброс общества.
+    if (self.profession === 'citizen' && ctx.households?.homeless(self)) {
+      const pile = labor.trash.filter((p) => !p.searched).sort((a, b) => Math.hypot(a.x - self.x, a.y - self.y) - Math.hypot(b.x - self.x, b.y - self.y))[0];
+      if (pile && ctx.rng.chance(0.35)) return { kind: 'scavenge', pile, left: LABOR.trash.searchTime };
+    }
     switch (self.profession) {
       case 'gang_boss': {
         // Авторитет — в общаге у общака; иногда прогулка по району (null — уличная жизнь по району).
@@ -1358,7 +1719,8 @@ export class CitizenBrain implements Brain {
         let best: Character | null = null;
         for (const o of ctx.entities.near(self.x, self.y, M.seek, near)) {
           if (o === self || !o.alive || o.isPlayer || o.hostile || o.faction === 'rebel' || o.faction === 'vort') continue;
-          if ((o.health >= o.maxHealth * M.below && o.bleed <= 0) || o.law.phase !== 'none') continue;
+          // Дерётся — перевязывать потом, когда разойдутся.
+          if ((o.health >= o.maxHealth * M.below && o.bleed <= 0) || o.law.phase !== 'none' || ctx.brawls?.fighting(o)) continue;
           if (!FACTIONS[o.faction].authority && o.money < M.fee) continue;
           if (!best || o.health < best.health) best = o;
         }
@@ -1369,13 +1731,19 @@ export class CitizenBrain implements Brain {
         return spot ? { kind: 'rest', spot, until: ctx.law.now + ctx.rng.range(HOSPITAL.hub.hold[0], HOSPITAL.hub.hold[1]), lines: HOSPITAL.lines.hub } : null;
       }
       case 'thief': {
+        // Квартира, где никого, — добычливее кармана (systems/Households); награбленное — скупщику.
+        const raid = burglaryFor(this);
+        if (raid) return raid;
         // Ночью воры выходят чаще: прохожих меньше, ВС видно хуже.
         if (!ctx.rng.chance(CRIME.npc.chance * (ctx.routine.night ? ROUTINE.night.thiefMul : 1)) || this.cpInSight(250)) return null;
+        // Тут патруль часто ходит (systems/Underworld) — не сейчас.
+        if (ctx.underworld?.tooWatched(self)) return null;
         let victim: Character | null = null;
         let bestD = Infinity;
         for (const o of ctx.entities.near(self.x, self.y, CRIME.npc.seek, near)) {
           if (!ctx.crime.pickpocketOk(self, o) || o.money < CRIME.npc.minMoney || o.profession === 'thief') continue;
-          const d = Math.hypot(o.x - self.x, o.y - self.y);
+          // Жертва там, где присмотра ВС меньше.
+          const d = Math.hypot(o.x - self.x, o.y - self.y) + (ctx.underworld?.victimCost(o) ?? 0) * CRIME.npc.seek;
           if (d < bestD) {
             bestD = d;
             victim = o;
@@ -1412,12 +1780,13 @@ export class CitizenBrain implements Brain {
         const g = ctx.gangs?.of(self);
         const turfMul = g && ctx.gangs.inTurf(g, self.x, self.y) ? GANGS.turf.robMul : 1;
         if (!ctx.rng.chance(Math.min(1, CRIME.rob.npcChance * turfMul * (ctx.routine.night ? ROUTINE.night.robMul : 1))) || this.cpInSight(260)) return null;
+        if (ctx.underworld?.tooWatched(self)) return null;
         let victim: Character | null = null;
         let bestD = Infinity;
         for (const o of ctx.entities.near(self.x, self.y, CRIME.rob.seek, near)) {
           // Игрока грабят только на районе банды — там опасно.
           if (!ctx.crime.robOk(self, o) || o.money < CRIME.npc.minMoney || o.profession === 'bandit' || (o.isPlayer && !(g && ctx.gangs.inTurf(g, o.x, o.y)))) continue;
-          const d = Math.hypot(o.x - self.x, o.y - self.y);
+          const d = Math.hypot(o.x - self.x, o.y - self.y) + (ctx.underworld?.victimCost(o) ?? 0) * CRIME.rob.seek;
           if (d < bestD) {
             bestD = d;
             victim = o;
@@ -1433,6 +1802,14 @@ export class CitizenBrain implements Brain {
     return null;
   }
 
+  /** Рабочий ТС на смене, а своего дела нет (заказов, поломок, мусора) — к станку в цех (systems/Workshop). */
+  private benchJob(): Job | null {
+    const W = this.ctx.workshop;
+    if (!W?.enabled || this.self.faction !== 'cwu' || this.self.isPlayer || this.self.carrying || !this.ctx.routine.onShift(this.self)) return null;
+    const bench = W.claimStaff(this.self);
+    return bench ? { kind: 'shift', bench, t: 0 } : null;
+  }
+
   /** Патрульный ВС в городе без напарников рядом (для удара ножом в спину). */
   private loneCp(): Character | null {
     const { ctx, self } = this;
@@ -1440,7 +1817,7 @@ export class CitizenBrain implements Brain {
     let best: Character | null = null;
     let bestD: number = S.seek;
     for (const o of ctx.entities.near(self.x, self.y, S.seek, near)) {
-      if (!o.alive || o.isPlayer || o.faction !== 'cp' || o.law.phase !== 'none' || ctx.map.levelAt(o.x, o.y) !== 'city') continue;
+      if (!o.alive || o.isPlayer || o.faction !== 'cp' || o.law.phase !== 'none' || ctx.map.levelAt(o.x, o.y) !== 'city' || ctx.combat.spared(o)) continue;
       const d = Math.hypot(o.x - self.x, o.y - self.y);
       if (d >= bestD) continue;
       let alone = true;
@@ -1474,6 +1851,47 @@ export class CitizenBrain implements Brain {
     return { kind: 'clean', pile };
   }
 
+  /** Занять место у стены и пойти к нему; нет места рядом — false. */
+  goLean(): boolean {
+    this.leaveWall();
+    if (!this.ctx.street?.leaning) return false;
+    this.leanSpot = this.ctx.street.claimLean(this.self);
+    if (!this.leanSpot) return false;
+    this.mover.goTo(this.self, this.ctx, this.leanSpot.anchor);
+    return true;
+  }
+
+  /** Пришёл к стене: спиной к ней или боком (side), взгляд — в glanceDir. */
+  settleLean(): void {
+    const s = this.leanSpot;
+    if (!s) return;
+    const { rng, law } = this.ctx;
+    this.mover.stop();
+    this.wall.set(s.side, law.now);
+    this.leanDir = Math.atan2(s.side.ny, s.side.nx);
+    // Боком: у стены сбоку — лицом к нам, у стены сверху — вдоль улицы.
+    if (rng.chance(STREET.lounge.side)) this.leanDir = s.side.nx ? Math.PI / 2 : rng.chance(0.5) ? 0 : Math.PI;
+    this.glanceDir = this.leanDir;
+  }
+
+  /** Стоит у стены: держится вплотную, поглядывает по сторонам. */
+  holdLean(dt: number): void {
+    const L = STREET.lounge;
+    const { ctx, self } = this;
+    this.wall.update(self, this.mover, ctx.law.now);
+    if (ctx.law.now >= this.leanLook) {
+      this.leanLook = ctx.law.now + ctx.rng.range(L.look[0], L.look[1]);
+      this.glanceDir = this.leanDir + ctx.rng.range(-L.sway, L.sway);
+    }
+    turnTowards(self, this.glanceDir, dt, 3);
+  }
+
+  leaveWall(): void {
+    if (this.leanSpot?.taken === this.self) this.leanSpot.taken = null;
+    this.leanSpot = null;
+    this.wall.set(null, 0);
+  }
+
   goToPoint(p: Vec2): boolean {
     const a = this.ctx.nav.nearestWalkable(p.x, p.y, 4);
     if (a < 0) return false;
@@ -1483,16 +1901,20 @@ export class CitizenBrain implements Brain {
 
   /**
    * Комендантский час в квартале (Escalation.curfewFor): житель сидит дома. Как и городской — не для ВС; в розыске
-   * (от ВС бегут сами) и в паре банды по городу — нет.
+   * (от ВС бегут сами) и в паре банды по городу — нет. Бойцам банд квартальный час не указ (GANGS.life): гуляют по
+   * своему району и при жёлтом коде, а не сидят толпой в общаге; городской (красный код) — как всем.
    */
   districtCurfew(): boolean {
     const { ctx, self } = this;
+    if (self.gang >= 0 && ctx.gangs?.life) return false;
     return ctx.escalation.enabled && !self.law.wanted && !this.inCrew && ctx.escalation.curfewFor(self);
   }
 
   /** Избегаемые кварталы для прогулки и досуга: страшные кварталы — в обход (Escalation.avoidFor). */
   get leisureAvoid(): ReadonlySet<number> {
     const E = this.ctx.escalation;
+    // Бойцу банды свой район не страшен (GANGS.life).
+    if (this.self.gang >= 0 && this.ctx.gangs?.life) return this.avoid;
     return E.enabled ? E.avoidFor(this.avoid) : this.avoid;
   }
 
@@ -1654,6 +2076,10 @@ export class CitizenBrain implements Brain {
   private gangGoal(g: Gang): number {
     const { ctx } = this;
     const G = ctx.gangs;
+    if (this.roaming && !this.escort.length) {
+      this.mover.avoidZones = g.away;
+      return this.onTurf(g) ? G.turfStreet(g) : G.turfReturn(g, this.self.x, this.self.y);
+    }
     if (this.escort.length) {
       if (this.crewLegs > 0) {
         this.crewLegs--;
@@ -1867,6 +2293,9 @@ const CREW: State<CitizenBrain> = {
   },
 };
 
+/** Занятия, от которых следователь может отвлечь вопросом (стоит, идёт мимо, глазеет). */
+const ASKABLE: ReadonlySet<string> = new Set(['idle', 'walk', 'gawk', 'smoke', 'notice', 'listen', 'lounge']);
+
 const IDLE: State<CitizenBrain> = {
   name: 'idle',
   enter(b) {
@@ -1879,6 +2308,7 @@ const IDLE: State<CitizenBrain> = {
     if (b.mover.yieldFrom) return;
     b.idleLeft -= dt;
     if (b.idleLeft <= 0) return b.decide();
+    if (b.ring && b.glanceUntil > b.ctx.law.now) b.ringStep(dt);
   },
 };
 
@@ -1894,6 +2324,7 @@ const WALK: State<CitizenBrain> = {
     const now = b.ctx.law.now;
     // Остановился оглядеться — потом дальше к той же цели.
     if (b.glanceUntil > now) {
+      if (b.ring && b.ringStep(dt)) return;
       turnTowards(b.self, b.glanceDir, dt, 3);
       return;
     }
@@ -1939,11 +2370,21 @@ const FLEE: State<CitizenBrain> = {
   enter(b) {
     b.mover.speed = CHARACTER.runSpeed * 0.85;
     b.mover.avoidZones = b.avoid;
+    // Погоня по-настоящему (systems/Pursuit): беглец бежит, пока видят, отрывается и прячется — ai/Evader.
+    if (b.ctx.pursuit?.enabled) {
+      b.evader.reset();
+      b.evader.update(b, 0);
+      return;
+    }
     const h = b.self.law.handler;
     const goal = h ? b.goalAwayFrom(h.x, h.y) : -1;
     if (goal >= 0) b.mover.goTo(b.self, b.ctx, goal);
   },
-  update(b) {
+  update(b, dt) {
+    if (b.ctx.pursuit?.enabled) {
+      b.evader.update(b, dt);
+      return;
+    }
     const st = b.mover.status;
     if (st === 'arrived' || st === 'failed' || st === 'idle') {
       const h = b.self.law.handler;
@@ -2106,7 +2547,11 @@ const WORK: State<CitizenBrain> = {
     } else if (job.kind === 'cookpot') {
       const s = b.ctx.shops.cookSpot;
       if (s) b.goToPoint(s);
-    } else if (job.kind === 'clean' || job.kind === 'scavenge') b.goToPoint(job.pile);
+    } else if (job.kind === 'shift') b.goToPoint(job.bench);
+    else if (job.kind === 'burgle') burgleGo(b, job);
+    else if (job.kind === 'trip') tripGo(b, job);
+    else if (job.kind === 'visit') visitGo(b, job);
+    else if (job.kind === 'clean' || job.kind === 'scavenge') b.goToPoint(job.pile);
     else if (job.kind === 'heal') b.goToPoint(job.patient);
     else if (job.kind === 'loot') b.goToPoint(job.corpse);
     else if (job.kind === 'pickpocket') {
@@ -2138,6 +2583,8 @@ const WORK: State<CitizenBrain> = {
       if (job?.kind === 'dock') b.ctx.supply.release(b.self);
       if (job?.kind === 'apply') b.ctx.cwuHq.leave(b.self);
       if (job?.kind === 'paper') labor.releaseDesk(b.self);
+      if (job?.kind === 'visit') visitEnd(b);
+      if (job?.kind === 'shift') b.ctx.workshop.release(b.self);
       if (job?.kind === 'haul' && !job.done) b.ctx.arsenal.abandon(b.self, job.task);
       if (job?.kind === 'armory' && !job.done) b.ctx.arsenal.abandonArmorer(b.self, job.task);
       if (job?.kind === 'supply') b.ctx.shops.releaseSupply(b.self);
@@ -2168,6 +2615,9 @@ const WORK: State<CitizenBrain> = {
       return done();
     }
     switch (job.kind) {
+      case 'burgle': return burgleStep(b, job, dt) ? undefined : done();
+      case 'trip': return tripStep(b, job, dt) ? undefined : done();
+      case 'visit': return visitStep(b, job) ? undefined : done();
       case 'dispense': {
         // Паёк по карточке: повар приходит заранее и ждёт у окна, пока оно откроется.
         const up = eco.open || (b.ctx.rations?.enabled && b.ctx.rations.soon);
@@ -2446,6 +2896,24 @@ const WORK: State<CitizenBrain> = {
         } else if (st === 'idle' || st === 'arrived') b.goToPoint(job.pile);
         return;
       }
+      case 'shift': {
+        // Смена в цехе: у верстака — партия за партией, пока норма не сдана, работа есть и цех открыт.
+        const W = b.ctx.workshop;
+        if (W.benchOf(b.self) !== job.bench || !W.open) return done();
+        const at = job.bench;
+        if (Math.hypot(at.x - b.self.x, at.y - b.self.y) < 14) {
+          b.mover.stop();
+          faceTowards(b.self, at.look.x, at.look.y, dt);
+          if (b.self.faction === 'cwu') eco.markWorked(b.self);
+          if ((job.t += dt) < WORKSHOP.batch) return;
+          job.t = 0;
+          const r = W.batch(b.self);
+          if (!r) return done();
+          if (r.norm || W.rng.chance(0.12)) b.self.say(W.rng.pick(r.norm ? WORKSHOP.lines.norm : WORKSHOP.lines.work), b.ctx.law.now, 2.4);
+          if (r.over) return done();
+        } else if (st === 'idle' || st === 'arrived') b.goToPoint(at);
+        return;
+      }
       case 'scavenge': {
         if (!labor.trash.includes(job.pile) || job.pile.searched) return done();
         if (Math.hypot(job.pile.x - b.self.x, job.pile.y - b.self.y) < 22) {
@@ -2576,7 +3044,7 @@ const WORK: State<CitizenBrain> = {
       }
       case 'heal': {
         const p = job.patient;
-        if (!p.alive || (p.health >= p.maxHealth * LABOR.medic.below && p.bleed <= 0) || p.law.phase !== 'none') return done();
+        if (!p.alive || (p.health >= p.maxHealth * LABOR.medic.below && p.bleed <= 0) || p.law.phase !== 'none' || b.ctx.brawls?.fighting(p)) return done();
         if (Math.hypot(p.x - b.self.x, p.y - b.self.y) < LABOR.medic.range) {
           b.mover.stop();
           faceTowards(b.self, p.x, p.y, dt);
@@ -2605,10 +3073,15 @@ const WORK: State<CitizenBrain> = {
     if (job?.kind === 'dock') b.ctx.supply.release(b.self);
     if (job?.kind === 'apply') b.ctx.cwuHq.leave(b.self);
     if (job?.kind === 'paper') b.ctx.labor.releaseDesk(b.self);
+    if (job?.kind === 'visit') visitEnd(b);
     // Склад: груз на землю (подберут и донесут), брони ячеек и места в конвое снимаются.
     if (job?.kind === 'haul' && !job.done) b.ctx.arsenal.abandon(b.self, job.task);
     if (job?.kind === 'armory' && !job.done) b.ctx.arsenal.abandonArmorer(b.self, job.task);
     if (job?.kind === 'supply') b.ctx.shops.releaseSupply(b.self);
+    if (job?.kind === 'shift') b.ctx.workshop.release(b.self);
+    if (job?.kind === 'burgle') b.self.barPose = '';
+    // Подёнщина (systems/Earnings): без груза — наряд закрыт, с грузом — донесёт после.
+    b.ctx.earnings?.left(b.self);
     b.job = null;
     b.mover.speed = b.walkSpeed;
     b.mover.avoidZones = b.avoid;
@@ -2638,6 +3111,11 @@ const SHELTER: State<CitizenBrain> = {
   },
   update(b) {
     const st = b.mover.status;
+    // Комендантский час дома — занят своим хозяйством (homeLife.ts).
+    if (b.shelterSettled && !b.shelterFear && HomeLife.ready(b.ctx, b.self)) {
+      b.homeLife.update(b);
+      return;
+    }
     if (st === 'arrived') {
       b.mover.stop();
       b.shelterSettled = true;
@@ -2651,6 +3129,7 @@ const SHELTER: State<CitizenBrain> = {
     b.mover.speed = b.walkSpeed;
     b.shelterFear = false;
     b.shelterPt = null;
+    b.homeLife.stop(b);
     b.ctx.war.releaseShelter(b.self);
   },
 };
@@ -2992,7 +3471,7 @@ const CHAT: State<CitizenBrain> = {
       if (!b.chatLead) return;
       if (d <= C.gap + 8) {
         b.mover.stop();
-        b.chatUntil = pb.chatUntil = now + ctx.rng.range(C.time[0], C.time[1]);
+        b.chatUntil = pb.chatUntil = now + ctx.rng.range(C.time[0], C.time[1]) * b.chatMul;
         b.nextLine = now + 0.4;
         ctx.relations?.chatBegan(self, p);
       } else if (b.mover.status !== 'moving' && b.mover.status !== 'pending') b.goToPoint(p);
@@ -3014,6 +3493,7 @@ const CHAT: State<CitizenBrain> = {
   exit(b) {
     // Прервали (проверка ВС, стрельба) — собеседник тоже расходится.
     b.ctx.talk.stop(b.self);
+    b.chatMul = 1;
     const p = b.partner;
     if (!p) return;
     const now = b.ctx.law.now;
@@ -3157,10 +3637,17 @@ const HOME: State<CitizenBrain> = {
     b.nextHome = ctx.law.now + ctx.rng.range(HOUSING.visit.every[0], HOUSING.visit.every[1]);
     const d = ctx.housing?.of(self);
     if (d) {
-      b.sleeping = !!d.bed && (b.nightSleep || ctx.rng.chance(HOUSING.sleepChance));
+      b.sleeping = !!d.bed && (b.nightSleep || (b.hostUntil <= ctx.law.now && ctx.rng.chance(HOUSING.sleepChance)));
       ctx.street.stats.homes++;
       ctx.housing.stats.visits++;
-      if (!b.goToPoint(ctx.housing.spot(d, b.sleeping))) b.idleLeft = 0.5;
+      if (!b.goToPoint((b.sleeping ? HomeLife.bed(ctx, self) : null) ?? ctx.housing.spot(d, b.sleeping))) b.idleLeft = 0.5;
+      return;
+    }
+    // Бездомный (systems/Households): к своей подстилке во дворе.
+    const nook = ctx.households?.nookOf(self);
+    if (nook) {
+      b.sleeping = b.nightSleep || ctx.rng.chance(HOUSEHOLDS.homeless.nap);
+      if (!b.goToPoint(nook)) b.idleLeft = 0.5;
       return;
     }
     const a = ctx.street.homeNear(self);
@@ -3178,25 +3665,44 @@ const HOME: State<CitizenBrain> = {
         if (ctx.housing?.of(self)) self.bloodyUntil = 0;
         // Нужды: дома — помыться с мылом, почитать газету.
         ctx.needs?.atHome(self);
+        // Пришёл спать — деньги и еду по местам (днём за этим подойдёт к шкафу сам, homeLife.ts).
+        if (b.sleeping) ctx.households?.tuck(self);
+        const nook = ctx.households?.nookOf(self) ?? null;
         const H = HOUSING;
         const [lo, hi] = b.sleeping ? H.sleep : H.stay;
         // Ночью — до утра (свой час подъёма), а не на пару минут.
         const wake = b.nightSleep ? ctx.routine.untilWake(self) : 0;
         b.stayUntil = now + (wake > 0 ? wake + ctx.rng.range(0, 15) : ctx.rng.range(lo, hi));
-        self.asleep = b.sleeping;
-        self.sleepAt = b.sleeping ? ctx.housing.of(self)?.bedBox ?? null : null;
+        // Ждёт гостя (план дня) — дома до условленного часа.
+        if (b.hostUntil > now) b.stayUntil = Math.max(b.stayUntil, b.hostUntil);
+        if (!b.sleeping || !HomeLife.ready(ctx, self) || !b.homeLife.sleep(b)) {
+          self.asleep = b.sleeping;
+          self.sleepAt = !b.sleeping ? null : nook ? nook.box : !ctx.furnishings?.present ? ctx.housing.of(self)?.bedBox ?? null : null;
+        }
         if (b.sleeping) ctx.housing.stats.sleeps++;
-        if (ctx.rng.chance(0.3)) self.say(phrase(ctx.rng, self, b.sleeping ? H.lines.sleep : H.lines.home), now, 2);
+        if (ctx.rng.chance(0.3)) self.say(phrase(ctx.rng, self, b.sleeping ? H.lines.sleep : nook ? HOUSEHOLDS.lines.nook : H.lines.home), now, 2);
       }
       return;
     }
     if (b.sleeping && ctx.rng.chance(0.04 / 60)) self.say(phrase(ctx.rng, self, HOUSING.lines.sleep), now, 1.5);
     // Утро настало раньше расчёта (часы сдвинулись — загрузка, тест) — встаёт.
     if (b.nightSleep && !ctx.routine.asleepTime(self)) b.stayUntil = Math.min(b.stayUntil, now);
+    // Не спит — занят своим хозяйством (homeLife.ts).
+    if (!b.sleeping && now < b.stayUntil && HomeLife.ready(ctx, self)) {
+      b.homeLife.update(b);
+      // Взял отложенное (systems/HomeMarket) — сразу к окну жилконторы.
+      if (ctx.homeMarket?.errand(self)) b.stayUntil = Math.min(b.stayUntil, now);
+    }
+    // Сварил — доест, потом уйдёт (systems/Households).
+    if (now >= b.stayUntil && now < b.stayUntil + 45 && ctx.households?.enabled && (b.homeLife.atMeal || self.soupBowl) && HomeLife.ready(ctx, self)) {
+      b.homeLife.update(b);
+      return;
+    }
     if (now >= b.stayUntil) {
       if (b.nightSleep) {
         // Утро: встал — и сразу решает, куда (очередь, смена, дела).
         ctx.relations?.think(self, 'rested');
+        ctx.homeCare?.woke(self);
         if (ctx.rng.chance(0.35)) self.say(ctx.rng.pick(ROUTINE.lines.wake), now, 2);
         b.idleLeft = ctx.rng.range(0.5, 3);
         return 'idle';
@@ -3209,6 +3715,8 @@ const HOME: State<CitizenBrain> = {
   exit(b) {
     b.sleeping = false;
     b.nightSleep = false;
+    b.hostUntil = 0;
+    b.homeLife.stop(b);
     b.self.asleep = false;
     b.self.sleepAt = null;
     b.mover.speed = b.walkSpeed;
@@ -3238,6 +3746,8 @@ const CARDS: State<CitizenBrain> = {
       if (st === 'failed' || now > b.meetUntil) return 'idle';
       if (st === 'arrived' || Math.hypot(seat.x - self.x, seat.y - self.y) < 10) {
         b.mover.stop();
+        const chair = t.chairs?.[r.seat];
+        if (chair && !ctx.furnishings.take(self, chair, 'cards')) return 'idle';
         b.stayUntil = now + ctx.rng.range(C.time[0], C.time[1]);
         self.seated = 'cards';
         b.nextLine = now + ctx.rng.range(1, 3);
@@ -3245,7 +3755,7 @@ const CARDS: State<CitizenBrain> = {
       return;
     }
     b.mover.stop();
-    faceTowards(self, t.x, t.y, dt);
+    if (!self.perch) faceTowards(self, t.x, t.y, dt);
     // Играют, если за столом ещё кто-то сидит.
     const others = t.taken.filter((o) => o && o !== self && o.alive && o.brain instanceof CitizenBrain && o.brain.fsm.current === 'cards' && o.brain.stayUntil > 0) as Character[];
     if (others.length && now >= b.nextLine) {
@@ -3259,6 +3769,7 @@ const CARDS: State<CitizenBrain> = {
   },
   exit(b) {
     b.ctx.street.releaseTableSeat(b.self);
+    if (b.self.perch) b.ctx.furnishings.leave(b.self);
     b.table = null;
     b.self.seated = '';
     b.stayUntil = 0;
@@ -3412,6 +3923,7 @@ const SMOKE: State<CitizenBrain> = {
     const S = STREET.smoke;
     b.leisureRoute();
     b.stayUntil = 0;
+    if (b.goLean()) return;
     const a = randomAnchorAround(b.self, b.ctx, S.spot[0], S.spot[1], b.leisureAvoid);
     if (a >= 0) b.mover.goTo(b.self, b.ctx, a);
     else b.idleLeft = 0.5;
@@ -3434,12 +3946,14 @@ const SMOKE: State<CitizenBrain> = {
         b.stayUntil = now + ctx.rng.range(S.time[0], S.time[1]);
         b.nextLine = now + ctx.rng.range(2, 5);
         b.glanceDir = ctx.rng.range(0, Math.PI * 2);
+        b.settleLean();
         self.smoking = true;
         ctx.street.stats.smokes++;
       }
       return;
     }
-    turnTowards(self, b.glanceDir, dt);
+    if (b.leanSpot) b.holdLean(dt);
+    else turnTowards(self, b.glanceDir, dt);
     if (now >= b.nextLine) {
       b.nextLine = now + ctx.rng.range(S.lineEvery[0], S.lineEvery[1]);
       if (!(self.speech && self.speech.until > now)) self.say(ctx.talk.remark(self, 'smoke', STREET.smokeLines), now, 2.4);
@@ -3452,6 +3966,46 @@ const SMOKE: State<CitizenBrain> = {
   exit(b) {
     b.self.smoking = false;
     b.stayUntil = 0;
+    b.leaveWall();
+  },
+};
+
+/** Постоять у стены или у фонаря: подойти вплотную, прислониться, поглядывать по сторонам (STREET.lounge). */
+const LOUNGE: State<CitizenBrain> = {
+  name: 'lounge',
+  enter(b) {
+    b.leisureRoute();
+    b.stayUntil = 0;
+    if (!b.goLean()) b.idleLeft = 0.5;
+  },
+  update(b, dt) {
+    const L = STREET.lounge;
+    const { ctx, self } = b;
+    const now = ctx.law.now;
+    const st = b.mover.status;
+    if (!b.stayUntil) {
+      if (!b.leanSpot || st === 'failed' || st === 'idle') return 'idle';
+      if (st === 'arrived') {
+        b.stayUntil = now + ctx.rng.range(L.time[0], L.time[1]);
+        b.nextLine = now + ctx.rng.range(L.lineEvery[0], L.lineEvery[1]);
+        b.settleLean();
+        ctx.street.stats.lounges++;
+      }
+      return;
+    }
+    b.holdLean(dt);
+    if (now >= b.nextLine) {
+      b.nextLine = now + ctx.rng.range(L.lineEvery[0], L.lineEvery[1]);
+      if (ctx.rng.chance(L.line) && !(self.speech && self.speech.until > now)) self.say(ctx.rng.pick(STREET.loungeLines), now, 2.6);
+    }
+    if (now >= b.stayUntil) {
+      b.idleLeft = ctx.rng.range(0.5, 2);
+      return 'walk';
+    }
+  },
+  exit(b) {
+    b.stayUntil = 0;
+    b.leaveWall();
   },
 };
 
@@ -3560,6 +4114,212 @@ const MOURN: State<CitizenBrain> = {
 };
 
 /** Слушать обращение Коменданта на площади. */
+/**
+ * Любимое место (systems/DayPlan): своё кафе, скамейка или бочка в свой час — сесть (у бочки — встать), посидеть; свои
+ * завсегдатаи рядом — беседа (ведёт младший по id), один — реплика. Всё занято — «занято», дальше по делам.
+ */
+const HAUNT: State<CitizenBrain> = {
+  name: 'haunt',
+  enter(b) {
+    const { ctx, self } = b;
+    b.leisureRoute();
+    b.stayUntil = 0;
+    b.meetUntil = ctx.law.now + 120;
+    b.hauntSpot = ctx.dayPlan?.claim(self) ?? null;
+    if (!b.hauntSpot) {
+      // Занято — вслух; скамейки закрыты (код не зелёный) — молча, дальше по делам.
+      const shut = ctx.dayPlan?.hauntOf(self)?.kind === 'bench' && ctx.war.code !== 'green';
+      if (ctx.dayPlan) ctx.dayPlan.stats.noSpot++;
+      if (!shut && ctx.rng.chance(0.5)) self.say(phrase(ctx.rng, self, DAY_PLAN.lines.full), ctx.law.now, 2);
+      b.idleLeft = 0.5;
+      return;
+    }
+    if (!b.goToPoint(b.hauntSpot)) b.idleLeft = 0.5;
+  },
+  update(b, dt) {
+    const H = DAY_PLAN.haunt;
+    const { ctx, self } = b;
+    const now = ctx.law.now;
+    const s = b.hauntSpot;
+    const dp = ctx.dayPlan;
+    if (!s || !dp) return 'idle';
+    if (s.kind === 'bench' && ctx.war.code !== 'green') return 'idle';
+    const st = b.mover.status;
+    if (!b.stayUntil) {
+      if (st === 'failed' || now > b.meetUntil) {
+        if (st === 'failed') dp.stats.hauntFailed++;
+        else dp.stats.hauntTimeout++;
+        b.ctx.dayPlan?.release(self);
+        b.hauntSpot = null;
+        return 'idle';
+      }
+      if (st === 'arrived' || Math.hypot(s.x - self.x, s.y - self.y) < 10) {
+        b.mover.stop();
+        b.stayUntil = now + ctx.rng.range(H.stay[0], H.stay[1]);
+        if (s.sit) self.seated = 'sit';
+        b.nextLine = now + ctx.rng.range(2, 4);
+        dp.stats.hauntSat++;
+        // В кафе за столик не садятся бесплатно: чашка — в кассу хозяину, если по карману.
+        if (s.kind === 'cafe') dp.cup(self, s.idx);
+        const mate = dp.mates(self, s)[0];
+        if (mate) {
+          dp.stats.regulars++;
+          if (ctx.rng.chance(0.5)) self.say(phrase(ctx.rng, self, DAY_PLAN.lines.regular, mate), now, 2.4);
+        }
+      } else if (st === 'idle') b.goToPoint(s);
+      return;
+    }
+    b.mover.stop();
+    const mate = dp.mates(self, s)[0] ?? null;
+    // За столиком — вполоборота к соседу; у бочки — в огонь.
+    if (mate && s.kind !== 'barrel') faceTowards(self, (mate.x + s.lookX) / 2, (mate.y + s.lookY) / 2, dt);
+    else faceTowards(self, s.lookX, s.lookY, dt);
+    const ctxKind = s.kind === 'barrel' ? 'barrel' : 'bench';
+    if (now >= b.nextLine) {
+      b.nextLine = now + ctx.rng.range(H.lineEvery[0], H.lineEvery[1]);
+      if (mate && self.id < mate.id) {
+        if (!ctx.talk.busy(self)) ctx.talk.converse(self, mate, ctxKind);
+      } else if (!mate && ctx.rng.chance(0.35) && !(self.speech && self.speech.until > now)) {
+        self.say(ctx.talk.remark(self, ctxKind, s.kind === 'barrel' ? STREET.barrelLines : STREET.benchLines), now, 2.6);
+      }
+    }
+    // Досидеть вместе: собеседник не уходит раньше ведущего.
+    if (mate && self.id < mate.id && mate.brain instanceof CitizenBrain) mate.brain.stayUntil = Math.max(mate.brain.stayUntil, b.stayUntil);
+    if (now >= b.stayUntil && ctx.talk.mayLeave(self, b.stayUntil)) {
+      ctx.relations?.think(self, 'haunt');
+      b.idleLeft = ctx.rng.range(1, 3);
+      return 'idle';
+    }
+  },
+  exit(b) {
+    b.ctx.talk.stop(b.self);
+    // Прервали по дороге (проверка ВС, страх, голод) — для замера.
+    if (b.hauntSpot && !b.stayUntil && b.ctx.dayPlan) b.ctx.dayPlan.stats.hauntBroken++;
+    b.ctx.dayPlan?.release(b.self);
+    b.hauntSpot = null;
+    b.self.seated = '';
+    b.stayUntil = 0;
+  },
+};
+
+/**
+ * В гости (systems/DayPlan): к дому родни или друга к условленному часу. Хозяин рядом и свободен — беседа (дольше
+ * уличной); у двери никого DAY_PLAN.visit.wait с — «а договаривались», дальше по делам.
+ */
+const VISIT: State<CitizenBrain> = {
+  name: 'visit',
+  enter(b) {
+    const { ctx } = b;
+    b.errandRoute();
+    b.stayUntil = 0;
+    b.meetUntil = ctx.law.now + 160;
+    const host = b.slot?.other;
+    const d = host ? ctx.housing?.of(host) : null;
+    if (!host || !d || !b.goToPoint(d.at)) {
+      b.slot = null;
+      b.idleLeft = 0.5;
+    }
+  },
+  update(b) {
+    const V = DAY_PLAN.visit;
+    const { ctx, self } = b;
+    const now = ctx.law.now;
+    const host = b.slot?.other ?? null;
+    const d = host ? ctx.housing?.of(host) : null;
+    if (!host || !d || !host.alive) return 'idle';
+    const hb = host.brain;
+    const hs = hb instanceof CitizenBrain ? hb.fsm.current : '';
+    const free = hb instanceof CitizenBrain && host.law.phase === 'none' && !hb.partner && (hs === 'home' || hs === 'idle' || hs === 'walk');
+    if (free && Math.hypot(host.x - self.x, host.y - self.y) < 90 && lineOfSight(ctx.map, self.x, self.y, host.x, host.y)) {
+      ctx.dayPlan?.met(self, host);
+      b.slot = null;
+      b.chatMul = V.chatMul;
+      if (b.visitChat(host)) return 'chat';
+      b.chatMul = 1;
+      return 'idle';
+    }
+    const st = b.mover.status;
+    if (!b.stayUntil) {
+      if (st === 'arrived' || Math.hypot(d.at.x - self.x, d.at.y - self.y) < 40) {
+        b.mover.stop();
+        b.stayUntil = now + V.wait;
+        self.say(phrase(ctx.rng, self, DAY_PLAN.lines.knock, host).replace('{name}', host.name), now, 2.2);
+      } else if (st === 'failed' || now > b.meetUntil) return 'idle';
+      else if (st === 'idle') b.goToPoint(d.at);
+      return;
+    }
+    if (now > b.stayUntil) {
+      if (ctx.dayPlan) ctx.dayPlan.stats.stoodUp++;
+      ctx.relations?.think(self, 'stoodUp');
+      self.say(phrase(ctx.rng, self, DAY_PLAN.lines.stoodUp), now, 2.4);
+      b.idleLeft = ctx.rng.range(1, 2);
+      return 'idle';
+    }
+  },
+  exit(b) {
+    // Проверка документов по дороге — визит не отменён (decide вернёт в гости).
+    const held = b.self.law.phase === 'ordered' || b.self.law.phase === 'checking';
+    if (!held) b.slot = null;
+    b.stayUntil = 0;
+  },
+};
+
+/**
+ * Митинг (systems/Protests): к своему месту в кругу у трибуны; на месте — лицом к центру, лозунги (заводила — свои
+ * речи). Митинг кончился или его отпустили — дальше по делам.
+ */
+const PROTEST: State<CitizenBrain> = {
+  name: 'protest',
+  enter(b) {
+    const { ctx, self } = b;
+    b.errandRoute();
+    b.stayUntil = 0;
+    b.nextLine = ctx.law.now + ctx.rng.range(1, 4);
+    const p = b.protest;
+    const spot = p ? ctx.protests?.spotOf(p, self) : null;
+    if (!p || !spot) {
+      b.protest = null;
+      b.idleLeft = 0.5;
+      return;
+    }
+    if (ctx.rng.chance(0.3) && p.instigator !== self) self.say(phrase(ctx.rng, self, PROTESTS.lines.join), ctx.law.now, 2);
+    b.goToPoint(spot);
+  },
+  update(b, dt) {
+    const { ctx, self } = b;
+    const now = ctx.law.now;
+    const p = b.protest;
+    const spot = p ? ctx.protests?.spotOf(p, self) : null;
+    if (!p || p.phase === 'over' || !spot) {
+      b.idleLeft = ctx.rng.range(0.5, 1.5);
+      return 'idle';
+    }
+    const st = b.mover.status;
+    if (Math.hypot(spot.x - self.x, spot.y - self.y) > 14) {
+      if (st === 'failed') {
+        ctx.protests?.leave(self, null);
+        return 'idle';
+      }
+      if (st === 'idle' || st === 'arrived') b.goToPoint(spot);
+      return;
+    }
+    b.mover.stop();
+    faceTowards(self, p.x, p.y, dt);
+    if (p.phase === 'rally' && now >= b.nextLine) {
+      const C = PROTESTS.chant;
+      b.nextLine = now + ctx.rng.range(C[0], C[1]);
+      if (!(self.speech && self.speech.until > now)) self.say(phrase(ctx.rng, self, self === p.instigator ? PROTESTS.lines.lead : PROTESTS.lines.chant), now, 2.4);
+    }
+  },
+  exit(b) {
+    // Проверка документов по дороге или на месте — после неё вернётся, если митинг ещё идёт.
+    const held = b.self.law.phase === 'ordered' || b.self.law.phase === 'checking';
+    if (held) return;
+    if (b.protest) b.ctx.protests?.leave(b.self, null);
+    b.protest = null;
+  },
+};
+
 const LISTEN: State<CitizenBrain> = {
   name: 'listen',
   enter(b) {

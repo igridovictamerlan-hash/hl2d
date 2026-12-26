@@ -108,6 +108,7 @@ export const ECONOMY = {
       { id: 'fire_grenade', qty: 1, price: 26 },
       { id: 'bandage', qty: 2, price: 8 },
       { id: 'lockpick', qty: 2, price: 14 },
+      { id: 'cuffs', qty: 1, price: 18 },
       { id: 'fake_cid', qty: 1, price: 60 },
       { id: 'forged_pass', qty: 1, price: 45 },
       // Снаряжение: надевается в инвентаре (Tab).
@@ -124,6 +125,8 @@ export const ECONOMY = {
       usp: 25, mp7: 40, stunstick: 10, ar2: 60, spas12: 35, revolver: 30, crossbow: 40, rebel_pistol: 12, rebel_smg: 28, grenade: 12,
       m4a4: 55, ak74: 50, sniper: 70, rpg: 90, knife: 5, smoke_grenade: 7, fire_grenade: 10,
       helmet: 25, helmet_cp: 20, vest: 30, plate_vest: 45, backpack: 15,
+      // Краденое из квартир (systems/Households).
+      watch: 18, jewelry: 36, silver: 22, camera: 28, records: 6,
     } as Partial<Record<ItemId, number>>,
   },
   /** Штраф к токенам при гибели игрока (доля). */

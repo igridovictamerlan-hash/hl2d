@@ -103,6 +103,7 @@ body.touch #game { touch-action: none; cursor: default; }
 .t-grenade    { right: calc(var(--t-gap) + 10px); bottom: 156px; }
 .t-crouch     { right: calc(var(--t-gap) + 212px); bottom: 14px; }
 .t-bandage    { right: calc(var(--t-gap) + 196px); bottom: 80px; }
+.t-dash       { right: calc(var(--t-gap) + 258px); bottom: 74px; }
 .t-roleF      { right: calc(var(--t-gap) + 184px); bottom: 146px; }
 .t-roleG      { right: calc(var(--t-gap) + 132px); bottom: 204px; }
 
@@ -186,19 +187,20 @@ body.touch .event-log { left: max(8px, env(safe-area-inset-left)); width: min(36
 body.touch .chat-box { top: 8px; bottom: auto !important; left: 50%; transform: translateX(-50%); width: min(460px, 60vw); z-index: 8; }
 body.touch .minimap { top: 24px; right: max(14px, env(safe-area-inset-right)); width: 104px !important; height: 104px !important; }
 body.touch .help-chip, body.touch .help, body.touch .dev { display: none !important; }
+body.touch .steps { top: 88px; left: auto; right: calc(max(14px, env(safe-area-inset-right)) + 114px); width: min(190px, 26vw); padding: 4px 8px 6px; font-size: 10px; }
+body.touch .steps-text { font-size: 12px; }
+body.touch .steps-head button { width: 34px; height: 34px; margin: -8px -8px -6px 0; }
 body.touch .alert-bar { padding: 2px 10px; font-size: 11px; }
 body.touch .capture-bar { top: 48px; }
 body.touch .check-panel { top: 48px; bottom: auto; }
 body.touch .check-panel button { min-height: 36px; }
-body.touch .bigmap-hint { display: none; }
-body.touch .bigmap-legend { display: none; }
 body.touch .pause-overlay small { display: none; }
 
-/* Большая карта: кнопка закрыть (и на телефоне, где нет Esc и M). */
-.bigmap-close { position: absolute; right: 8px; top: 6px; width: 30px; height: 30px; border-radius: 6px; border: 1px solid var(--panel-border); background: rgba(0, 0, 0, 0.35); color: var(--hud); font-size: 15px; cursor: pointer; }
-body.touch .bigmap-close { width: 40px; height: 40px; font-size: 18px; }
-body.touch .bigmap-box { padding: 6px 8px; }
-.bigmap .inv-head { padding-right: 40px; min-height: 30px; }
+/* Большая карта пальцами: кнопки крупнее (сама карта — styles.css). */
+body.touch .bigmap-head { height: 46px; }
+body.touch .bigmap-head button { min-height: 38px; }
+body.touch .bigmap-close { width: 40px; font-size: 18px; }
+body.touch .bigmap-place { min-height: 38px; }
 /* Палец увели далеко за край стика шага — бег. */
 .t-move.run { border-color: #ff9a4a; }
 .t-move.run .t-knob { background: rgba(255, 140, 60, 0.6); border-color: #ffc590; }
@@ -210,3 +212,4 @@ body.touch .inv-close { width: 40px; height: 40px; font-size: 18px; }
 /* Горит полоса тревоги (код жёлтый/красный) — панель сверху ниже неё. */
 body.touch .alert-bar:not([hidden]) ~ .touch-pad .t-top { top: 24px; }
 body.touch .alert-bar:not([hidden]) ~ .touch-pad .t-more { top: 66px; }
+body.touch .heat { top: 48px; right: calc(max(14px, env(safe-area-inset-right)) + 114px); transform: scale(0.72); transform-origin: top right; }

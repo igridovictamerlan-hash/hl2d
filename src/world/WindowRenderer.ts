@@ -25,11 +25,12 @@ function mapper(o: number, x0: number, y0: number, x1: number, y1: number): Mapp
   };
 }
 
-/** Проём вдоль стены [ua, ub]: у парного окна внутренний край — на стыке тайлов. */
-function spanOf(wnd: WindowSpot): [number, number] {
+/** Проём вдоль стены [ua, ub]: у парного окна внутренний край — на стыке тайлов; у окна фасада он свой. */
+function spanOf(wnd: WindowSpot): readonly [number, number] {
+  if (wnd.span) return wnd.span;
   const S = RENDER.windows.style[wnd.style];
-  const ua = wnd.pair === 2 ? 0 : S.span[0] + (wnd.pair === 1 ? 0.5 : 0);
-  const ub = wnd.pair === 1 ? 16 : wnd.pair === 2 ? 16 - S.span[0] - 0.5 : S.span[1];
+  const ua = wnd.pair & 2 ? 0 : S.span[0] + (wnd.pair & 1 ? 0.5 : 0);
+  const ub = wnd.pair & 1 ? 16 : wnd.pair & 2 ? 16 - S.span[0] - 0.5 : S.span[1];
   return [ua, ub];
 }
 
@@ -38,23 +39,25 @@ export function fillWindowGlass(ctx: CanvasRenderingContext2D, wnd: WindowSpot, 
   const M = mapper(wnd.out, x0, y0, x1, y1);
   const [ua, ub] = spanOf(wnd);
   const [g0, g1] = RENDER.windows.style[wnd.style].glass;
-  const [x, y, w, h] = M(wnd.pair === 2 ? 0 : ua + 1, g0, wnd.pair === 1 ? 16 : ub - 1, g1);
+  const [x, y, w, h] = M(wnd.pair & 2 ? 0 : ua + 1, g0, wnd.pair & 1 ? 16 : ub - 1, g1);
   ctx.fillRect(x, y, w, h);
 }
 
 /**
  * Окно на тайле стены (x0..x1 × y0..y1 — тайл в пикселях холста). Рисуется в своей системе координат: u — вдоль
  * стены (0..16 px мира), v — поперёк, от внешней грани (0, к улице) внутрь (16, к комнате); v < 0 — снаружи
- * (подоконник, ящик с цветами, ставни). Половинки парного окна стыкуются на границе тайлов.
+ * (подоконник, ящик с цветами, ставни); flush — без них: дом под крышей, а то из-под неё торчат одни ящики. Половинки
+ * парного окна стыкуются на границе тайлов.
  */
-export function drawWindow(ctx: CanvasRenderingContext2D, wnd: WindowSpot, x0: number, y0: number, x1: number, y1: number): void {
+export function drawWindow(ctx: CanvasRenderingContext2D, wnd: WindowSpot, x0: number, y0: number, x1: number, y1: number, flush = false): void {
   const W = RENDER.windows;
   const S = W.style[wnd.style];
   const cw = x1 - x0;
   const ch = y1 - y0;
   const M = mapper(wnd.out, x0, y0, x1, y1);
   const R = (u0: number, v0: number, u1: number, v1: number, color: string) => {
-    const [x, y, w, h] = M(u0, v0, u1, v1);
+    if (flush && v1 <= 0) return;
+    const [x, y, w, h] = M(u0, flush ? Math.max(0, v0) : v0, u1, v1);
     ctx.fillStyle = color;
     ctx.fillRect(x, y, w, h);
   };
@@ -73,11 +76,12 @@ export function drawWindow(ctx: CanvasRenderingContext2D, wnd: WindowSpot, x0: n
   // Откосы — тень в толще стены.
   R(ua, 0, ub, 16, W.reveal);
   // Подоконник снаружи.
-  if (S.sill && look !== 'boarded' && look !== 'closed') R(pair === 2 ? 0 : ua - 1, -1.5, pair === 1 ? 16 : ub + 1, 0.5, S.sill);
+  if (S.sill && look !== 'boarded' && look !== 'closed') R(pair & 2 ? 0 : ua - 1, -1.5, pair & 1 ? 16 : ub + 1, 0.5, S.sill);
   // Рама и стекло; у широкого окна — переплёт посередине, у парного — на стыке.
   R(ua, g0 - 1, ub, g1 + 1, S.frame);
-  R(pair === 2 ? 0 : ua + 1, g0, pair === 1 ? 16 : ub - 1, g1, pane);
-  if (pair === 1) R(15.5, g0, 16, g1, S.frame);
+  R(pair & 2 ? 0 : ua + 1, g0, pair & 1 ? 16 : ub - 1, g1, pane);
+  if (wnd.span) for (let u = 12 - (wnd.x * 16) % 12; u < 16; u += 12) { if (u > ua + 3 && u < ub - 3) R(u, g0, u + 1, g1, S.frame); }
+  else if (pair === 1) R(15.5, g0, 16, g1, S.frame);
   else if (pair === 2) R(0, g0, 0.5, g1, S.frame);
   else if (ub - ua >= 9 && wnd.style !== 'shop') R((ua + ub) / 2 - 0.5, g0, (ua + ub) / 2 + 0.5, g1, S.frame);
   if (!dark) {
@@ -85,14 +89,15 @@ export function drawWindow(ctx: CanvasRenderingContext2D, wnd: WindowSpot, x0: n
     if (wnd.style === 'shop') R(ua + 6, g0 + 0.4, ua + 7, g1 - 0.6, W.glint);
   }
   switch (look) {
+    case 'drawn':
     case 'curtains': {
       // Шторы раздвинуты по краям проёма, с внутренней стороны.
-      const c = W.curtains[wnd.tint % W.curtains.length];
-      if (pair !== 2) {
+      const c = wnd.curtain ?? W.curtains[wnd.tint % W.curtains.length];
+      if (!(pair & 2)) {
         R(ua - 0.5, 10.5, ua + 3, 14.5, c);
         R(ua + 1.2, 10.5, ua + 1.8, 14.5, W.curtainFold);
       }
-      if (pair !== 1) {
+      if (!(pair & 1)) {
         R(ub - 3, 10.5, ub + 0.5, 14.5, c);
         R(ub - 1.8, 10.5, ub - 1.2, 14.5, W.curtainFold);
       }
@@ -100,8 +105,8 @@ export function drawWindow(ctx: CanvasRenderingContext2D, wnd: WindowSpot, x0: n
     }
     case 'flowers': {
       // Ящик с цветами на подоконнике снаружи: зелень и пара цветков.
-      const bu0 = pair === 2 ? 0 : ua;
-      const bu1 = pair === 1 ? 16 : ub;
+      const bu0 = pair & 2 ? 0 : ua;
+      const bu1 = pair & 1 ? 16 : ub;
       R(bu0, -5, bu1, -1, W.box);
       R(bu0, -1.6, bu1, -1, W.boxEdge);
       R(bu0 + 0.6, -5.6, bu1 - 0.6, -3, W.leafDark);
@@ -116,11 +121,11 @@ export function drawWindow(ctx: CanvasRenderingContext2D, wnd: WindowSpot, x0: n
     case 'shutters': {
       // Ставни распахнуты и прижаты к стене по бокам окна.
       const c = W.shutters[(wnd.tint >>> 4) % W.shutters.length];
-      if (pair !== 2) {
+      if (!(pair & 2)) {
         R(ua - 4, -2.6, ua - 0.4, 0.4, c);
         R(ua - 4, -2.6, ua - 3.3, 0.4, W.shutterEdge);
       }
-      if (pair !== 1) {
+      if (!(pair & 1)) {
         R(ub + 0.4, -2.6, ub + 4, 0.4, c);
         R(ub + 3.3, -2.6, ub + 4, 0.4, W.shutterEdge);
       }
@@ -129,8 +134,8 @@ export function drawWindow(ctx: CanvasRenderingContext2D, wnd: WindowSpot, x0: n
     case 'closed': {
       // Ставни закрыты: створки поверх проёма снаружи, щель посередине.
       const c = W.shutters[(wnd.tint >>> 4) % W.shutters.length];
-      const su0 = pair === 2 ? 0 : ua - 0.5;
-      const su1 = pair === 1 ? 16 : ub + 0.5;
+      const su0 = pair & 2 ? 0 : ua - 0.5;
+      const su1 = pair & 1 ? 16 : ub + 0.5;
       R(su0, -1.6, su1, 3, c);
       R(su0, 2.4, su1, 3, W.shutterEdge);
       if (pair === 0) R((ua + ub) / 2 - 0.4, -1.6, (ua + ub) / 2 + 0.4, 3, W.shutterEdge);
@@ -139,8 +144,8 @@ export function drawWindow(ctx: CanvasRenderingContext2D, wnd: WindowSpot, x0: n
     }
     case 'boarded': {
       // Заколочено: доски поперёк проёма снаружи, швы и гвозди.
-      const bu0 = pair === 2 ? 0 : ua - 1;
-      const bu1 = pair === 1 ? 16 : ub + 1;
+      const bu0 = pair & 2 ? 0 : ua - 1;
+      const bu1 = pair & 1 ? 16 : ub + 1;
       R(bu0, -1.2, bu1, 3.6, W.plank);
       for (let u = bu0 + 2.6; u < bu1 - 1; u += 2.6) R(u, -1.2, u + 0.6, 3.6, W.plankSeam);
       R(bu0 + 1, 0.6, bu0 + 1.8, 1.4, W.nail);

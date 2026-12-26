@@ -4,6 +4,7 @@ import type { EntityManager } from '../entities/EntityManager';
 import type { GameMap, Poi } from '../world/GameMap';
 import type { NavGrid } from '../world/NavGrid';
 import type { EventBus } from '../core/EventBus';
+import { about, type LogWhere } from '../core/journal';
 import type { Rng } from '../core/rng';
 import type { DoorSystem, DoorGroup } from './DoorSystem';
 import { canSeeCircle } from '../world/visibility';
@@ -16,6 +17,7 @@ import { VISION } from '../config/vision';
 import { loyalistPerk } from './Loyalty';
 import { FACTIONS, cpHas } from '../config/factions';
 import { LINES, fill } from '../config/lines';
+import { CUFFS } from '../config/cuffs';
 import { phrase } from './phrases';
 import { T } from '../world/tiles';
 import { apparentFaction, coverAuthority } from '../entities/cover';
@@ -23,6 +25,7 @@ import { PrisonerBrain } from '../ai/brains/PrisonerBrain';
 import { CHARACTER } from '../config/entities';
 import { PARTISANS, UNDERGROUND } from '../config/underground';
 import { SUSPECTS } from '../config/suspects';
+import { SUSPICION } from '../config/suspicion';
 import { ITEMS, type ItemId } from '../config/items';
 import { foreignPassport } from './Passports';
 import type { Vec2 } from '../core/math';
@@ -92,7 +95,7 @@ export function wantedLevel(c: Character): 1 | 2 | 3 {
 }
 
 /** Изъятое при водворении в тюрьму: стволы, патроны, гранаты. */
-function confiscable(id: ItemId): boolean {
+export function confiscable(id: ItemId): boolean {
   const k = ITEMS[id].kind;
   return k === 'weapon' || k === 'ammo' || id === 'grenade' || id === 'smoke_grenade' || id === 'fire_grenade' || id === 'flashbang';
 }
@@ -118,6 +121,8 @@ export class LawSystem {
   readonly releaseSpot = new Map<Character, Vec2>();
   /** Последний «засвет» разыскиваемого: от него идёт срок розыска (LAW.wanted). */
   private readonly wantedAt = new WeakMap<Character, number>();
+  /** Явился с повинной и ждёт патрульного: где стоял (LAW.wanted.surrender.leave). */
+  private readonly surrenderAt = new Map<Character, Vec2>();
   /** Когда человека последний раз оштрафовали за комендантский час в квартале (повторно — арест, LAW.zoneCurfewRepeat). */
   private readonly zoneCurfewFined = new WeakMap<Character, number>();
   /** Площади блок-постов на стене Верхнего города и когда кого там досматривали. */
@@ -246,6 +251,8 @@ export class LawSystem {
   /** Конвой «за локоть» (LAW.escortHold): задержанный впереди конвоира; выключено — идёт следом (тесты). */
   escortHold = true;
   curfewCheck: (c: Character) => boolean = () => false;
+  /** Задаёт World: медик ТС на службе (config/mercy.ts) — ходит и бегает в комендантский час, документы у него не спрашивают. */
+  medicFree: (c: Character) => boolean = () => false;
   /** Задаёт Brawls: дерётся ли персонаж на кулаках (нарушение 'fight'). */
   fightCheck: (c: Character) => boolean = () => false;
   /** Задаёт Game: нашли свёрток при обыске (поручение сорвано). */
@@ -260,8 +267,29 @@ export class LawSystem {
   charge: (c: Character) => 'murder' | 'assault' | null = () => null;
   /** Задаёт Game: нарушает ли персонаж комендантский час в своём квартале (Escalation). */
   zoneCurfew: (c: Character) => boolean = () => false;
-  /** Задаёт Game: дело по персонажу закрыто (задержан, водворён в камеру) — Suspects. */
+  /** Задаёт Game: персонажа посадили — закрыть дела, по которым он установлен (Suspects.close). */
   closeCase: (c: Character) => void = () => {};
+  /**
+   * Задаёт World: розыск снят. settled — совсем (срок, отсидка, штраф, новые документы): закрыть и дело, по которому его
+   * знают (Suspects.settle); иначе он лишь скрылся под личиной — дело ждёт. В обоих случаях он больше не «нападавший».
+   */
+  onCleared: (c: Character, settled: boolean, charge: WantedCharge | null) => void = () => {};
+  /** Задаёт World: на месте человека — новый (newPerson): всё, что системы помнят о прежнем, — забыть. */
+  onNewPerson: (c: Character) => void = () => {};
+  /** Задаёт Game: ведёт ли конвоир h задержанного c (а не бросил ради другого дела). */
+  escorts: (h: Character, c: Character) => boolean = () => true;
+  /** Задаёт Game: свободный ВС рядом подхватывает брошенного задержанного (кто — или null). */
+  takeOver: (c: Character) => Character | null = () => null;
+  /** Когда отпустили (вывели за ворота или кончилось время вывода): ещё LAW.releasedLeave с не «запретная зона». */
+  private readonly releasedAt = new Map<Character, number>();
+  /** Брошенные конвоиром задержанные: с какого времени. */
+  private readonly orphanAt = new Map<Character, number>();
+  /** Задаёт Game: обыск по подозрению или наводке (systems/Suspicion) — свёрток и стволы в рюкзаке находят. */
+  frisk: (c: Character) => boolean = () => false;
+  /** Во сколько раз ближе узнают разыскиваемого в лицо (systems/Headquarters: сменил одежду — вдвое ближе). */
+  faceMul: (c: Character) => number = () => 1;
+  /** Подёнщик с нарядом у пирсов (systems/Earnings) — в порт по работе, как докер ТС. */
+  portPass: (c: Character) => boolean = () => false;
 
   /** Подпольщик под личиной у люка в запретной зоне (UNDERGROUND.hatchShadow): его там не замечают. */
   private inHatchShadow(c: Character): boolean {
@@ -282,12 +310,13 @@ export class LawSystem {
     // Повстанца узнают сразу (форма), вооружённого — тоже; партизана в маскировке — нет.
     if (target.faction === 'rebel' && !target.disguised) return 'rebel';
     // Только что украл — на глазах у ВС.
+    if ((target.law.kidnapUntil ?? -1) > this.time) return 'kidnap';
     if ((target.law.crimeUntil ?? -1) > this.time) return 'theft';
     if ((target.law.riotUntil ?? -1) > this.time) return 'riot';
     if (target.weapon) return 'weapon';
     // Разыскиваемого узнают в лицо вблизи (ориентировка; чем тяжелее статья — тем дальше); в личине — нет.
     // Опознали — срок розыска заново.
-    if (target.law.wanted && !target.disguised && Math.hypot(target.x - observer.x, target.y - observer.y) <= LAW.wanted.face[wantedLevel(target) - 1]) {
+    if (target.law.wanted && !target.disguised && Math.hypot(target.x - observer.x, target.y - observer.y) <= LAW.wanted.face[wantedLevel(target) - 1] * this.faceMul(target)) {
       this.wantedAt.set(target, this.time);
       return 'wanted';
     }
@@ -295,13 +324,14 @@ export class LawSystem {
     const zk = this.map.zoneAtWorld(target.x, target.y)?.kind;
     // В порт (зона ГЭС) докерам ТС — по работе.
     if (zk === 'restricted' && !this.inHatchShadow(target)) return 'restricted';
-    if (zk === 'ges' && !(target.profession === 'packer' && apparentFaction(target) === 'cwu')) return 'restricted';
+    if (zk === 'ges' && !(target.profession === 'packer' && apparentFaction(target) === 'cwu') && !this.portPass(target)) return 'restricted';
     // На склад Протектората посторонним нельзя (рабочие ТС — по работе).
     if (zk === 'arsenal' && apparentFaction(target) === 'citizen') return 'restricted';
-    // В тюрьму посторонним нельзя никому.
-    if (zk === 'prison' && target.law.phase === 'none') return 'restricted';
+    // В тюрьму посторонним нельзя никому (только что отпущенный ещё идёт к воротам — не трогают).
+    if (zk === 'prison' && target.law.phase === 'none' && this.time - (this.releasedAt.get(target) ?? -1e9) > LAW.releasedLeave) return 'restricted';
     // Режимный объект без пропуска (вошёл, пока вахты не было).
     if (this.trespass(target)) return 'restricted';
+    if (this.medicFree(target) || this.guest(target)) return null;
     if (this.curfewCheck(target)) return 'curfew';
     if (this.zoneCurfew(target)) return 'zone_curfew';
     // Лоялистам бегать разрешено.
@@ -310,11 +340,14 @@ export class LawSystem {
     return null;
   }
 
+  /** Приезжий на въездном КПП: его проверяет инспектор у окна (systems/EntryGuests), задаёт World. */
+  guest: (c: Character) => boolean = () => false;
+
   /** Можно ли сейчас устроить плановую проверку. */
   checkable(target: Character): boolean {
     return (
       !FACTIONS[target.faction].authority && !coverAuthority(target) && target.faction !== 'vort' && target.law.phase === 'none' && target.alive && !target.downed &&
-      this.time - target.law.lastCheck > LAW.recheckCooldown
+      this.time - target.law.lastCheck > LAW.recheckCooldown && !this.medicFree(target) && !this.guest(target)
     );
   }
 
@@ -326,7 +359,8 @@ export class LawSystem {
     law.reason = reason;
     law.orderX = target.x;
     law.orderY = target.y;
-    law.since = this.time;
+    law.orderAt = law.since = this.time;
+    if (target.isPlayer) this.log((reason === 'running' ? LAW.playerOrder.running : LAW.playerOrder.other).replace('{who}', label(handler)), 'law', { you: true });
     const lines =
       reason === 'running' ? LINES.cpOrderRun
       : reason === 'restricted' ? LINES.cpOrderRestricted
@@ -334,7 +368,7 @@ export class LawSystem {
       : reason === 'zone_curfew' ? LINES.cpOrderZoneCurfew
       : reason === 'suspect' ? LINES.cpOrderSuspect
       : reason === 'insult' ? LINES.cpOrderInsult
-      : reason === 'rebel' || reason === 'weapon' ? LINES.cpOrderRebel
+      : reason === 'rebel' || reason === 'weapon' || reason === 'kidnap' ? LINES.cpOrderRebel
       : reason === 'wanted' ? LINES.cpOrderWanted
       : LINES.cpOrder;
     handler.say(phrase(this.rng, handler, lines, target), this.time);
@@ -342,10 +376,13 @@ export class LawSystem {
       // Подпольщик под личиной не бежит: бег выдал бы его. Лоялист (не в розыске) — тоже: ему незачем.
       const loyal = target.faction === 'citizen' && target.loyalty >= LOYALTY.uniform.min && !law.wanted;
       // Бежит тот, кому есть что скрывать (под личиной — поддельный паспорт: «без документов» он не бежит).
-      const guilty = !target.disguised && (law.wanted || !law.hasCid || (law.crimeUntil ?? -1) > this.time || (law.riotUntil ?? -1) > this.time || reason === 'weapon' || reason === 'rebel' || reason === 'theft');
+      const crime = law.wanted || (law.crimeUntil ?? -1) > this.time || (law.riotUntil ?? -1) > this.time || reason === 'weapon' || reason === 'rebel' || reason === 'theft';
+      const guilty = !target.disguised && (crime || !law.hasCid);
+      // Только без паспорта (потерял): лоялист объяснится, обычный житель бежит реже, чем тот, кому есть что скрывать.
+      const noCidOnly = guilty && !crime;
       const table = guilty ? LAW.npc.fleeChance : LAW.npc.fleeCalm;
       const base = table[target.profession ?? ''] ?? table[target.faction] ?? 0.05;
-      const flee = target.disguised || (loyal && !guilty) ? 0 : base * (target.loyalty < 0 ? LAW.npc.lowLoyaltyMul : 1);
+      const flee = target.disguised || (loyal && (!guilty || noCidOnly)) ? 0 : base * (target.loyalty < 0 ? LAW.npc.lowLoyaltyMul : noCidOnly ? LAW.npc.noCidFleeMul : 1);
       if (this.rng.chance(Math.min(1, flee))) this.startFlee(target);
       else target.say(phrase(this.rng, target, LINES.comply, handler), this.time, 2);
     }
@@ -360,7 +397,7 @@ export class LawSystem {
     if (law.handler) {
       law.handler.say(phrase(this.rng, law.handler, LINES.cpChase), this.time);
       if (this.onFlee && !law.handler.isPlayer) this.onFlee(law.handler, target);
-      else this.log(`${label(law.handler)}: убегает ${who(target, true).toLowerCase()}`, 'radio');
+      else this.log(`${label(law.handler)}: убегает ${who(target, true).toLowerCase()}`, 'radio', about(target, law.handler));
     }
   }
 
@@ -375,9 +412,13 @@ export class LawSystem {
   }
 
   /** Решение по результатам проверки документов. */
+  /** Досмотр подпольщика под личиной: во сколько раз реже находят спрятанный ствол (REAR.find; 1 — как у всех). */
+  rebelFind = 1;
+
   /** Стоит на площади блок-поста на стене Верхнего города (там досматривают). */
   atBorder(c: Character): boolean {
-    this.borderAreas ??= this.map.poisOf('border_check');
+    // И проход к дверям Управы за баррикадами (generator/precinct.ts), и блок-пост въездного КПП на магистрали.
+    this.borderAreas ??= [...this.map.poisOf('border_check'), ...this.map.poisOf('nexus_check'), ...this.map.poisOf('entry_check')];
     const ts = this.map.tileSize;
     const tx = c.x / ts;
     const ty = c.y / ts;
@@ -404,7 +445,8 @@ export class LawSystem {
       target.disguised = false;
       target.cover = null;
       reason = 'rebel';
-    } else if ((target.law.crimeUntil ?? -1) > this.time) reason = 'theft';
+    } else if ((target.law.kidnapUntil ?? -1) > this.time) reason = 'kidnap';
+    else if ((target.law.crimeUntil ?? -1) > this.time) reason = 'theft';
     else if ((target.law.riotUntil ?? -1) > this.time) reason = 'riot';
     else if (ch) reason = ch;
     else if (law.wanted && !LAW.arrestFor.includes(reason)) reason = 'wanted';
@@ -418,19 +460,21 @@ export class LawSystem {
     // Блок-пост на стене Верхнего города — досмотр вещей.
     const border = this.atBorder(target);
     if (border) this.borderChecked.set(target, this.time);
+    // Обыск по подозрению (Suspicion) — как на блок-посту: вещи досматривают.
+    const frisk = !border && this.frisk(target);
     // Свёрток подполья (поручение с доски) — при обыске находят с шансом (на блок-посту — всегда): контрабанда, арест (не
     // при деле об убийстве).
-    if (reason !== 'rebel' && !ch && target.inventory.has('parcel_x') && (border || this.rng.chance(ERRANDS.secret.search))) {
+    if (reason !== 'rebel' && !ch && target.inventory.has('parcel_x') && (border || frisk || this.rng.chance(ERRANDS.secret.search))) {
       target.inventory.remove('parcel_x', 1);
       reason = 'contraband';
       this.onContraband(target);
-      if (target.isPlayer) this.bus.emit('log', { text: border ? LAW.border.lines.parcel : ERRANDS.lines.found, kind: 'law' });
+      if (target.isPlayer) this.bus.emit('log', { text: border ? LAW.border.lines.parcel : frisk ? SUSPICION.lines.friskParcel : ERRANDS.lines.found, kind: 'law' });
     }
     // Стволы, патроны и гранаты в рюкзаке — изъять (спрятанное под личиной находят не всегда), нарушение — оружие.
-    if (border && reason !== 'rebel' && !LAW.arrestFor.includes(reason) && target.inventory.slots.some((st) => confiscable(st.id)) && (!target.disguised || this.rng.chance(LAW.border.findHidden))) {
+    if ((border || frisk) && reason !== 'rebel' && !LAW.arrestFor.includes(reason) && target.inventory.slots.some((st) => confiscable(st.id)) && (!target.disguised || this.rng.chance(LAW.border.findHidden * (isUnderground(target) ? this.rebelFind : 1)))) {
       this.confiscate(target);
       reason = 'weapon';
-      if (target.isPlayer) this.bus.emit('log', { text: LAW.border.lines.found, kind: 'law' });
+      if (target.isPlayer) this.bus.emit('log', { text: border ? LAW.border.lines.found : SUSPICION.lines.friskFound, kind: 'law' });
     }
     if (LAW.arrestFor.includes(reason)) return { kind: 'arrest', reason, fine: 0 };
     // Комендантский час в квартале: штраф уже был недавно — на этот раз арест.
@@ -460,7 +504,7 @@ export class LawSystem {
       handler.say(fill(phrase(this.rng, handler, verdict.reason === 'zone_curfew' ? LINES.cpGoHome : LINES.cpFine, target), { n: verdict.fine }), this.time);
       if (verdict.reason === 'zone_curfew') this.zoneCurfewFined.set(target, this.time);
       adjustLoyalty(target, verdict.reason === 'insult' ? LOYALTY.points.insult : LOYALTY.points.fine, 'штраф', this.bus);
-      this.log(`${label(handler)} оштрафовал ${who(target)} на ${verdict.fine} токенов (${VIOLATION_NAMES[verdict.reason]})`, 'law');
+      this.log(`${label(handler)} оштрафовал ${who(target)} на ${verdict.fine} токенов (${VIOLATION_NAMES[verdict.reason]})`, 'law', about(target, handler));
       this.onVerdict?.(handler, target, 'fine');
     } else {
       // Ориентировка не подтвердилась — отпускают с другими словами.
@@ -484,6 +528,13 @@ export class LawSystem {
     }
     law.phase = 'none';
     if (freed && wasReleasing) this.onReleased?.(target);
+    if (law.handler) {
+      if (law.handler.leading === target) law.handler.leading = null;
+      if (law.handler.cuffing === target) law.handler.cuffing = null;
+    }
+    law.parked = law.captive = false;
+    target.bound = 0;
+    target.kneeling = false;
     law.handler = null;
     law.reason = null;
     if (wasPlayerCheck) this.bus.emit('law:checkClosed', { target });
@@ -496,7 +547,7 @@ export class LawSystem {
     if (handler) {
       handler.say(phrase(this.rng, handler, LINES.cpLost), this.time);
       if (this.onLost && !handler.isPlayer) this.onLost(handler, target);
-      else this.log(`${label(handler)}: потерял ${who(target)}, объявлен в розыск`, 'radio');
+      else this.log(`${label(handler)}: потерял ${who(target)}, объявлен в розыск`, 'radio', about(target, handler));
     }
     this.clear(target);
   }
@@ -515,10 +566,39 @@ export class LawSystem {
     if (law.phase === 'cuffed' || law.phase === 'entering' || law.phase === 'jailed') return;
     const wasPlayerCheck = law.handler?.isPlayer && law.phase === 'checking';
     const fled = law.phase === 'fleeing';
+    this.cuff(handler, target, reason);
+    handler.say(phrase(this.rng, handler, LINES.cpArrest, target), this.time);
+    adjustLoyalty(target, LOYALTY.points.arrest, 'задержание', this.bus);
+    this.log(`${label(handler)} задержал ${who(target)} (${VIOLATION_NAMES[reason]})`, 'law', about(target, handler));
+    if (wasPlayerCheck) this.bus.emit('law:checkClosed', { target });
+    this.onArrest?.(handler, target, fled);
+    this.onVerdict?.(handler, target, 'arrest');
+  }
+
+  /** Заковать не по закону (бандит, повстанец; systems/Cuffs.ts): пленник идёт с тем, кто заковал, в камеру его не ведут. */
+  bind(handler: Character, target: Character): void {
+    const law = target.law;
+    if (law.phase === 'cuffed' || law.phase === 'entering' || law.phase === 'jailed') return;
+    if (law.handler?.isPlayer && law.phase === 'checking') this.bus.emit('law:checkClosed', { target });
+    this.cuff(handler, target, null);
+    law.captive = true;
+  }
+
+  /** Наручники — общее у ареста и плена: мозг пленника, ствол убран; первые CUFFS.time.on с их застёгивают (PrisonerBrain). */
+  private cuff(handler: Character, target: Character, reason: Violation | null): void {
+    const law = target.law;
     law.phase = 'cuffed';
     law.handler = handler;
     law.reason = reason;
     law.since = this.time;
+    law.parked = law.captive = false;
+    target.kneeling = false;
+    if (this.escortHold && handler.isPlayer) {
+      handler.cuffing = target;
+      handler.cuffOff = false;
+      handler.cuffFrom = this.time;
+      handler.cuffUntil = this.time + CUFFS.time.on;
+    }
     // Взяли снова, пока ещё выводят (мозг — пленника): прежний настоящий мозг не терять.
     if (!(target.brain instanceof PrisonerBrain)) law.savedBrain = target.brain;
     target.brain = new PrisonerBrain(target);
@@ -535,15 +615,8 @@ export class LawSystem {
     // В наручниках не упирается: конвоир и прохожие легко отталкивают.
     target.mass = PRISONER_MASS;
     target.wantX = target.wantY = 0;
-    // Задержан — уже не опасен; дело по нему (Suspects) закрыто.
+    // Задержан — уже не опасен. Дело закроет камера (closeCase): взяли за бег и отпустили — убийство остаётся за ним.
     target.hostile = false;
-    this.closeCase(target);
-    handler.say(phrase(this.rng, handler, LINES.cpArrest, target), this.time);
-    adjustLoyalty(target, LOYALTY.points.arrest, 'задержание', this.bus);
-    this.log(`${label(handler)} задержал ${who(target)} (${VIOLATION_NAMES[reason]})`, 'law');
-    if (wasPlayerCheck) this.bus.emit('law:checkClosed', { target });
-    this.onArrest?.(handler, target, fled);
-    this.onVerdict?.(handler, target, 'arrest');
   }
 
   /** Свободное место (не занято и не зарезервировано) в камере или -1. */
@@ -673,7 +746,7 @@ export class LawSystem {
     const law = c.law;
     const W = LAW.wanted;
     if (prison && c.faction === 'rebel') return c.isPlayer ? LAW.prison.playerTime : Infinity;
-    const charge: WantedCharge | null = law.reason === 'murder' ? 'murder' : law.reason === 'assault' ? 'assault' : law.wanted ? chargeOf(c) : null;
+    const charge: WantedCharge | null = law.reason === 'murder' ? 'murder' : law.reason === 'assault' ? 'assault' : law.reason === 'kidnap' ? 'kidnap' : law.wanted ? chargeOf(c) : null;
     let t = charge ? W.charges[charge].jail : c.isPlayer ? LAW.jailTime.player : LAW.jailTime.npc;
     if (c.isPlayer) t = Math.min(t, W.playerJail);
     if (law.surrendered) t *= W.surrender.jailMul;
@@ -683,15 +756,77 @@ export class LawSystem {
   /** За что сидит (статья) — для журнала. */
   private chargeName(c: Character): string {
     const r = c.law.reason;
-    return r === 'murder' || r === 'assault' ? LAW.wanted.charges[r].name : chargeDef(c).name;
+    return r === 'murder' || r === 'assault' || r === 'kidnap' ? LAW.wanted.charges[r].name : chargeDef(c).name;
   }
 
-  /** Снять розыск (отсидел, явка с повинной за мелкое, новые документы). */
+  /** Идёт ли срок ориентировки: 'enemy' — нет, для ВС он враг (hostile); 'custody' — нет, он в руках ВС; null — идёт. */
+  wantedHeld(c: Character): 'enemy' | 'custody' | null {
+    return c.law.phase !== 'none' ? 'custody' : c.hostile ? 'enemy' : null;
+  }
+
+  /**
+   * Снять розыск совсем (истёк срок, явка с повинной за мелкое, новые документы): вместе с делом, по которому его знают
+   * в лицо, — иначе «розыск снят», а патруль узнаёт снова.
+   */
   pardon(c: Character): void {
+    const charge = c.law.wanted ? chargeOf(c) : null;
+    this.unlist(c);
+    this.onCleared(c, true, charge);
+  }
+
+  /**
+   * Новый персонаж в том же теле (игрок сменил роль или возродился): ни розыска, ни дел, ни следов прежнего. Раньше снимали только
+   * розыск, а дела, метки «Кода 7» и тела убитых оставались — и новичка тут же опознавали за чужое.
+   */
+  newPerson(c: Character): void {
+    const { law } = c;
+    c.hostile = false;
+    law.crimeUntil = law.riotUntil = law.kidnapUntil = undefined;
+    law.parked = law.captive = false;
+    c.leading = c.cuffing = null;
+    c.bound = 0;
+    c.kneeling = false;
+    c.bloodyUntil = 0;
+    c.lastFired = c.lastViolent = -1e9;
+    this.zoneCurfewFined.delete(c);
+    this.releasedAt.delete(c);
+    this.orphanAt.delete(c);
+    this.pardon(c);
+    this.onNewPerson(c);
+  }
+
+  /** Скрылся под личиной (чужие документы, форма ВС): ориентировка его не касается, но дело о нём живо. */
+  conceal(c: Character): void {
+    this.unlist(c);
+    c.hostile = false;
+    this.onCleared(c, false, null);
+  }
+
+  private unlist(c: Character): void {
     c.law.wanted = false;
     c.law.wantedFor = undefined;
     c.law.surrendered = false;
     this.wantedAt.delete(c);
+  }
+
+  /** Явился с повинной: срок × surrender.jailMul, если дождётся патрульного на месте. */
+  surrender(c: Character): void {
+    c.law.surrendered = true;
+    this.surrenderAt.set(c, { x: c.x, y: c.y });
+  }
+
+  /** Явка с повинной: ушёл или напал раньше, чем взяли, — не засчитана (раньше скидка оставалась до следующего ареста). */
+  private updateSurrender(): void {
+    for (const [c, at] of this.surrenderAt) {
+      if (!c.alive || !c.law.surrendered) {
+        this.surrenderAt.delete(c);
+        continue;
+      }
+      if (c.law.phase !== 'fleeing' && (c.law.phase !== 'none' || (!c.hostile && Math.hypot(c.x - at.x, c.y - at.y) <= LAW.wanted.surrender.leave))) continue;
+      this.surrenderAt.delete(c);
+      c.law.surrendered = false;
+      if (c.isPlayer) this.log(LAW.wanted.surrender.left, 'law', { you: true });
+    }
   }
 
   /**
@@ -708,7 +843,7 @@ export class LawSystem {
     if (c.isPlayer && law.wantedFor !== prev) {
       const d = chargeDef(c);
       const term = Number.isFinite(d.term) ? `ориентировку снимут через ${Math.round(d.term / 60)} мин, если не попадётесь ВС` : 'бессрочно';
-      this.log(`Вы объявлены в розыск: ${d.name} (${'★'.repeat(d.level)}) — ${term}.`, 'law');
+      this.log(`Вы объявлены в розыск: ${d.name} (${'★'.repeat(d.level)}) — ${term}.`, 'law', { you: true });
     }
   }
 
@@ -721,21 +856,20 @@ export class LawSystem {
     for (const c of this.entities.list) {
       if (!c.alive || !c.law.wanted) continue;
       const at = this.wantedAt.get(c);
-      if (at === undefined || c.hostile || c.law.phase !== 'none') {
+      if (at === undefined || this.wantedHeld(c)) {
         this.wantedAt.set(c, this.time);
         continue;
       }
       if (this.time - at < chargeDef(c).term) continue;
-      c.law.wanted = false;
-      c.law.wantedFor = undefined;
-      this.wantedAt.delete(c);
-      if (c.isPlayer) this.log('Розыск снят: ориентировка устарела.', 'law');
+      this.pardon(c);
+      if (c.isPlayer) this.log('Розыск снят: ориентировка устарела.', 'law', { you: true });
     }
   }
 
   update(dt: number, player: Character | null): void {
     this.time += dt;
     this.updateWanted();
+    if (this.surrenderAt.size) this.updateSurrender();
     for (const c of this.entities.list) {
       const law = c.law;
       switch (law.phase) {
@@ -746,11 +880,14 @@ export class LawSystem {
             this.clear(c);
             break;
           }
-          // Игрок, которому приказали стоять, но он уходит — сопротивление.
-          if (c.isPlayer && this.time - law.since > LAW.complyGrace) {
-            const moved = Math.hypot(c.x - law.orderX, c.y - law.orderY);
-            if (moved > LAW.complyRadius) {
-              this.log(`Вы не подчинились приказу ${label(h)}!`, 'law');
+          // Игрок, которому приказали стоять, но он уходит — сопротивление. Сперва — время остановиться: стоять ему
+          // там, где он остановился, а не там, где застал приказ.
+          if (c.isPlayer) {
+            if (this.time - law.orderAt <= LAW.complyGrace) {
+              law.orderX = c.x;
+              law.orderY = c.y;
+            } else if (Math.hypot(c.x - law.orderX, c.y - law.orderY) > LAW.complyRadius) {
+              this.log(`Вы не подчинились приказу ${label(h)}!`, 'law', { you: true });
               this.startFlee(c);
             }
           }
@@ -765,11 +902,22 @@ export class LawSystem {
             this.clear(c);
             break;
           }
-          // Игрок-ВС привёл задержанного к свободной камере — заводим.
+          // Игрок-ВС привёл задержанного к свободной камере — заводим. Оставленного на месте и пленника — нет (systems/Cuffs).
           if (h.isPlayer) {
-            const cell = this.freeCell(h.x, h.y, c);
-            if (cell && Math.hypot(h.x - cell.frontX, h.y - cell.frontY) < 56) this.putInCell(c, cell);
-          }
+            const cell = law.captive || law.parked ? null : this.freeCell(h.x, h.y, c);
+            if (cell && Math.hypot(h.x - cell.frontX, h.y - cell.frontY) < 56 && Math.hypot(h.x - c.x, h.y - c.y) < LAW.escortWait) this.putInCell(c, cell);
+          } else if (!this.escorts(h, c)) {
+            // Конвоир бросил задержанного (ранен — в больницу, сорвался по вызову): подхватывает свободный ВС рядом;
+            // никого — через LAW.orphan.release с отпускают (раньше стоял в наручниках до конца игры).
+            const since = this.orphanAt.get(c) ?? this.time;
+            this.orphanAt.set(c, since);
+            if (this.time - since >= LAW.orphan.adopt && this.takeOver(c)) this.orphanAt.delete(c);
+            else if (this.time - since >= LAW.orphan.release) {
+              this.orphanAt.delete(c);
+              this.restoreBrain(c);
+              this.clear(c);
+            }
+          } else this.orphanAt.delete(c);
           break;
         }
         case 'entering': {
@@ -787,7 +935,7 @@ export class LawSystem {
               // Тюрьма: срок по статье (повстанцам — бессрочно, игроку — срок по статье), оружие — в комнату изъятого.
               law.jailUntil = this.time + term;
               this.confiscate(c);
-              this.log(`${who(c, true)} помещён в тюрьму Протектората${Number.isFinite(term) ? ` на ${Math.round(term)} с (${this.chargeName(c)})` : ' — бессрочно'}`, 'law');
+              this.log(`${who(c, true)} ${c.isPlayer ? 'помещены' : 'помещён'} в тюрьму Протектората${Number.isFinite(term) ? ` на ${Math.round(term)} с (${this.chargeName(c)})` : ' — бессрочно'}`, 'law', about(c));
             } else {
               law.jailUntil = this.time + term;
               law.wanted = false;
@@ -797,7 +945,7 @@ export class LawSystem {
               // Оружие, патроны и гранаты изымают и после срока не возвращают (раньше бандит выходил из
               // ворот Управы со стволом в руках — и его тут же задерживали снова, по кругу).
               this.confiscate(c);
-              this.log(`${who(c, true)} помещён в ${cell.common ? 'общую камеру' : 'КПЗ'} на ${Math.round(law.jailUntil - this.time)} с`, 'law');
+              this.log(`${who(c, true)} ${c.isPlayer ? 'помещены' : 'помещён'} в ${cell.common ? 'общую камеру' : 'КПЗ'} на ${Math.round(law.jailUntil - this.time)} с`, 'law', about(c));
             }
           } else if (this.time - law.since > 25) {
             // Застрял на входе — всё равно считаем посаженным.
@@ -831,7 +979,7 @@ export class LawSystem {
             }
             law.surrendered = false;
             if (cell?.prison && this.prisonGate) this.releaseSpot.set(c, this.prisonGate);
-            this.log(`${who(c, true)} отбыл срок и отпущен`, 'law');
+            this.log(`${who(c, true)} отбыл срок и отпущен`, 'law', about(c));
             if (c.isPlayer) {
               this.restoreBrain(c);
               this.clear(c);
@@ -841,6 +989,7 @@ export class LawSystem {
         case 'releasing':
           // PrisonerBrain выводит к воротам Управы и сообщает done.
           if ((c.brain as PrisonerBrain | null)?.done || this.time - law.since > 30) {
+            this.releasedAt.set(c, this.time);
             this.releaseSpot.delete(c);
             this.restoreBrain(c);
             this.clear(c);
@@ -885,8 +1034,9 @@ export class LawSystem {
     }
   }
 
-  log(text: string, kind: 'law' | 'radio' | 'world' = 'law'): void {
-    this.bus.emit('log', { text, kind });
+  /** Строка в журнал; where — о ком или где (core/journal.ts): чужое и далёкое игрок не видит. */
+  log(text: string, kind: 'law' | 'radio' | 'world' = 'law', where: LogWhere = {}): void {
+    this.bus.emit('log', { text, kind, ...where });
   }
 
   /**
@@ -898,6 +1048,11 @@ export class LawSystem {
     let n = 0;
     for (const s of cell.slots) {
       const c = s.occupant ?? s.reserved;
+      // Лоялист в КПЗ (за паспорт, бег, драку) не бежит в открытую дверь — дождётся конца срока: побег — уже розыск.
+      if (c && c.alive && !cell.prison && !c.isPlayer && c.faction !== 'rebel' && c.loyalty >= LOYALTY.uniform.min && s.occupant === c) {
+        c.say(this.rng.pick(LINES.stayInCell), this.time, 2.5);
+        continue;
+      }
       s.occupant = null;
       s.reserved = null;
       if (!c || !c.alive) continue;

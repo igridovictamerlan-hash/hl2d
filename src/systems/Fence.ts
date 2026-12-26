@@ -154,6 +154,7 @@ export class Fence {
     if (c.weapon === id && !c.inventory.has(id)) c.equip(null);
     this.ctx.ledger.pay(this, c, price, 'fenceBuy');
     if (handGoods(id)) this.wares.add(id, 1);
+    this.ctx.hotGoods?.fenced(c, id);
     this.stats.boughtIn++;
     return null;
   }

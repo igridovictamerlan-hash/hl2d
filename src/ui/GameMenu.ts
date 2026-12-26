@@ -1,7 +1,10 @@
 import { cycleNight, cycleQuality, toggle as toggleAtmo, type AtmoSettings } from '../world/atmosphere';
+import type { PlateMode } from '../config/plates';
 import { CONTROLS_GROUPS } from './HelpBar';
 import { TOUCH_HELP } from '../config/touch';
-import { ID_CARD, INTRO } from '../config/menus';
+import { ID_CARD, INTRO, TITLE_MENU } from '../config/menus';
+import { TitleScene } from './title/TitleScene';
+import { drawLogo } from './title/logo';
 
 /** Вводную о городе показываем сами один раз (дальше — пункт меню). */
 function loreSeen(): boolean {
@@ -52,10 +55,18 @@ export interface GameMenuHost {
   readonly soundMuted: boolean;
   /** Атмосфера: свет и сутки, свечение, облака, тени, дымок, плёнка (world/atmosphere.ts) — сразу видно в игре. */
   readonly atmosphere: AtmoSettings;
+  /** Умеет ли видеокарта трассировку лучей (world/rays). */
+  readonly raysPossible: boolean;
+  /** Предел кадров в секунду (0 — без предела) и следующий по кругу. */
+  readonly maxFps: number;
+  cycleFps(): void;
   setAtmosphere(s: AtmoSettings): void;
   /** Стиль пешек: пиксельные или прежние фасолины (меню «Пешки»). */
   togglePawnStyle(): void;
   readonly pawnsPixel: boolean;
+  /** Таблички с именами над людьми: все, кратко, под курсором (config/plates.ts) — следующий вид по кругу. */
+  readonly plateMode: PlateMode;
+  cyclePlates(): void;
   /** Население города: подпись уровня и следующий уровень по кругу (город пересобирается при возврате в игру). */
   readonly populationLabel: string;
   cyclePopulation(): void;
@@ -67,8 +78,10 @@ export interface GameMenuHost {
   idCard(): IdCardInfo | null;
 }
 
-type Screen = 'buttons' | 'controls' | 'confirmNew' | 'arena' | 'lore' | 'atmo';
+type Screen = 'buttons' | 'settings' | 'controls' | 'confirmNew' | 'arena' | 'lore' | 'atmo';
 type StampKind = keyof typeof ID_CARD.stamps;
+/** Пункты: графы удостоверения и кнопки заставки. */
+const ITEM = '.idc-item, .tt-btn';
 
 interface Item {
   act: string;
@@ -102,14 +115,16 @@ function barcode(code: string, w = 220, h = 34): string {
   return `<svg viewBox="0 0 ${w} ${h}" preserveAspectRatio="none" aria-hidden="true">${bars.join('')}</svg>`;
 }
 
+/** Настольная сборка (Electron): есть пункт «Выход». */
+const DESKTOP = / Electron\//.test(navigator.userAgent);
+
 /**
- * Меню игры — бумажное удостоверение гражданина на столе под лампой (лист меню M4). Главное (при
- * запуске и «Выйти в главное меню»): продолжить, новая регистрация, учения, памятка, звук, атмосфера.
- * Пауза (Esc в игре): вернуться, сохранить, сменить роль, памятка, звук, атмосфера, выйти. Слева — фото
- * своей пешки (как на карте, с оружием в руках), CID, статус, лояльность, токены, подпись, штрихкод;
- * печать — «допущен», «ожидает регистрации», «в розыске», на подтверждении новой игры — «аннулировать?».
- * Пункты — графы с квадратиком (наведение — крестик карандашом), 1–9 и ↑/↓ — выбрать. Пока меню
- * открыто, мир стоит.
+ * Меню игры. Главное (при запуске и «Выйти в главное меню») — заставка: реплеи боёв, горожане и Сопротивление против ВС,
+ * название и кнопки (ui/title). Пауза (Esc в игре) и листы главного меню (настройки, атмосфера, отряд на отряд,
+ * подтверждение новой игры) — бумажное удостоверение гражданина: слева — фото своей пешки (как на карте, с оружием в
+ * руках), CID, статус, лояльность, токены, подпись, штрихкод; печать — «допущен», «ожидает регистрации», «в розыске», на
+ * подтверждении новой игры — «аннулировать?». Пункты — графы с квадратиком (наведение — крестик карандашом), 1–9 и
+ * стрелки — выбрать. Пока меню открыто, мир стоит.
  */
 export class GameMenu {
   private readonly el: HTMLElement;
@@ -119,23 +134,38 @@ export class GameMenu {
   private note = '';
   private noteOk = true;
   private stamp: StampKind | null = null;
+  private readonly body: HTMLElement;
+  private scene: TitleScene | null = null;
+
+  /** Кадр игры под главным меню: заставка. */
+  frame(): void {
+    this.scene?.frame();
+  }
+  private logo: HTMLCanvasElement | null = null;
+  /** Каким пунктом ушли с заставки — его и подсветить, вернувшись. */
+  private from = 'continue';
+  /** Вводная открылась сама перед первой игрой: прочитал — начать. */
+  private starting = false;
 
   constructor(parent: HTMLElement, private readonly host: GameMenuHost) {
     this.el = document.createElement('div');
     this.el.className = 'game-menu';
     this.el.hidden = true;
+    this.body = document.createElement('div');
+    this.body.className = 'gm-body';
+    this.el.appendChild(this.body);
     parent.appendChild(this.el);
     this.el.addEventListener('click', (e) => {
       const b = (e.target as HTMLElement).closest('button') as HTMLButtonElement | null;
       if (b?.dataset.act) this.act(b.dataset.act);
     });
     this.el.addEventListener('mouseover', (e) => {
-      const b = (e.target as HTMLElement).closest<HTMLButtonElement>('.idc-item');
+      const b = (e.target as HTMLElement).closest<HTMLButtonElement>(ITEM);
       if (b && document.activeElement !== b) b.focus({ preventScroll: true });
     });
     // Перехват до управления игрой: цифры и стрелки в меню не должны уходить персонажу.
     window.addEventListener('keydown', (e) => this.onKey(e), true);
-    window.addEventListener('resize', () => this.isOpen && this.paintPhoto());
+    window.addEventListener('resize', () => this.isOpen && !this.isTitle && this.paintPhoto());
   }
 
   get isOpen(): boolean {
@@ -146,44 +176,71 @@ export class GameMenu {
     return this.isOpen && this.mode === 'main';
   }
 
+  /** На экране заставка (а не удостоверение или листок). */
+  private get isTitle(): boolean {
+    return this.mode === 'main' && this.screen === 'buttons';
+  }
+
   open(mode: 'main' | 'pause'): void {
     this.mode = mode;
     this.screen = 'buttons';
-    // Первый запуск — сначала вводная о городе (листок поверх удостоверения).
-    if (mode === 'main' && !loreSeen()) this.screen = 'lore';
+    this.starting = false;
+    this.from = 'continue';
     this.note = '';
-    this.stamp = null;
     this.el.hidden = false;
     this.el.classList.toggle('main', mode === 'main');
-    this.build();
+    this.body.innerHTML = '';
+    if (mode === 'main') {
+      this.scene ??= new TitleScene();
+      this.el.prepend(this.scene.el);
+      this.scene.open();
+    } else this.leaveTitle();
+    this.show();
+  }
+
+  private leaveTitle(): void {
+    this.scene?.close();
+    this.scene?.el.remove();
   }
 
   close(): void {
     this.el.hidden = true;
+    this.leaveTitle();
     if (this.el.contains(document.activeElement)) (document.activeElement as HTMLElement).blur();
   }
 
   /** Esc внутри меню: из памятки и подтверждения — назад, в паузе — продолжить. */
   back(): void {
     if (this.screen !== 'buttons') {
-      this.screen = 'buttons';
-      this.render();
+      this.starting = false;
+      this.up();
+      this.show(this.from);
     } else if (this.mode === 'pause') this.close();
+  }
+
+  /** На уровень выше: в главном меню атмосфера и памятка — внутри настроек. */
+  private up(): void {
+    const inner = this.mode === 'main' && (this.screen === 'atmo' || this.screen === 'controls');
+    this.from = this.screen === 'confirmNew' ? 'new' : this.screen;
+    this.screen = inner ? 'settings' : 'buttons';
   }
 
   private onKey(e: KeyboardEvent): void {
     if (!this.isOpen || e.code === 'Escape' || e.ctrlKey || e.metaKey || e.altKey) return;
-    const items = [...this.el.querySelectorAll<HTMLButtonElement>('.idc-item')];
+    const items = [...this.el.querySelectorAll<HTMLButtonElement>(ITEM)];
     if (!items.length) return;
     const k = items.indexOf(document.activeElement as HTMLButtonElement);
     const n = items.length;
     const confirm = e.code === 'Enter' || e.code === 'NumpadEnter' || e.code === 'Space';
-    if (e.code === 'ArrowDown' || e.code === 'ArrowUp') {
-      const d = e.code === 'ArrowDown' ? 1 : -1;
+    const next = e.code === 'ArrowDown' || (this.isTitle && e.code === 'ArrowRight');
+    const prev = e.code === 'ArrowUp' || (this.isTitle && e.code === 'ArrowLeft');
+    if (next || prev) {
+      const d = next ? 1 : -1;
       items[k < 0 ? (d > 0 ? 0 : n - 1) : (k + d + n) % n].focus();
       e.preventDefault();
-    } else if (/^(Digit|Numpad)[1-9]$/.test(e.code)) {
-      items[Number(e.code.slice(-1)) - 1]?.click();
+    } else if (/^(Digit|Numpad)[0-9]$/.test(e.code)) {
+      // 0 — десятый пункт.
+      items[(Number(e.code.slice(-1)) || 10) - 1]?.click();
       e.preventDefault();
     } else if (confirm && k < 0) {
       items[0].click();
@@ -197,6 +254,12 @@ export class GameMenu {
     const h = this.host;
     switch (a) {
       case 'continue':
+        // Первая игра — сначала вводная о городе.
+        if (this.mode === 'main' && !h.canContinue() && !loreSeen()) {
+          this.starting = true;
+          this.screen = 'lore';
+          break;
+        }
         this.close();
         h.continueGame();
         return;
@@ -225,6 +288,13 @@ export class GameMenu {
       case 'lore':
         this.screen = 'lore';
         break;
+      case 'settings':
+        this.screen = 'settings';
+        break;
+      case 'quit':
+        h.save();
+        window.close();
+        return;
       case 'sound':
         h.toggleSound();
         break;
@@ -236,13 +306,19 @@ export class GameMenu {
       case 'atmoClouds':
       case 'atmoShadows':
       case 'atmoLife':
-      case 'atmoFilm': {
-        const key = ({ atmoOn: 'on', atmoGlow: 'glow', atmoClouds: 'clouds', atmoShadows: 'shadows', atmoLife: 'life', atmoFilm: 'film' } as const)[a];
+      case 'atmoFilm':
+      case 'atmoWeather':
+      case 'atmoRays': {
+        if (a === 'atmoRays' && !h.raysPossible) break;
+        const key = ({ atmoOn: 'on', atmoGlow: 'glow', atmoClouds: 'clouds', atmoShadows: 'shadows', atmoLife: 'life', atmoFilm: 'film', atmoWeather: 'weather', atmoRays: 'rays' } as const)[a];
         h.setAtmosphere(toggleAtmo(h.atmosphere, key));
         break;
       }
       case 'atmoQuality':
         h.setAtmosphere(cycleQuality(h.atmosphere));
+        break;
+      case 'fps':
+        h.cycleFps();
         break;
       case 'atmoNight':
         h.setAtmosphere(cycleNight(h.atmosphere));
@@ -250,6 +326,9 @@ export class GameMenu {
       case 'pawns':
         h.togglePawnStyle();
         this.paintPhoto();
+        break;
+      case 'plates':
+        h.cyclePlates();
         break;
       case 'population':
         h.cyclePopulation();
@@ -270,20 +349,55 @@ export class GameMenu {
         h.leaveArena();
         return;
       case 'back':
-        this.screen = 'buttons';
-        break;
+        if (this.starting) {
+          this.close();
+          h.continueGame();
+          return;
+        }
+        this.up();
+        this.show(this.from);
+        return;
       case 'exit':
         h.save();
         this.open('main');
         return;
     }
-    this.render(a);
+    this.show(a);
   }
 
-  /** Каркас: стол, удостоверение (левая колонка — один раз за открытие, с анимацией). */
+  /** Что показать: заставку с кнопками или удостоверение с листком. focusAct — какой пункт оставить в фокусе. */
+  private show(focusAct?: string): void {
+    const title = this.isTitle;
+    this.el.classList.toggle('title', title);
+    if (title) return this.title(focusAct);
+    if (!this.card?.isConnected) this.build();
+    this.render(focusAct);
+  }
+
+  /** Заставка: название и кнопки (сцена за ними — ui/title/TitleScene.ts). */
+  private title(focusAct = 'continue'): void {
+    const T = TITLE_MENU;
+    const info = this.host.idCard();
+    const going = this.host.canContinue();
+    const button = (act: string, label: string): string => `<button type="button" class="tt-btn" data-act="${act}">${label}</button>`;
+    const who = going && info ? `<small>${esc([info.name, info.detail || info.role, info.clock.split(' · ')[0]].join(' · '))}</small>` : '';
+    this.body.innerHTML = `<h1 class="tt-logo" aria-label="Project Occupation"></h1>
+      <nav class="tt-menu" aria-label="Главное меню">
+        <button type="button" class="tt-btn primary" data-act="continue"><b>${going ? T.continue : T.start}</b>${who}</button>
+        <div class="tt-row">${going ? button('new', T.newGame) : ''}${button('arena', T.arena)}</div>
+        <div class="tt-row">${button('lore', T.lore)}${button('settings', T.settings)}${DESKTOP ? button('quit', T.quit) : ''}</div>
+      </nav>`;
+    this.logo ??= drawLogo();
+    this.logo.style.setProperty('--w', String(this.logo.width));
+    this.body.querySelector('.tt-logo')!.appendChild(this.logo);
+    (this.body.querySelector<HTMLButtonElement>(`[data-act="${focusAct}"]`) ?? this.body.querySelector<HTMLButtonElement>('.tt-btn'))?.focus({ preventScroll: true });
+  }
+
+  /** Каркас удостоверения (левая колонка — один раз за открытие, с анимацией). */
   private build(): void {
     const info = this.host.idCard();
     const main = this.mode === 'main';
+    this.stamp = null;
     const P = ID_CARD.photo;
     const photo = info
       ? `<canvas class="idc-photo-cv" style="width:${P.width}px;height:${P.height}px"></canvas>`
@@ -293,8 +407,7 @@ export class GameMenu {
       ? `<span style="color:${info.loyalty.color}" class="idc-ink">${esc(info.loyalty.name)}</span> <small>(${info.loyalty.points})</small>`
       : info ? '<small>не учитывается</small>' : dash;
     const cid = info?.cid ?? '';
-    this.el.innerHTML = `
-      ${main ? '<div class="gm-desk" aria-hidden="true"><i class="gm-lamp"></i><i class="gm-ring"></i><i class="gm-sheet a"></i><i class="gm-sheet b"></i><i class="gm-pen"></i><i class="gm-clip-loose"></i></div>' : ''}
+    this.body.innerHTML = `
       <article class="idc${info ? '' : ' blank'}" role="dialog" aria-label="${main ? 'Главное меню' : 'Пауза'}">
         <i class="idc-crease" aria-hidden="true"></i><i class="idc-dogear" aria-hidden="true"></i><i class="idc-watermark" aria-hidden="true">ВР</i>
         <section class="idc-left">
@@ -319,7 +432,6 @@ export class GameMenu {
       </article>
       <div class="idc-memo" hidden></div>`;
     this.card = this.el.querySelector('.idc')!;
-    this.render();
     this.paintPhoto();
   }
 
@@ -341,24 +453,27 @@ export class GameMenu {
     const head = `<header class="idc-top"><span class="idc-city">ВЕРХНЕРЕЧЬЕ</span><span class="idc-form">${main ? ID_CARD.form : ID_CARD.pauseForm}</span></header>
       <div class="idc-name"><span>Фамилия, имя</span><b>${info ? esc(info.name) : '<span class="idc-blank wide"></span>'}</b>${info ? `<small>${esc(info.clock)}</small>` : ''}</div>`;
     const L = ID_CARD.labels;
-    let heading = main ? ID_CARD.heading : ID_CARD.pauseHeading;
+    // В главном меню выше листа — заставка, в паузе — само удостоверение.
+    const backTo = main ? L.up : L.back;
+    let heading = main ? ID_CARD.settingsHeading : ID_CARD.pauseHeading;
     let text = '';
     let items: Item[];
     const sheet = this.screen === 'controls' || this.screen === 'lore';
     memo.hidden = !sheet;
     if (this.screen === 'lore') {
       markLoreSeen();
+      const ok = this.starting ? INTRO.go : INTRO.ok;
       memo.innerHTML = `<header><b>${INTRO.title}</b><span>${INTRO.sub}</span></header>
         <div class="idc-lore">${INTRO.text.map((t) => `<p>${esc(t)}</p>`).join('')}</div>
         <div class="idc-lore-who">${INTRO.who.map(([k, v]) => `<div><b>${esc(k)}</b><span>${esc(v)}</span></div>`).join('')}</div>
-        <nav class="idc-menu"><button type="button" class="idc-item primary" data-act="back"><span class="box"></span><span class="lbl">${INTRO.ok}</span><kbd>1</kbd></button></nav>`;
-      items = [{ act: 'back', label: INTRO.ok, primary: true }];
+        <nav class="idc-menu"><button type="button" class="idc-item primary" data-act="back"><span class="box"></span><span class="lbl">${ok}</span><kbd>1</kbd></button></nav>`;
+      items = [{ act: 'back', label: ok, primary: true }];
       heading = 'ВВОДНАЯ ПРИЛОЖЕНА · ОЗНАКОМЬТЕСЬ';
     } else if (this.screen === 'controls') {
       memo.innerHTML = `<header><b>${ID_CARD.controlsTitle}</b><span>приложение к форме 17</span></header>
         <div class="idc-memo-cols">${(document.body.classList.contains('touch') ? TOUCH_HELP : CONTROLS_GROUPS).map(([title, rows]) => `<section><h4>${esc(title)}</h4>${rows.map(([k, v]) => `<div><kbd>${esc(k)}</kbd><span>${esc(v)}</span></div>`).join('')}</section>`).join('')}</div>
-        <nav class="idc-menu"><button type="button" class="idc-item primary" data-act="back"><span class="box"></span><span class="lbl">${L.back}</span><kbd>1</kbd></button></nav>`;
-      items = [{ act: 'back', label: L.back, primary: true }];
+        <nav class="idc-menu"><button type="button" class="idc-item primary" data-act="back"><span class="box"></span><span class="lbl">${backTo}</span><kbd>1</kbd></button></nav>`;
+      items = [{ act: 'back', label: backTo, primary: true }];
       heading = 'ПАМЯТКА ПРИЛОЖЕНА · ОЗНАКОМЬТЕСЬ';
     } else if (this.screen === 'confirmNew') {
       text = ID_CARD.confirmNew;
@@ -367,7 +482,7 @@ export class GameMenu {
     } else if (this.screen === 'arena') {
       text = ID_CARD.arenaText;
       heading = 'НАПРАВЛЕНИЕ НА УЧЕНИЯ';
-      items = [{ act: 'arenaRebel', label: L.arenaRebel, primary: true }, { act: 'arenaCombine', label: L.arenaCombine }, { act: 'back', label: L.back }];
+      items = [{ act: 'arenaRebel', label: L.arenaRebel, primary: true }, { act: 'arenaCombine', label: L.arenaCombine }, { act: 'back', label: backTo }];
     } else if (this.screen === 'atmo') {
       // Атмосфера: общий выключатель, качество (пресет эффектов), ночь, эффекты по отдельности.
       const A = h.atmosphere;
@@ -379,13 +494,16 @@ export class GameMenu {
       items = [
         { act: 'atmoOn', label: T.on, on: A.on, value: onoff(A.on) },
         { act: 'atmoQuality', label: T.quality, value: `${T.qualities[A.quality]}${A.auto ? ` · ${T.auto}` : ''}`, dim: off, cycle: true },
+        { act: 'fps', label: T.fps, value: h.maxFps ? `${h.maxFps} В СЕКУНДУ` : T.noFps, cycle: true },
+        { act: 'atmoRays', label: T.rays, on: h.raysPossible && A.rays, value: h.raysPossible ? onoff(A.rays) : T.noRays, dim: off || A.quality !== 'high' || !h.raysPossible },
         { act: 'atmoNight', label: T.night, value: T.nights[A.night], dim: off, cycle: true },
         { act: 'atmoGlow', label: T.glow, on: A.glow, value: onoff(A.glow), dim: off },
         { act: 'atmoClouds', label: T.clouds, on: A.clouds, value: onoff(A.clouds), dim: off },
         { act: 'atmoShadows', label: T.shadows, on: A.shadows, value: onoff(A.shadows) },
         { act: 'atmoLife', label: T.life, on: A.life, value: onoff(A.life), dim: off },
         { act: 'atmoFilm', label: T.film, on: A.film, value: onoff(A.film), dim: off },
-        { act: 'back', label: L.back, primary: true },
+        { act: 'atmoWeather', label: T.weather, on: A.weather, value: onoff(A.weather), dim: off },
+        { act: 'back', label: backTo, primary: true },
       ];
     } else {
       const sound: Item = { act: 'sound', label: L.sound, on: !h.soundMuted, value: h.soundMuted ? 'ВЫКЛ' : 'ВКЛ' };
@@ -393,20 +511,19 @@ export class GameMenu {
       const light: Item = { act: 'atmo', label: L.light, on: A.on, value: A.on ? ID_CARD.atmo.qualities[A.quality] : 'ВЫКЛ' };
       const people: Item = { act: 'population', label: L.population, value: h.populationLabel };
       const pawns: Item = { act: 'pawns', label: L.pawns, value: h.pawnsPixel ? L.pawnsPixel : L.pawnsBean };
+      const plates: Item = { act: 'plates', label: L.plates, value: ID_CARD.plateModes[h.plateMode], cycle: true };
       items = main
         ? [
-            { act: 'continue', label: h.canContinue() ? L.continue : L.register, primary: true },
-            ...(h.canContinue() ? [{ act: 'new', label: L.newGame }] : []),
-            { act: 'lore', label: INTRO.item },
-            { act: 'arena', label: L.arena },
-            { act: 'controls', label: L.controls },
             sound,
             light,
             pawns,
+            plates,
             people,
+            { act: 'controls', label: L.controls },
+            { act: 'back', label: backTo, primary: true },
           ]
         : h.inArena
-          ? [{ act: 'continue', label: L.resume, primary: true }, { act: 'controls', label: L.controls }, sound, light, pawns, { act: 'leaveArena', label: L.leaveArena }]
+          ? [{ act: 'continue', label: L.resume, primary: true }, { act: 'controls', label: L.controls }, sound, light, pawns, plates, { act: 'leaveArena', label: L.leaveArena }]
           : [
               { act: 'continue', label: L.resume, primary: true },
               { act: 'save', label: L.save },
@@ -415,6 +532,7 @@ export class GameMenu {
               sound,
               light,
               pawns,
+              plates,
               people,
               { act: 'exit', label: L.exit },
             ];

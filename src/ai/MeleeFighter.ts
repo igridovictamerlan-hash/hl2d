@@ -5,6 +5,7 @@ import type { AiContext } from './AiContext';
 import type { Mover } from './Mover';
 import { MELEE } from '../config/melee';
 import { faceTowards } from './facing';
+import { MartialFighter } from './MartialFighter';
 
 type Mode = 'circle' | 'press' | 'back' | 'guard';
 
@@ -29,6 +30,8 @@ export class MeleeFighter {
   private dir: 1 | -1 = 1;
   private seen: MeleeAttack | null = null;
   private stuck = 0;
+  /** Часть мира martial: дерётся по своей школе. */
+  private art: MartialFighter | null = null;
 
   constructor(private readonly self: Character) {}
 
@@ -37,6 +40,7 @@ export class MeleeFighter {
     const { self } = this;
     const A = MELEE.ai;
     const melee = ctx.combat.melee;
+    if (melee.arts) return (this.art ??= new MartialFighter(self)).tick(o, ctx, mover, walk, dt);
     const rng = ctx.rng;
     const now = ctx.combat.now;
     const m = self.melee;

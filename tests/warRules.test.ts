@@ -15,6 +15,7 @@ import { CP_UNIT, REBEL_UNIT, cpUnit, rebelUnitOf } from '../src/config/factions
 import { WAR } from '../src/config/war';
 import { ROSTER } from '../src/config/roster';
 import { T } from '../src/world/tiles';
+import { lineOfSight } from '../src/world/visibility';
 
 type Sim = ReturnType<typeof makeSim>;
 
@@ -137,8 +138,8 @@ describe('КПП', () => {
     }
     run(sim, 0.5);
     sim.war.startCapture(f);
-    run(sim, WAR.capture.secure + 30, () => f.owner === 'rebels');
-    expect(f.owner).toBe('rebels');
+    run(sim, 40, () => f.held === 2);
+    expect(f.held).toBe(2);
     const gate = men.filter((r) => {
       const p = (r.brain as RebelBrain).post;
       return p && spots.some((s) => s.x === p.x && s.y === p.y);
@@ -149,6 +150,51 @@ describe('КПП', () => {
     expect(gate.some((r) => r.profession === 'commando')).toBe(true);
     expect(gate.every((r) => r.maxHealth >= WAR.capture.gateHold.minHp)).toBe(true);
     expect(gate.some((r) => r.rank === REBEL_UNIT.recruit)).toBe(false);
+  });
+
+  test('волна выходит в город через все выходы проходной звеньями, в боковые — больше', () => {
+    const sim = makeSim(12345);
+    const f = sim.war.fronts[0];
+    const n = new Map<{ x: number; y: number }, number>();
+    for (let k = 0; k < WAR.exits.team * 6; k++) {
+      const e = sim.war.pickCityExit(f)!;
+      n.set(e, (n.get(e) ?? 0) + 1);
+    }
+    expect(n.size).toBe(4);
+    for (const v of n.values()) expect(v % WAR.exits.team).toBe(0);
+    expect(Math.max(...n.values())).toBeLessThanOrEqual(WAR.exits.team * WAR.exits.flank);
+  });
+
+  test('КПП взят — часовой из города не бежит к посту один, а ждёт группу не на виду у выходов', () => {
+    const sim = makeSim(12345, { features: { careful: true } });
+    spawnPopulation(sim.ctx, 0);
+    sim.war.command.paused = true;
+    sim.war.reinforcements = false;
+    const f = sim.war.fronts[0];
+    const men = sim.ctx.entities.list.filter((c) => c.brain instanceof CpBrain && c.brain.front === f.index && c.brain.guardPost);
+    const M = WAR.retakeMuster;
+    expect(men.length).toBeGreaterThanOrEqual(M.group);
+    const a = sim.nav.nearestWalkable(f.apron.x + 500, f.apron.y, 8);
+    const [one, ...rest] = men;
+    one.x = sim.nav.worldX(a);
+    one.y = sim.nav.worldY(a);
+    // КПП наш — прежнее правило: в тишине ждать нечего.
+    expect(sim.war.postWait(one, (one.brain as CpBrain).guardPost!)).toBeNull();
+    f.owner = 'rebels';
+    f.held = 2;
+    const spot = sim.war.postWait(one, (one.brain as CpBrain).guardPost!)!;
+    expect(spot).not.toBeNull();
+    expect(sim.war.inCity(spot.x, spot.y)).toBe(true);
+    for (const e of f.cityExits) expect(lineOfSight(sim.map, spot.x, spot.y, e.x, e.y)).toBe(false);
+    // Собралась группа — идут вместе.
+    let go = false;
+    for (const c of rest.slice(0, M.group - 1)) {
+      c.x = one.x;
+      c.y = one.y;
+      go = sim.war.postWait(c, (c.brain as CpBrain).guardPost!) === null;
+    }
+    expect(go).toBe(true);
+    expect(sim.war.postWait(one, (one.brain as CpBrain).guardPost!)).toBeNull();
   });
 
   test('OTA идут на КПП, где больше всего повстанцев', () => {
@@ -287,7 +333,8 @@ describe('место преступления', () => {
     console.log(`осмотр тела через ${t.toFixed(0)} с`);
     expect(corpse.scanned).toBe(true);
     const o = scene.officer!;
-    const near = () => Math.hypot(o.x - scene.x, o.y - scene.y) < scene.r + 30;
+    // «У ленты» — у края оцепления (оно прямоугольное: до угла от середины дальше, чем до стороны).
+    const near = () => scene.edge.some((e) => Math.hypot(o.x - e.x, o.y - e.y) < 30);
     run(sim, 25, near);
     expect(near()).toBe(true);
     // Через holdAfter после обоих осмотров (медику ещё дойти) оцепление снимают — раньше maxTime; офицер

@@ -2,6 +2,7 @@ import type { GameMap, Poi } from './GameMap';
 import { SOLID, T } from './tiles';
 import { hash2 } from '../core/rng';
 import { FURNITURE } from '../config/furniture';
+import { benchPlans } from './workshopPlan';
 
 export type FurnitureKind =
   | 'bed' | 'bed_double' | 'cot' | 'nightstand' | 'bookshelf' | 'dresser' | 'stove' | 'crate' | 'plant'
@@ -10,7 +11,9 @@ export type FurnitureKind =
   // Торговое оборудование (POI shop_fixture): прилавок, витрина со стеклом, барная стойка, стеллаж у стены, островной,
   // холодильник-витрина, вешалка с одеждой, газетная стойка, перфопанель, примерочная, зеркало, столик кафе.
   | 'counter' | 'glass_case' | 'bar' | 'wall_shelf' | 'gondola' | 'cooler' | 'clothes_rail' | 'news_stand' | 'pegboard'
-  | 'fitting_booth' | 'mirror' | 'cafe_table';
+  | 'fitting_booth' | 'mirror' | 'cafe_table'
+  // Верстак цеха штаба ТС (world/workshopPlan.ts).
+  | 'workbench';
 
 /** Вид оборудования лавки (POI shop_fixture, sub) → предмет. */
 export const FIXTURE_FURNITURE: Record<string, FurnitureKind> = {
@@ -58,11 +61,14 @@ export function furnishMap(map: GameMap): Furniture[] {
   const fixtures = map.poisOf('shop_fixture');
   const within = (q: Poi, p: Poi) => q.x >= p.x && q.y >= p.y && q.x + (q.w ?? 1) <= p.x + (p.w ?? 1) && q.y + (q.h ?? 1) <= p.y + (p.h ?? 1);
   /** Рецепт по назначению и полосе достатка (kitchen_slum, …), иначе общий. */
+  /** Просторный город: дома и общежития обставлены настоящей мебелью (POI furn, config/homeFurniture.ts). */
+  const real = map.poisOf('furn').length > 0;
   const recipeOf = (kind: string, p: Poi) => {
     const d = map.districtAt(p.x, p.y);
     return d && FURNITURE.recipes[`${kind}_${d}`] ? `${kind}_${d}` : kind;
   };
   for (const p of map.pois) {
+    if (real && (p.type === 'home' || p.type === 'dorm_common' || p.type === 'dorm_table' || p.type === 'villa_living' || (p.type === 'room' && p.sub !== 'shop'))) continue;
     switch (p.type) {
       case 'home':
         // Квартира и комната коммуналки обставлены по комнатам (POI room).
@@ -100,6 +106,14 @@ export function furnishMap(map: GameMap): Furniture[] {
         const pre = map.pois
           .filter((t) => (t.type === 'cwu_head_desk' || t.type === 'cwu_hire' || t.type === 'ration_line' || t.type === 'cwu_store') && inside(t))
           .map((t) => ({ x: (t.x + 0.5) * ts - cx, y: (t.y + 0.5) * ts - cy, w: cx * 2, h: cy * 2 + ts }));
+        // Верстаки цеха (systems/Workshop.ts) — и место рабочих у них.
+        if (p.type === 'cwu_production') {
+          for (const b of benchPlans(map)) {
+            out.push({ kind: 'workbench', x: b.x, y: b.y, w: b.w, h: b.h, rot: b.rot, variant: hash2(Math.round(b.x), Math.round(b.y), 11) });
+            pre.push({ x: b.x - 8, y: b.y - 8, w: b.w + 16, h: b.h + 16 });
+            for (const s of b.stands) pre.push({ x: s.x - 9, y: s.y - 9, w: 18, h: 18 });
+          }
+        }
         furnishRoom(map, p, p.type, out, pre);
         break;
       }
@@ -130,9 +144,11 @@ export function furnishMap(map: GameMap): Furniture[] {
         const [a, b] = FURNITURE.sizes.desk;
         const C = FURNITURE.sizes.chair;
         const x = (p.x + 0.5) * ts - a / 2;
-        const y = p.y * ts + 1;
-        out.push({ kind: 'desk', x, y, w: a, h: b, rot: 0, variant: hash2(p.x, p.y, 5) });
-        out.push({ kind: 'chair', x: (p.x + 0.5) * ts - C[0] / 2, y: y + b + 1, w: C[0], h: C[1], rot: 2, variant: 0 });
+        // Под столом стена (Управу повернули) — стул с другой стороны.
+        const flip = map.isSolid(p.x, p.y + 1) && !map.isSolid(p.x, p.y - 1);
+        const y = flip ? (p.y + 1) * ts - 1 - b : p.y * ts + 1;
+        out.push({ kind: 'desk', x, y, w: a, h: b, rot: flip ? 2 : 0, variant: hash2(p.x, p.y, 5) });
+        out.push({ kind: 'chair', x: (p.x + 0.5) * ts - C[0] / 2, y: flip ? y - C[1] - 1 : y + b + 1, w: C[0], h: C[1], rot: flip ? 0 : 2, variant: 0 });
         break;
       }
       case 'ota_spot': {

@@ -805,6 +805,8 @@ export class Relations {
     if (!c.alive || c.downed || c.isPlayer || !(c.brain instanceof CitizenBrain) || c.law.phase !== 'none' || c.asleep) return;
     const b = c.brain;
     const st = b.fsm.current;
+    // Дерётся или глазеет на драку — не до приветствий.
+    if (this.ctx.combat.melee.arts && (st === 'brawl' || b.ring)) return;
     const now = this.now;
     const ps = this.psy(c.pid);
     const S = RELATIONS.social;
@@ -963,6 +965,7 @@ export class Relations {
   private greet(c: Character, b: CitizenBrain, o: Character, bd: Bond, tier: Tier): boolean {
     const S = RELATIONS.scan;
     const now = this.now;
+    if (this.ctx.combat.melee.arts && this.ctx.brawls?.fighting(o)) return false;
     const per = this.persona(c);
     const k = gk(5, c.pid, o.pid);
     if (now < (this.cool.get(k) ?? 0)) return false;
@@ -1220,6 +1223,11 @@ export class Relations {
     this.event('greet', p, npc);
     this.sociable(npc, RELATIONS.social.gain.greet);
     return fmt(this.pick(npc, list, p), { bname: first(p), aname: first(npc) });
+  }
+
+  /** Только что попросил у игрока поесть (второй E — угостить). */
+  asksFood(npc: Character): boolean {
+    return (this.psyches.get(npc.pid)?.askUntil ?? 0) > this.now;
   }
 
   /**
@@ -1480,23 +1488,42 @@ export class Relations {
 
   /** Связи и душевное состояние для сохранения (возраст воспоминаний — в секундах: время игры при загрузке с нуля). */
   serialize(): SocialSave {
+    const g = this.pack();
+    for (;;) {
+      const r = g.next();
+      if (r.done) return r.value;
+    }
+  }
+
+  /** То же по частям (автосохранение): между порциями — next(), по save.portion связей; отношения меняются медленно, порции могут идти в разные тики. */
+  *pack(): Generator<void, SocialSave> {
     const K = RELATIONS.save;
-    const now = this.now;
+    let left = K.portion;
     const bonds: SocialSave['bonds'] = [];
     const pids = new Set<number>();
     for (const [a, row] of this.bonds) {
       for (const [b, bd] of row) {
+        if (--left <= 0) {
+          left = K.portion;
+          yield;
+        }
         if (bd.fam < K.minFam && !bd.mem.length) continue;
         if (bonds.length >= K.max) break;
         this.settle(a, bd);
-        const mem = bd.mem.slice(-K.memories).map((m) => [m.kind, Math.max(0, Math.round(now - m.at)), Math.round(m.w)] as [MemKind, number, number]);
+        const mem = bd.mem.slice(-K.memories).map((m) => [m.kind, Math.max(0, Math.round(this.now - m.at)), Math.round(m.w)] as [MemKind, number, number]);
         bonds.push([a, b, Math.round(bd.opinion * 10) / 10, Math.round(bd.fam), bd.flags, mem]);
         pids.add(a);
         pids.add(b);
       }
     }
     const names: [number, string][] = [];
-    for (const pid of pids) names.push([pid, this.nameOf(pid)]);
+    for (const pid of pids) {
+      if (--left <= 0) {
+        left = K.portion;
+        yield;
+      }
+      names.push([pid, this.nameOf(pid)]);
+    }
     const social: [number, number][] = [];
     for (const [pid, ps] of this.psyches) if (pids.has(pid)) social.push([pid, Math.round(ps.social)]);
     return { v: 1, names, bonds, social };

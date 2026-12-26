@@ -1,4 +1,6 @@
 /** Описание системы — docs/underground.md. */
+import { banditFight, newBanditFight } from '../Tactics';
+import { GANG_AID } from '../../config/gangAid';
 import { ARSENAL } from '../../config/arsenal';
 import type { Brain } from '../Brain';
 import type { AiContext } from '../AiContext';
@@ -20,10 +22,12 @@ import { cpUnit } from '../../config/factions';
 import { CHARACTER } from '../../config/entities';
 import { COMBAT } from '../../config/combat';
 import { INSURGENCY, PARTISANS } from '../../config/underground';
+import { REAR } from '../../config/uprising';
+import { Backstab } from '../Backstab';
 import { poiWorld } from '../../systems/Population';
 
-export type AgentMission = 'assassinate' | 'jailbreak' | 'riot' | 'requisition' | 'prison' | 'hunt';
-export type AgentMode = 'base' | 'dress' | 'mission' | 'return';
+export type AgentMission = 'assassinate' | 'jailbreak' | 'riot' | 'requisition' | 'prison' | 'hunt' | 'backstab';
+export type AgentMode = 'base' | 'dress' | 'mission' | 'return' | 'aid';
 
 /**
  * Спецагент сопротивления (один на сервер). Из схрона через люк: для покушения и взлома КПЗ сперва
@@ -31,12 +35,19 @@ export type AgentMode = 'base' | 'dress' | 'mission' | 'return';
  * проверяют. Свежего тела нет — идёт под своей гражданской личиной («по наряду» без формы не выдадут —
  * тогда бунт). Миссии: покушение на Коменданта и
  * высших чинов (CMD.EPU, SU.INSP, PCU.OFC) — вплотную достаёт ствол (маскировка слетает) и стреляет;
+ * при красном коде (systems/RearWar) — в форме ВС из запасов схрона бьёт ВС в спину (backstab, ai/Backstab);
  * взлом камеры КПЗ или клетки — все сбегают; бунт горожан на площади. Потом — к люку и вниз.
  */
 export class AgentBrain implements Brain {
   readonly mover = new Mover(CHARACTER.walkSpeed);
   readonly gunner: Gunner;
   readonly travel = new HatchTravel();
+  /** Бой из укрытий (Tactics.banditFight). */
+  private readonly bandit = newBanditFight();
+  /** Выручка своего (режим aid). */
+  aidMate: Character | null = null;
+  private aidQuiet = 0;
+  private aidUntil = 0;
   mode: AgentMode = 'base';
   mission: AgentMission | null = null;
   target: Character | null = null;
@@ -56,12 +67,16 @@ export class AgentBrain implements Brain {
   private restUntil: number;
   private repath = 0;
   private idle = 0;
+  /** Красный код: когда снова наверх (-1 — не назначено). */
+  private rearRest = -1;
   /** Ставит растяжку у выбитой двери (прикрыть побег) — потом домой. */
   private planting = false;
   /** Штурм тюрьмы вместе с подпольем (миссия prison). */
   private assault: PrisonAssault | null = null;
   /** Охота на патруль ВС вместе с подпольем (миссия hunt). */
   private hunt: HuntAmbush | null = null;
+  /** Красный код: в форме ВС, со спины (миссия backstab). */
+  stab: Backstab | null = null;
   /** Итоги (для тестов и отладки). */
   stats = { dressed: 0, assassinations: 0, jailbreaks: 0, riots: 0, requisitions: 0 };
 
@@ -147,6 +162,23 @@ export class AgentBrain implements Brain {
     this.travel.start(self, ctx, this.mover, spot);
   }
 
+  /** Красный код: форма ВС — из запасов схрона, наверх и бить в спину (ai/Backstab). */
+  startStab(self: Character, ctx: AiContext): boolean {
+    // Уже в форме ВС — в ней и идёт.
+    if (!coverAuthority(self) && !ctx.rearWar.uniform(self)) return false;
+    this.travel.stop(this.mover);
+    this.mission = 'backstab';
+    this.mode = 'mission';
+    this.target = null;
+    this.cell = null;
+    this.backup = false;
+    this.partner = null;
+    this.stab = new Backstab();
+    this.missionUntil = ctx.combat.now + REAR.agent.life;
+    self.say(ctx.rng.pick(PARTISANS.lines.agent), ctx.law.now, 2);
+    return true;
+  }
+
   /** Прикрыть ведущего спецагента на его миссии: переодеться (если надо) и держаться рядом. */
   joinBackup(self: Character, ctx: AiContext, lead: Character, mission: AgentMission): void {
     const lb = lead.brain as AgentBrain;
@@ -191,6 +223,11 @@ export class AgentBrain implements Brain {
       }
     }
     this.dressAt = this.corpse ? { x: this.corpse.x, y: this.corpse.y } : null;
+    // Тела нет — форма из запасов схрона (их немного: REAR.agent.spare).
+    if (!this.dressAt && this.mission !== 'requisition' && ctx.rearWar?.spare(self)) {
+      this.beginMission(self, ctx);
+      return;
+    }
     if (!this.dressAt) {
       this.goUndressed(self, ctx);
       return;
@@ -238,6 +275,7 @@ export class AgentBrain implements Brain {
 
   private goHome(self: Character, ctx: AiContext): void {
     this.planting = false;
+    this.stab = null;
     this.mode = 'return';
     this.mission = null;
     this.target = null;
@@ -254,6 +292,8 @@ export class AgentBrain implements Brain {
     if (this.mission === 'prison' && this.mode === 'mission' && this.assault) PrisonAssault.resist(self, ctx, ctx.insurgency.groupOf(self), this.assault.spot);
     if (this.mission === 'hunt' && this.mode === 'mission') HuntAmbush.resist(self, ctx, ctx.insurgency.groupOf(self));
     if (self.disguised && complyWithCp(self, this.mover, dt)) return;
+    // По городу — в обход ВС, переулками; в форме ВС — как все они.
+    if (ctx.prowls?.enabled) this.mover.extraCost = ctx.prowls.shy(self);
     const A = PARTISANS.agent;
     const now = ctx.combat.now;
     // Скрытен: стреляет только на покушении или если ранили.
@@ -262,7 +302,8 @@ export class AgentBrain implements Brain {
     const hunting = this.mode === 'mission' && this.mission === 'hunt';
     this.gunner.holdFire = prison || hunting
       ? PrisonAssault.holdFire(ctx.insurgency.groupOf(self), hurt)
-      : !(hurt || (this.mode === 'mission' && this.mission === 'assassinate' && this.fightUntil > 0));
+      : this.stab && this.mission === 'backstab' ? !(this.stab.striking || (hurt && !self.disguised))
+      : !(hurt || this.mode === 'aid' || (this.mode === 'mission' && this.mission === 'assassinate' && this.fightUntil > 0));
     const fighting = this.gunner.update(self, ctx, dt);
     // Под личиной ствол в кармане, пока не стреляет (огонь запрещён — тоже, даже если цель на виду).
     if (self.disguised && self.weapon && (!this.gunner.target || this.gunner.holdFire)) ctx.combat.equip(self, null);
@@ -272,7 +313,14 @@ export class AgentBrain implements Brain {
 
     switch (this.mode) {
       case 'base': {
-        if (now >= this.restUntil && ctx.insurgency.canRunAgent()) {
+        if (ctx.rearWar?.active) {
+          // Красный код: переоделся — и наверх.
+          if (this.rearRest < 0) this.rearRest = now + ctx.rng.range(REAR.agent.rest[0], REAR.agent.rest[1]) + REAR.agent.dress;
+          if (now >= this.rearRest && self.health > self.maxHealth * 0.7) {
+            this.rearRest = -1;
+            if (this.startStab(self, ctx)) break;
+          }
+        } else if (now >= this.restUntil && ctx.insurgency.canRunAgent()) {
           this.restUntil = now + ctx.rng.range(A.rest[0], A.rest[1]);
           if (!this.start(self, ctx)) this.restUntil = now + 10;
           break;
@@ -319,6 +367,28 @@ export class AgentBrain implements Brain {
         }
         this.updateMission(self, ctx, dt, fighting);
         break;
+      case 'aid': {
+        // Выручка своего (systems/GangAid): к нему; бой — из укрытий и на ходу; свой выбыл или затихло — к люку.
+        const m = this.aidMate;
+        if (fighting && this.gunner.target) {
+          this.fightMove(self, ctx, dt);
+          this.aidQuiet = 0;
+          break;
+        }
+        this.aidQuiet += dt;
+        const busy = !!m && m.alive && !m.downed && m.law.phase === 'none' && ctx.map.levelAt(m.x, m.y) === 'city';
+        if (!busy || this.aidQuiet > GANG_AID.underground.quiet || now > this.aidUntil) {
+          this.goHome(self, ctx);
+          break;
+        }
+        this.mover.speed = CHARACTER.runSpeed * 0.85;
+        if (Math.hypot(m!.x - self.x, m!.y - self.y) > GANG_AID.underground.close && (this.repath <= 0 || this.mover.status === 'idle' || this.mover.status === 'failed' || this.mover.status === 'arrived')) {
+          this.repath = 1.2;
+          const a = ctx.nav.nearestWalkable(m!.x, m!.y, 3);
+          if (a >= 0) this.mover.goTo(self, ctx, a);
+        }
+        break;
+      }
       case 'return': {
         const st = this.travel.update(self, ctx, this.mover, dt);
         if (st === 'arrived' || (st === 'failed' && ctx.map.levelAt(self.x, self.y) === 'sewer')) {
@@ -338,6 +408,27 @@ export class AgentBrain implements Brain {
     if (!this.gunner.look(self, ctx, dt)) faceMovement(self, ctx, dt);
   }
 
+  /** Бой: из укрытий и на ходу (Tactics.banditFight), не стоя посреди улицы; без операций ВС — стоя, как раньше. */
+  private fightMove(self: Character, ctx: AiContext, dt: number): void {
+    // Свой тяжело ранен рядом — оттащить из-под огня и поднять (Tactician.rescue: в бою — если лежит близко).
+    if (this.bandit.tactics.rescue(self, ctx, this.gunner, this.mover, dt)) return;
+    if (ctx.response?.enabled && ctx.map.levelAt(self.x, self.y) === 'city' && banditFight(self, ctx, this.gunner, this.mover, this.bandit, dt)) return;
+    this.mover.stop();
+  }
+
+  /** Свой рядом в перестрелке с ВС (systems/GangAid) — на выручку (см. UndergroundBrain.startAid). */
+  startAid(self: Character, ctx: AiContext, mate: Character): void {
+    this.mode = 'aid';
+    this.aidMate = mate;
+    this.aidQuiet = 0;
+    this.aidUntil = ctx.combat.now + GANG_AID.underground.time;
+    this.mission = null;
+    this.target = null;
+    this.travel.stop(this.mover);
+    this.repath = 0;
+    void self;
+  }
+
   /**
    * Прикрытие ведущего: держаться в backupGap px за ним; ведущий открыл огонь по цели — тоже огонь;
    * ведущий ушёл или погиб — к люку.
@@ -355,12 +446,12 @@ export class AgentBrain implements Brain {
       // Ведущий стреляет — поддержать огнём.
       this.target = t;
       this.fightUntil = pb.fightUntil;
-      if (!this.gunner.target) {
+      if (!this.gunner.target && !t.downed && !t.surrendering) {
         const w = ctx.combat.bestWeapon(self, Math.hypot(t.x - self.x, t.y - self.y));
         if (w) ctx.combat.equip(self, w);
-        this.gunner.target = t;
+        this.gunner.engage(t);
       }
-      if (fighting && this.gunner.target) this.mover.stop();
+      if (fighting && this.gunner.target) this.fightMove(self, ctx, dt);
       else if (this.repath <= 0) {
         this.repath = 1;
         const a = ctx.nav.nearestWalkable(t.x, t.y, 3);
@@ -387,6 +478,11 @@ export class AgentBrain implements Brain {
   }
 
   private updateMission(self: Character, ctx: AiContext, dt: number, fighting: boolean): void {
+    if (this.mission === 'backstab') {
+      const on = !!this.stab && ctx.rearWar.active && ctx.combat.now < this.missionUntil && this.stab.step(self, ctx, this.travel, this.mover, this.gunner, dt);
+      if (!on) this.goHome(self, ctx);
+      return;
+    }
     const A = PARTISANS.agent;
     const now = ctx.combat.now;
     const city = ctx.map.levelAt(self.x, self.y) === 'city';
@@ -421,7 +517,7 @@ export class AgentBrain implements Brain {
       if (this.fightUntil > 0) {
         // Покушение идёт: стоит и стреляет, пока цель жива (не дольше fight с).
         if (now > this.fightUntil) this.goHome(self, ctx);
-        else if (fighting && this.gunner.target) this.mover.stop();
+        else if (fighting && this.gunner.target) this.fightMove(self, ctx, dt);
         else if (this.repath <= 0) {
           this.repath = 1;
           const a = ctx.nav.nearestWalkable(t.x, t.y, 3);
@@ -435,7 +531,7 @@ export class AgentBrain implements Brain {
         this.travel.stop(this.mover);
         const w = ctx.combat.bestWeapon(self, d);
         if (w) ctx.combat.equip(self, w);
-        this.gunner.target = t;
+        this.gunner.engage(t);
         this.fightUntil = now + A.fight;
         return;
       }

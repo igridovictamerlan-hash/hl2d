@@ -22,6 +22,12 @@ export type ItemId =
   | 'provisions'
   | 'newspaper'
   | 'soap'
+  | 'cash'
+  | 'watch'
+  | 'jewelry'
+  | 'silver'
+  | 'camera'
+  | 'records'
   | 'flowers'
   | 'ammo_pistol'
   | 'ammo_smg'
@@ -37,6 +43,7 @@ export type ItemId =
   | 'forged_pass'
   | GrenadeId
   | 'lockpick'
+  | 'cuffs'
   | GearId
   | WeaponId;
 
@@ -49,8 +56,15 @@ export type GearId = 'vest' | 'coat' | 'cap' | ClothId | UniformId;
  * (ClothSlot). Броня надевается поверх одежды.
  */
 export type GearSlot = 'head' | 'face' | 'torso' | 'back' | ClothSlot;
+/**
+ * Зоны головы (GEAR.zones): макушка — убор или шлем, глаза — очки, противогаз, визор, рот — платок, балаклава,
+ * противогаз, закрытый шлем. Две вещи на одну зону вместе не носят: надел шлем — шляпа в рюкзак (systems/Gear.clashes).
+ */
+export type GearZone = 'crown' | 'eyes' | 'mouth';
 export interface GearDef {
   slot: GearSlot;
+  /** Какие зоны головы занимает (GEAR.zones; нет — ни одной: одежда на теле, броня, рюкзак). */
+  zones?: readonly GearZone[];
   /** Одежда: что вещь даёт комплекту пешки (ClothesLook) и достаток (цена, ателье, кто носит). */
   cloth?: Partial<ClothesLook>;
   /** Часть формы (config/uniforms.ts): что вещь даёт комплекту формы пешки (KitLook). */
@@ -157,6 +171,8 @@ export interface WeaponDef {
   kickSide: number;
   kickMax: number;
   shake: number;
+  /** Вес, кг: нагрузка (config/body.ts) и поворот ствола — тяжёлый ствол поворачивается и поднимается после бега медленнее. */
+  weight: number;
   /** Удар ножом в спину — × этот множитель и без брони (0 — не нож). */
   backstab?: number;
   /** РПГ: ракета взрывается при попадании (радиус и урон — GRENADE × blastMul). */
@@ -175,86 +191,86 @@ export const WEAPONS: Record<WeaponId, WeaponDef> = {
     id: 'stunstick', name: 'Дубинка', class: 'melee', mode: 'melee', damage: 12, pellets: 1, fireRate: 1.6,
     range: 30, effectiveRange: 30, falloff: 1, spreadHip: 40, spreadAim: 40, aimTime: 0.01, moveSpread: 0,
     recoil: 0, recovery: 0, maxRecoil: 0, magazine: 0, reload: 0, perRound: false, ammo: null,
-    penetration: 0, draw: 0.25, aimMove: 1, noise: 0, stun: 1.6, speed: 0, pierce: 0, kick: 0, kickSide: 0, kickMax: 0, shake: 1.5,
+    penetration: 0, draw: 0.25, aimMove: 1, noise: 0, stun: 1.6, speed: 0, pierce: 0, kick: 0, kickSide: 0, kickMax: 0, shake: 1.5, weight: 0.8,
   }),
   knife: W({
     id: 'knife', name: 'Нож', class: 'blade', mode: 'melee', damage: 32, pellets: 1, fireRate: 1.8,
     range: 22, effectiveRange: 22, falloff: 1, spreadHip: 35, spreadAim: 35, aimTime: 0.01, moveSpread: 0,
     recoil: 0, recovery: 0, maxRecoil: 0, magazine: 0, reload: 0, perRound: false, ammo: null,
-    penetration: 0, draw: 0.15, aimMove: 1, noise: 0, stun: 0.4, speed: 0, pierce: 0.5, kick: 0, kickSide: 0, kickMax: 0, shake: 2.5,
+    penetration: 0, draw: 0.15, aimMove: 1, noise: 0, stun: 0.4, speed: 0, pierce: 0.5, kick: 0, kickSide: 0, kickMax: 0, shake: 2.5, weight: 0.3,
     backstab: 1.75,
   }),
   usp: W({
     id: 'usp', name: 'USP Match', class: 'pistol', mode: 'semi', damage: 52, pellets: 1, fireRate: 4,
     range: 420, effectiveRange: 200, falloff: 0.5, spreadHip: 5, spreadAim: 1.2, aimTime: 0.45, moveSpread: 2.5,
     recoil: 1.8, recovery: 9, maxRecoil: 6, magazine: 18, reload: 1.4, perRound: false, ammo: 'pistol',
-    penetration: 0, draw: 0.35, aimMove: 0.7, noise: 1500, stun: 0, speed: 1500, pierce: 0.1, kick: 2.2, kickSide: 0.5, kickMax: 7, shake: 1.6,
+    penetration: 0, draw: 0.35, aimMove: 0.7, noise: 1500, stun: 0, speed: 1500, pierce: 0.1, kick: 2.2, kickSide: 0.5, kickMax: 7, shake: 1.6, weight: 1.0,
   }),
   revolver: W({
     id: 'revolver', name: 'Револьвер .357', class: 'magnum', mode: 'semi', damage: 85, pellets: 1, fireRate: 1.4,
     range: 520, effectiveRange: 340, falloff: 0.6, spreadHip: 6, spreadAim: 0.5, aimTime: 0.8, moveSpread: 3.5,
     recoil: 7, recovery: 8, maxRecoil: 10, magazine: 6, reload: 2.6, perRound: false, ammo: 'magnum',
-    penetration: 0.35, draw: 0.5, aimMove: 0.6, noise: 2000, stun: 0, speed: 1700, pierce: 0.35, kick: 7, kickSide: 0.4, kickMax: 12, shake: 4,
+    penetration: 0.35, draw: 0.5, aimMove: 0.6, noise: 2000, stun: 0, speed: 1700, pierce: 0.35, kick: 7, kickSide: 0.4, kickMax: 12, shake: 4, weight: 1.4,
   }),
   mp7: W({
     id: 'mp7', name: 'MP7', class: 'smg', mode: 'auto', damage: 38, pellets: 1, fireRate: 11,
     range: 440, effectiveRange: 200, falloff: 0.45, spreadHip: 7, spreadAim: 2.6, aimTime: 0.5, moveSpread: 3,
     recoil: 0.8, recovery: 10, maxRecoil: 7, magazine: 40, reload: 1.8, perRound: false, ammo: 'smg',
-    penetration: 0, draw: 0.4, aimMove: 0.65, noise: 1600, stun: 0, speed: 1800, pierce: 0.4, kick: 1.1, kickSide: 0.35, kickMax: 8, shake: 1.2,
+    penetration: 0, draw: 0.4, aimMove: 0.65, noise: 1600, stun: 0, speed: 1800, pierce: 0.4, kick: 1.1, kickSide: 0.35, kickMax: 8, shake: 1.2, weight: 1.9,
   }),
   rebel_smg: W({
     id: 'rebel_smg', name: 'Трофейный MP7', class: 'smg', mode: 'auto', damage: 36, pellets: 1, fireRate: 10,
     range: 440, effectiveRange: 190, falloff: 0.4, spreadHip: 9, spreadAim: 3.4, aimTime: 0.6, moveSpread: 3.5,
     recoil: 1, recovery: 9, maxRecoil: 9, magazine: 40, reload: 2.1, perRound: false, ammo: 'smg',
-    penetration: 0, draw: 0.45, aimMove: 0.65, noise: 1600, stun: 0, speed: 1750, pierce: 0.35, kick: 1.3, kickSide: 0.45, kickMax: 9, shake: 1.3,
+    penetration: 0, draw: 0.45, aimMove: 0.65, noise: 1600, stun: 0, speed: 1750, pierce: 0.35, kick: 1.3, kickSide: 0.45, kickMax: 9, shake: 1.3, weight: 2.3,
   }),
   m4a4: W({
     id: 'm4a4', name: 'M4A4', class: 'rifle', mode: 'auto', damage: 62, pellets: 1, fireRate: 11,
     range: 620, effectiveRange: 420, falloff: 0.6, spreadHip: 6, spreadAim: 1.1, aimTime: 0.6, moveSpread: 3,
     recoil: 1.2, recovery: 9, maxRecoil: 7, magazine: 30, reload: 2.2, perRound: false, ammo: 'r556',
-    penetration: 0.3, draw: 0.55, aimMove: 0.6, noise: 2400, stun: 0, speed: 2600, pierce: 0.45, kick: 1.5, kickSide: 0.3, kickMax: 9, shake: 1.8,
+    penetration: 0.3, draw: 0.55, aimMove: 0.6, noise: 2400, stun: 0, speed: 2600, pierce: 0.45, kick: 1.5, kickSide: 0.3, kickMax: 9, shake: 1.8, weight: 3.4,
   }),
   ak74: W({
     id: 'ak74', name: 'АК-74', class: 'rifle', mode: 'auto', damage: 66, pellets: 1, fireRate: 10,
     range: 620, effectiveRange: 400, falloff: 0.6, spreadHip: 7, spreadAim: 1.4, aimTime: 0.65, moveSpread: 3.2,
     recoil: 1.5, recovery: 8, maxRecoil: 8, magazine: 30, reload: 2.4, perRound: false, ammo: 'r545',
-    penetration: 0.35, draw: 0.6, aimMove: 0.6, noise: 2400, stun: 0, speed: 2500, pierce: 0.5, kick: 1.9, kickSide: 0.45, kickMax: 11, shake: 2.1,
+    penetration: 0.35, draw: 0.6, aimMove: 0.6, noise: 2400, stun: 0, speed: 2500, pierce: 0.5, kick: 1.9, kickSide: 0.45, kickMax: 11, shake: 2.1, weight: 3.6,
   }),
   ar2: W({
     id: 'ar2', name: 'Импульсная винтовка ИВЛ', class: 'pulse', mode: 'auto', damage: 70, pellets: 1, fireRate: 8,
     range: 640, effectiveRange: 440, falloff: 0.7, spreadHip: 5, spreadAim: 1, aimTime: 0.6, moveSpread: 2.5,
     recoil: 1.1, recovery: 9, maxRecoil: 6, magazine: 30, reload: 1.7, perRound: false, ammo: 'ar2',
-    penetration: 0.55, draw: 0.6, aimMove: 0.6, noise: 2200, stun: 0, speed: 2200, pierce: 0.6, kick: 1.2, kickSide: 0.3, kickMax: 7, shake: 1.8,
+    penetration: 0.55, draw: 0.6, aimMove: 0.6, noise: 2200, stun: 0, speed: 2200, pierce: 0.6, kick: 1.2, kickSide: 0.3, kickMax: 7, shake: 1.8, weight: 4.5,
   }),
   spas12: W({
     id: 'spas12', name: 'SPAS-12', class: 'shotgun', mode: 'pump', damage: 20, pellets: 8, fireRate: 1.1,
     range: 300, effectiveRange: 100, falloff: 0.2, spreadHip: 9, spreadAim: 6, aimTime: 0.35, moveSpread: 2,
     recoil: 6, recovery: 10, maxRecoil: 8, magazine: 6, reload: 0.5, perRound: true, ammo: 'buckshot',
-    penetration: -0.3, draw: 0.6, aimMove: 0.7, noise: 2400, stun: 0, speed: 1300, pierce: 0, kick: 6, kickSide: 0.5, kickMax: 10, shake: 4.5,
+    penetration: -0.3, draw: 0.6, aimMove: 0.7, noise: 2400, stun: 0, speed: 1300, pierce: 0, kick: 6, kickSide: 0.5, kickMax: 10, shake: 4.5, weight: 4.4,
   }),
   rebel_pistol: W({
     id: 'rebel_pistol', name: 'Самодельный пистолет', class: 'pistol', mode: 'semi', damage: 48, pellets: 1, fireRate: 2.6,
     range: 380, effectiveRange: 170, falloff: 0.45, spreadHip: 7, spreadAim: 2, aimTime: 0.55, moveSpread: 3,
     recoil: 2.6, recovery: 7, maxRecoil: 8, magazine: 10, reload: 1.9, perRound: false, ammo: 'pistol',
-    penetration: 0, draw: 0.4, aimMove: 0.7, noise: 1500, stun: 0, speed: 1300, pierce: 0, kick: 3, kickSide: 0.6, kickMax: 9, shake: 2,
+    penetration: 0, draw: 0.4, aimMove: 0.7, noise: 1500, stun: 0, speed: 1300, pierce: 0, kick: 3, kickSide: 0.6, kickMax: 9, shake: 2, weight: 1.1,
   }),
   sniper: W({
     id: 'sniper', name: 'Снайперская винтовка', class: 'sniper', mode: 'pump', damage: 170, pellets: 1, fireRate: 0.7,
     range: 1100, effectiveRange: 1000, falloff: 0.8, spreadHip: 11, spreadAim: 0.15, aimTime: 1.6, moveSpread: 7,
     recoil: 9, recovery: 5, maxRecoil: 12, magazine: 5, reload: 2.8, perRound: false, ammo: 'r338',
-    penetration: 0.7, draw: 0.9, aimMove: 0.4, noise: 3200, stun: 0, speed: 3400, pierce: 0.75, kick: 9, kickSide: 0.3, kickMax: 12, shake: 5,
+    penetration: 0.7, draw: 0.9, aimMove: 0.4, noise: 3200, stun: 0, speed: 3400, pierce: 0.75, kick: 9, kickSide: 0.3, kickMax: 12, shake: 5, weight: 6.5,
   }),
   crossbow: W({
     id: 'crossbow', name: 'Арбалет', class: 'crossbow', mode: 'semi', damage: 120, pellets: 1, fireRate: 0.55,
     range: 720, effectiveRange: 720, falloff: 1, spreadHip: 9, spreadAim: 0.25, aimTime: 1.5, moveSpread: 6,
     recoil: 0, recovery: 0, maxRecoil: 0, magazine: 1, reload: 1.9, perRound: false, ammo: 'bolt',
-    penetration: 0.6, draw: 0.7, aimMove: 0.45, noise: 350, stun: 0, speed: 1100, pierce: 0.55, kick: 0.5, kickSide: 0.5, kickMax: 2, shake: 0.8,
+    penetration: 0.6, draw: 0.7, aimMove: 0.45, noise: 350, stun: 0, speed: 1100, pierce: 0.55, kick: 0.5, kickSide: 0.5, kickMax: 2, shake: 0.8, weight: 3.2,
   }),
   rpg: W({
     id: 'rpg', name: 'РПГ', class: 'launcher', mode: 'semi', damage: 90, pellets: 1, fireRate: 0.4,
     range: 700, effectiveRange: 700, falloff: 1, spreadHip: 7, spreadAim: 0.8, aimTime: 1.2, moveSpread: 5,
     recoil: 6, recovery: 5, maxRecoil: 8, magazine: 1, reload: 3.2, perRound: false, ammo: 'rocket',
-    penetration: 1, draw: 1, aimMove: 0.45, noise: 3000, stun: 0, speed: 520, pierce: 0.8, kick: 3, kickSide: 0.5, kickMax: 5, shake: 6,
+    penetration: 1, draw: 1, aimMove: 0.45, noise: 3000, stun: 0, speed: 520, pierce: 0.8, kick: 3, kickSide: 0.5, kickMax: 5, shake: 6, weight: 7.0,
     blastMul: 1.35,
   }),
 };
@@ -279,6 +295,7 @@ export const ITEMS: Record<ItemId, ItemDef> = {
   coat: { id: 'coat', name: 'Плащ', desc: 'Длинный плащ. Брони не даёт, но по нему узнают в ориентировке. Надевается под бронежилет.', kind: 'gear', stack: 1, price: 25, gear: { slot: 'outer', color: '#6a5a46', worn: 'плаще', tier: 'middle', cloth: { outer: 'trench', outerColor: '#6a5a46' } } },
   cap: { id: 'cap', name: 'Кепка', desc: 'Кепка. Брони не даёт, но по ней узнают в ориентировке.', kind: 'gear', stack: 1, price: 10, gear: { slot: 'hat', color: '#3b4048', worn: 'кепке', tier: 'middle', cloth: { hat: 'flatcap', hatColor: '#3b4048' } } },
   lockpick: { id: 'lockpick', name: 'Отмычка', desc: 'Для взлома раздатчика рационов (вор). Ломается.', kind: 'tool', stack: 5 },
+  cuffs: { id: 'cuffs', name: 'Наручники', desc: 'С ключом. F — заковать того, кто поднял руки, сдался или без сознания; X — вести или оставить; F — снять.', kind: 'tool', stack: 3, price: 12 },
   grenade: { id: 'grenade', name: 'Осколочная граната', desc: 'T — бросить к курсору (взрыв через 2 с), Y — сменить гранату.', kind: 'misc', stack: 3 },
   smoke_grenade: { id: 'smoke_grenade', name: 'Дымовая граната', desc: 'Дымовая завеса: сквозь неё не видно (пули летят).', kind: 'misc', stack: 3 },
   fire_grenade: { id: 'fire_grenade', name: 'Зажигательная граната', desc: 'Пламя на земле: кто в нём — горит.', kind: 'misc', stack: 3 },
@@ -291,6 +308,13 @@ export const ITEMS: Record<ItemId, ItemDef> = {
   newspaper: { id: 'newspaper', name: 'Газета', desc: '«Вестник Верхнеречья»: распоряжения Коменданта и сводки с ГЭС.', kind: 'misc', stack: 5, price: 2 },
   soap: { id: 'soap', name: 'Мыло', desc: 'Кусок хозяйственного мыла.', kind: 'misc', stack: 5, price: 4 },
   flowers: { id: 'flowers', name: 'Цветы', desc: 'Букетик с ларька — на память или в подарок.', kind: 'misc', stack: 3, price: 5 },
+  // Домашнее добро (systems/Households): лежит в шкафах квартир, скупщик берёт.
+  cash: { id: 'cash', name: 'Токены', desc: 'Чья-то заначка. Возьмёте — уйдут в кошелёк.', kind: 'misc', stack: 999 },
+  watch: { id: 'watch', name: 'Часы', desc: 'Наручные, довоенные, ещё ходят. Скупщик возьмёт.', kind: 'misc', stack: 3, price: 30 },
+  jewelry: { id: 'jewelry', name: 'Украшения', desc: 'Серьги и кольцо в платке. Дорого стоят у скупщика.', kind: 'misc', stack: 3, price: 60 },
+  silver: { id: 'silver', name: 'Столовое серебро', desc: 'Ложки с чужим вензелем. Скупщик возьмёт.', kind: 'misc', stack: 3, price: 38 },
+  camera: { id: 'camera', name: 'Фотоаппарат', desc: 'Плёночный. Плёнки давно нет, но вещь ценная.', kind: 'misc', stack: 1, price: 48 },
+  records: { id: 'records', name: 'Пластинки', desc: 'Довоенные песни. Кому память, кому товар.', kind: 'misc', stack: 5, price: 12 },
   ammo_pistol: { id: 'ammo_pistol', name: 'Патроны 9 мм', desc: 'Для пистолетов.', kind: 'ammo', stack: 120, ammo: 'pistol' },
   ammo_smg: { id: 'ammo_smg', name: 'Патроны 4.6 мм', desc: 'Для MP7.', kind: 'ammo', stack: 180, ammo: 'smg' },
   ammo_ar2: { id: 'ammo_ar2', name: 'Энергоячейки ИВЛ', desc: 'Для ИВЛ.', kind: 'ammo', stack: 120, ammo: 'ar2' },
@@ -438,4 +462,31 @@ export const GEAR = {
     cp: { head: 'helmet_cp', torso: 'vest' },
     rebel: { head: 'helmet', torso: 'plate_vest' },
   } as Partial<Record<string, { head: GearId; torso: GearId }>>,
+  /**
+   * Зоны головы по вещам (GearDef.zones): всё в слотах убора и шлема — макушка (шляпа и каска вместе не надеваются);
+   * закрытый шлем с визором (спецотряда, силовой) — ещё глаза и рот: под него ни противогаза, ни очков, ни балаклавы;
+   * лицо — по виду маски; платок, натянутый на лицо (шея), — рот.
+   */
+  zones: {
+    crownSlots: ['hat', 'head'] as readonly GearSlot[],
+    head: { recon: ['eyes', 'mouth'], marine: ['eyes', 'mouth'] } as Partial<Record<string, readonly GearZone[]>>,
+    face: { gas: ['eyes', 'mouth'], s10: ['eyes', 'mouth'], balaclava: ['mouth'], goggles: ['eyes'], shades: ['eyes'], glasses: ['eyes'], medmask: ['mouth'] } as Partial<Record<string, readonly GearZone[]>>,
+    neck: { mask: ['mouth'] } as Partial<Record<string, readonly GearZone[]>>,
+  },
 } as const;
+
+/** Зоны головы вещи — по слоту и виду (GEAR.zones). */
+function zonesOf(g: GearDef): GearZone[] {
+  const Z = GEAR.zones;
+  const out = new Set<GearZone>();
+  if (Z.crownSlots.includes(g.slot)) out.add('crown');
+  for (const z of (g.kit?.head ? Z.head[g.kit.head] : undefined) ?? []) out.add(z);
+  for (const z of (g.kit?.face ? Z.face[g.kit.face] : undefined) ?? []) out.add(z);
+  for (const z of (g.cloth?.neck ? Z.neck[g.cloth.neck] : undefined) ?? []) out.add(z);
+  return [...out];
+}
+for (const it of Object.values(ITEMS)) {
+  if (!it.gear) continue;
+  const z = zonesOf(it.gear);
+  if (z.length) it.gear.zones = z;
+}

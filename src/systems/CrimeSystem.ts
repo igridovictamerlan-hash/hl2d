@@ -4,6 +4,7 @@ import { STAFFING } from '../config/staffing';
 import type { AiContext } from '../ai/AiContext';
 import { CRIME } from '../config/crime';
 import { FACTIONS } from '../config/factions';
+import { GANG_LAND } from '../config/gangWar';
 import { CpBrain } from '../ai/brains/CpBrain';
 import { angleDiff, type Corpse } from './CombatSystem';
 import { T } from '../world/tiles';
@@ -69,7 +70,7 @@ export class CrimeSystem {
 
   /** Можно ли обокрасть: не власть, не поднадзорный, не в разбирательстве, есть деньги. */
   victimOk(thief: Character, v: Character): boolean {
-    return v !== thief && v.alive && !FACTIONS[v.faction].authority && v.faction !== 'vort' && v.law.phase === 'none' && v.money > 0;
+    return v !== thief && v.alive && !FACTIONS[v.faction].authority && v.faction !== 'vort' && v.law.phase === 'none' && v.money > 0 && !this.ctx.combat.spared(v);
   }
 
   /** Карманная кража (после выдержки CRIME.pickpocket.time). Возвращает, сколько украдено. */
@@ -94,23 +95,29 @@ export class CrimeSystem {
     return amount;
   }
 
-  /** Можно ли ограбить: как для кражи, и жертва — в подворотне (жилые кварталы, промзона). */
+  /** Кого вообще грабят: как для кражи, но не бойца и не авторитета своей банды. */
+  robTarget(bandit: Character, v: Character): boolean {
+    return this.victimOk(bandit, v) && (bandit.gang < 0 || v.gang !== bandit.gang);
+  }
+
+  /** Можно ли ограбить здесь: жертва — в подворотне (жилые кварталы, промзона) или на районе банды. */
   robOk(bandit: Character, v: Character): boolean {
-    if (!this.victimOk(bandit, v)) return false;
+    if (!this.robTarget(bandit, v)) return false;
     // На районе своей банды — где угодно: чужим там не рады.
     const g = this.ctx.gangs?.of(bandit);
-    if (g && v.gang !== g.id && this.ctx.gangs.inTurf(g, v.x, v.y)) return true;
+    if (g && v.gang !== g.id && this.ctx.gangs.onLand(g, v.x, v.y)) return true;
     const kind = this.ctx.map.zoneAtWorld(v.x, v.y)?.kind;
     return !!kind && (CRIME.rob.zones as readonly string[]).includes(kind);
   }
 
-  /** Гоп-стоп (после выдержки CRIME.rob.time со стволом в руках). Возвращает, сколько отдали. */
-  rob(bandit: Character, victim: Character): number {
+  /** Гоп-стоп (после выдержки CRIME.rob.time со стволом в руках). mul — сколько отдали против обычного (GangStreet). Возвращает, сколько отдали. */
+  rob(bandit: Character, victim: Character, mul = 1): number {
     const R = CRIME.rob;
     const rng = this.ctx.rng;
     if (!this.victimOk(bandit, victim)) return 0;
-    const amount = Math.min(victim.money, Math.round(rng.range(R.amount[0], R.amount[1])));
+    const amount = Math.min(victim.money, Math.round(rng.range(R.amount[0], R.amount[1]) * mul));
     this.ctx.ledger.pay(victim, bandit, amount, 'robbery');
+    this.ctx.gangs?.land.crime(bandit, victim, GANG_LAND.fear.rob);
     this.stats.robberies++;
     this.stats.stolen += amount;
     this.flag(bandit);
@@ -170,7 +177,7 @@ export class CrimeSystem {
     }
     const who = k.isPlayer ? 'ВЫ' : k.name;
     const text = `Надзор: скан тела (${zone}) — убийца ${who}${k.passport ? `, паспорт № ${k.passport.no}` : ''}. Объявлен в розыск.`;
-    this.ctx.bus.emit('log', { text, kind: 'radio' });
+    this.ctx.bus.emit('log', { text, kind: 'radio', you: k.isPlayer });
     if (k.isPlayer) this.ctx.bus.emit('announce', { text: 'Вас объявили в розыск' });
     void obs;
     return text;

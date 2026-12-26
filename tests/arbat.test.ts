@@ -96,6 +96,9 @@ describe('жизнь проспекта', () => {
     const sim = makeSim(12345);
     sim.war.command.paused = true;
     sim.insurgency.paused = true;
+    // Без дел банд: налёт со стрельбой по ВС поднимает жёлтый код (держится, пока напавшие на свободе), а при нём по
+    // лавкам не ходят — тест о жизни проспекта, а не о том, чем кончилась стычка.
+    sim.ctx.gangs.paused = true;
     spawnPopulation(sim.ctx, 40);
     const shops = sim.ctx.shops;
     expect(shops.seats.length).toBeGreaterThanOrEqual(6);

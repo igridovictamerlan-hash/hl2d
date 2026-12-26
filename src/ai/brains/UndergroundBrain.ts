@@ -1,4 +1,6 @@
 /** Описание системы — docs/underground.md. */
+import { banditFight, endBanditFight, newBanditFight } from '../Tactics';
+import { GANG_AID } from '../../config/gangAid';
 import type { Brain } from '../Brain';
 import type { AiContext } from '../AiContext';
 import type { Character } from '../../entities/Character';
@@ -22,9 +24,15 @@ import { COMBAT, GRENADE, MINE } from '../../config/combat';
 import { CHARACTER } from '../../config/entities';
 import { INSURGENCY, PARTISANS } from '../../config/underground';
 import { FENCE } from '../../config/gangs';
+import { PROWL } from '../../config/uprising';
+import type { Prowl } from '../../systems/Prowls';
 import type { ItemId } from '../../config/items';
 
-export type OpMode = 'base' | 'sabotage' | 'arm' | 'fence' | 'jailbreak' | 'mine' | 'depot' | 'ambush' | 'cover' | 'stash' | 'return' | 'outing' | 'prison' | 'hunt';
+export type OpMode = 'base' | 'sabotage' | 'arm' | 'fence' | 'jailbreak' | 'mine' | 'depot' | 'ambush' | 'cover' | 'stash' | 'return' | 'outing' | 'prison' | 'hunt' | 'aid' | 'prowl';
+
+/** Режимы, где бой и отход ведёт группа (засада, охота, штурм тюрьмы) или своя логика (выручка). */
+const GROUPED = new Set<OpMode>(['ambush', 'hunt', 'prison', 'aid', 'prowl']);
+const AID = GANG_AID.underground;
 
 const coverNear: Character[] = [];
 
@@ -52,12 +60,20 @@ const DEPOT_DONE: Record<DepotAct, string> = {
  *  fence — через люк на явку забрать краденое, отнести барыге (выручка подполью, заказ банде), назад;
  *  prison — штурм тюрьмы Протектората всей группой (ai/PrisonAssault): сбор под личиной у ворот, по
  *    сигналу — огонь и двери камер;
+ *  prowl — красный код: группой по переулкам на ВС с тыла (systems/RearWar, ход группы — systems/Prowls);
  *  return — к ближайшему люку и вниз, в убежище (раненый — сразу сюда).
  */
 export class UndergroundBrain implements Brain {
   readonly mover = new Mover(CHARACTER.walkSpeed * 0.9);
   readonly gunner: Gunner;
   readonly travel = new HatchTravel();
+  /** Бой из укрытий (Tactics.banditFight); был ли бой на прошлом шаге. */
+  private readonly bandit = newBanditFight();
+  private fought = false;
+  /** Выручка своего (режим aid): кого, сколько тихо, до какого времени. */
+  aidMate: Character | null = null;
+  private aidQuiet = 0;
+  private aidUntil = 0;
   mode: OpMode = 'base';
   /** Цель операции: узел Протектората или бандит, которому несут ствол. */
   node: RepairSpot | null = null;
@@ -87,6 +103,9 @@ export class UndergroundBrain implements Brain {
   private assault: PrisonAssault | null = null;
   /** Охота на патруль ВС (режим hunt). */
   private hunt: HuntAmbush | null = null;
+  /** Группа красного кода (режим prowl). */
+  prowl: Prowl | null = null;
+  private readonly column = { repath: 0 };
 
   constructor(self: Character, ctx: AiContext) {
     this.gunner = new Gunner(ctx.rng);
@@ -96,6 +115,30 @@ export class UndergroundBrain implements Brain {
   get stateName(): string {
     const t = this.travel.climbing ? ' · люк' : '';
     return `${this.mode === 'outing' ? this.outingWhat : this.mode}${this.gunner.target ? ' · бой' : ''}${t}`;
+  }
+
+  /** Бой: из укрытий и на ходу (Tactics.banditFight), не стоя посреди улицы; без операций ВС — стоя, как раньше. */
+  private fightMove(self: Character, ctx: AiContext, dt: number): void {
+    if (ctx.response?.enabled && ctx.map.levelAt(self.x, self.y) === 'city' && banditFight(self, ctx, this.gunner, this.mover, this.bandit, dt)) return;
+    this.mover.stop();
+  }
+
+  /**
+   * Свой рядом в перестрелке с ВС (systems/GangAid) — на выручку: личина долой, ствол, бегом к нему; бой — из укрытий.
+   * Затихло или свой выбыл — к люку.
+   */
+  startAid(self: Character, ctx: AiContext, mate: Character): void {
+    this.mode = 'aid';
+    this.aidMate = mate;
+    this.aidQuiet = 0;
+    this.aidUntil = ctx.combat.now + AID.time;
+    this.planting = false;
+    this.node = null;
+    this.prey = null;
+    this.cell = null;
+    this.travel.stop(this.mover);
+    this.repath = 0;
+    void self;
   }
 
   /** Свободен ли для операции. */
@@ -205,6 +248,47 @@ export class UndergroundBrain implements Brain {
     this.travel.start(self, ctx, this.mover, spot);
   }
 
+  /** Красный код: в группу p — через люк к месту сбора (systems/RearWar). */
+  startProwl(self: Character, ctx: AiContext, p: Prowl): void {
+    this.mode = 'prowl';
+    this.prowl = p;
+    this.mover.speed = CHARACTER.runSpeed * 0.8;
+    this.travel.start(self, ctx, this.mover, p.home);
+  }
+
+  /** Ход группы красного кода: сбор — под личиной, дальше — как банды (Prowls), раненый — в схрон. */
+  private updateProwl(self: Character, ctx: AiContext, dt: number): void {
+    const p = this.prowl!;
+    const city = ctx.map.levelAt(self.x, self.y) === 'city';
+    if (self.health < self.maxHealth * COMBAT.woundedFraction) {
+      this.goHome(self, ctx);
+      return;
+    }
+    if (p.phase === 'gather' && (!city || Math.hypot(p.home.x - self.x, p.home.y - self.y) > PROWL.gather.near)) {
+      this.gunner.holdFire = ctx.combat.now - self.lastHurt >= INSURGENCY.returnFireFor;
+      this.gunner.update(self, ctx, dt);
+      if (city) this.mover.extraCost = ctx.prowls.cost();
+      if (this.travel.update(self, ctx, this.mover, dt) === 'failed') this.goHome(self, ctx);
+      else if (!ctx.prowls.step(self, p, null, this.column, dt)) this.goHome(self, ctx);
+      if (!this.travel.climbing) this.mover.update(self, ctx, dt);
+      faceMovement(self, ctx, dt);
+      return;
+    }
+    const away = p.phase === 'away';
+    this.gunner.holdFire = ctx.prowls.holds(p, self, this.gunner);
+    const hot = this.gunner.update(self, ctx, dt) && !!this.gunner.target && !this.gunner.holdFire && !away;
+    if (!hot && this.bandit.home) endBanditFight(self, this.bandit);
+    if (!away && p.phase !== 'gather' && (this.bandit.tactics.rescue(self, ctx, this.gunner, this.mover, dt) || ctx.scavenge.step(self, this.gunner, this.mover, dt))) {
+      // Поднять своего; забрать ствол получше.
+    } else if (hot) this.fightMove(self, ctx, dt);
+    else if (!ctx.prowls.step(self, p, this.mover, this.column, dt)) {
+      this.goHome(self, ctx);
+      return;
+    }
+    this.mover.update(self, ctx, dt);
+    if (this.gunner.holdFire || !this.gunner.look(self, ctx, dt)) faceMovement(self, ctx, dt);
+  }
+
   /** Прикрытие или дозор в группе: встать у места дела и смотреть по сторонам. */
   startCover(self: Character, ctx: AiContext, _g: UndergroundGroup, spot: Vec2): void {
     this.mode = 'cover';
@@ -263,6 +347,10 @@ export class UndergroundBrain implements Brain {
     // Не перезапускать путь каждый тик, если он не находится.
     if (this.mode === 'return' && ctx.combat.now - this.homeAt < 2) return;
     this.homeAt = ctx.combat.now;
+    if (this.prowl) {
+      this.prowl = null;
+      endBanditFight(self, this.bandit);
+    }
     this.fromOuting = this.mode === 'outing';
     this.mode = 'return';
     this.node = null;
@@ -279,6 +367,12 @@ export class UndergroundBrain implements Brain {
     if (this.mode === 'prison' && this.assault) PrisonAssault.resist(self, ctx, ctx.insurgency.groupOf(self), this.assault.spot);
     if (this.mode === 'hunt') HuntAmbush.resist(self, ctx, ctx.insurgency.groupOf(self));
     if (self.disguised && complyWithCp(self, this.mover, dt)) return;
+    if (this.mode === 'prowl' && this.prowl) {
+      this.updateProwl(self, ctx, dt);
+      return;
+    }
+    // По городу — в обход ВС, переулками.
+    if (ctx.prowls?.enabled) this.mover.extraCost = ctx.prowls.shy(self);
     // Скрытные дела (ствол бандиту, взлом, растяжка, саботаж, барыга) — огня не открывает, пока не ранят.
     const group = this.mode === 'base' ? null : ctx.insurgency.groupOf(self);
     if (this.mode === 'arm' || this.mode === 'jailbreak' || this.mode === 'mine' || this.mode === 'depot' || this.mode === 'cover' || this.mode === 'stash' || this.mode === 'sabotage' || this.mode === 'fence') this.gunner.holdFire = ctx.combat.now - self.lastHurt >= INSURGENCY.returnFireFor;
@@ -286,6 +380,13 @@ export class UndergroundBrain implements Brain {
     else if (this.mode === 'ambush' || this.mode === 'prison' || this.mode === 'hunt') this.gunner.holdFire = !group?.attack && ctx.combat.now - self.lastHurt >= INSURGENCY.returnFireFor;
     else if (this.mode !== 'outing' && this.mode !== 'return') this.gunner.holdFire = false;
     const fighting = this.gunner.update(self, ctx, dt);
+    // Бой кончился: раскрыт (убил — личина слетела) — не стоять у тела, уходить вниз (своё дело ведёт группа).
+    if (fighting && this.gunner.target) this.fought = true;
+    else if (this.fought) {
+      this.fought = false;
+      endBanditFight(self, this.bandit);
+      if (!self.disguised && !GROUPED.has(this.mode) && this.mode !== 'base' && this.mode !== 'return') this.goHome(self, ctx);
+    }
     // Под личиной ствол в кармане, пока не стреляет (огонь запрещён — тоже, даже если цель на виду).
     if (self.disguised && self.weapon && (!this.gunner.target || this.gunner.holdFire)) ctx.combat.equip(self, null);
     const now = ctx.combat.now;
@@ -293,11 +394,18 @@ export class UndergroundBrain implements Brain {
     // Раненый — отход (если уже не в убежище).
     const hurt = this.mode === 'prison' ? PrisonAssault.tooHurt(self, group) : self.health < self.maxHealth * COMBAT.woundedFraction;
     if (hurt && this.mode !== 'base' && this.mode !== 'return') this.goHome(self, ctx);
+    // Без личины (налёт, охота, засада, выручка, бой): свой тяжело ранен рядом — оттащить из-под огня и поднять
+    // (Tactician.rescue: в бою — если лежит близко). Раненый, уходящий вниз, и на лестнице люка — нет.
+    if (!self.disguised && this.mode !== 'return' && !this.travel.climbing && (this.bandit.tactics.rescue(self, ctx, this.gunner, this.mover, dt) || ctx.scavenge.step(self, this.gunner, this.mover, dt))) {
+      this.mover.update(self, ctx, dt);
+      if (!this.gunner.look(self, ctx, dt)) faceMovement(self, ctx, dt);
+      return;
+    }
 
     switch (this.mode) {
       case 'base': {
         if (fighting && this.gunner.target) {
-          this.mover.stop();
+          this.fightMove(self, ctx, dt);
           break;
         }
         this.idle -= dt;
@@ -318,7 +426,7 @@ export class UndergroundBrain implements Brain {
         }
         // Стреляют — отвечает, работа ждёт.
         if (fighting && this.gunner.target) {
-          this.mover.stop();
+          this.fightMove(self, ctx, dt);
           break;
         }
         const st = this.travel.update(self, ctx, this.mover, dt);
@@ -453,7 +561,7 @@ export class UndergroundBrain implements Brain {
           break;
         }
         if (fighting && this.gunner.target) {
-          this.mover.stop();
+          this.fightMove(self, ctx, dt);
           break;
         }
         const st = this.travel.update(self, ctx, this.mover, dt);
@@ -483,7 +591,7 @@ export class UndergroundBrain implements Brain {
           break;
         }
         if (fighting && this.gunner.target) {
-          this.mover.stop();
+          this.fightMove(self, ctx, dt);
           break;
         }
         const st = this.travel.update(self, ctx, this.mover, dt);
@@ -500,6 +608,28 @@ export class UndergroundBrain implements Brain {
       case 'ambush':
         this.updateAmbush(self, ctx, dt, group, fighting);
         break;
+      case 'aid': {
+        // Выручка своего (systems/GangAid): к нему; бой — из укрытий и на ходу; свой выбыл или затихло — к люку.
+        const m = this.aidMate;
+        if (fighting && this.gunner.target) {
+          this.fightMove(self, ctx, dt);
+          this.aidQuiet = 0;
+          break;
+        }
+        this.aidQuiet += dt;
+        const busy = !!m && m.alive && !m.downed && m.law.phase === 'none' && ctx.map.levelAt(m.x, m.y) === 'city';
+        if (!busy || this.aidQuiet > AID.quiet || now > this.aidUntil) {
+          this.goHome(self, ctx);
+          break;
+        }
+        this.mover.speed = CHARACTER.runSpeed * 0.85;
+        if (Math.hypot(m!.x - self.x, m!.y - self.y) > AID.close && (this.repath <= 0 || this.mover.status === 'idle' || this.mover.status === 'failed' || this.mover.status === 'arrived')) {
+          this.repath = 1.2;
+          const a = ctx.nav.nearestWalkable(m!.x, m!.y, 3);
+          if (a >= 0) this.mover.goTo(self, ctx, a);
+        }
+        break;
+      }
       case 'cover':
         this.updateCover(self, ctx, dt, group, fighting);
         break;
@@ -513,7 +643,7 @@ export class UndergroundBrain implements Brain {
           break;
         }
         if (fighting && this.gunner.target) {
-          if (!this.travel.climbing) this.mover.stop();
+          if (!this.travel.climbing) this.fightMove(self, ctx, dt);
           break;
         }
         const st = this.travel.update(self, ctx, this.mover, dt);
@@ -524,6 +654,9 @@ export class UndergroundBrain implements Brain {
         }
         break;
       }
+      case 'prowl':
+        this.goHome(self, ctx);
+        break;
       case 'return': {
         // Уходит: под личиной (и разведчик с вылазки) — огня не открывает, пока не ранят; раскрытый —
         // отстреливается на ходу.
@@ -702,7 +835,7 @@ export class UndergroundBrain implements Brain {
       return;
     }
     if (fighting && this.gunner.target) {
-      this.mover.stop();
+      this.fightMove(self, ctx, dt);
       return;
     }
     const to = this.spot;

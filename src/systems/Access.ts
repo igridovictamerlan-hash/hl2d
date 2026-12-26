@@ -4,6 +4,7 @@ import type { Character } from '../entities/Character';
 import type { Vec2 } from '../core/math';
 import { ACCESS, type AccessSite } from '../config/access';
 import { FACTIONS } from '../config/factions';
+import { PRECINCT } from '../config/precinct';
 import { coverAuthority } from '../entities/cover';
 import { CpBrain } from '../ai/brains/CpBrain';
 import { Mover } from '../ai/Mover';
@@ -11,7 +12,7 @@ import { ExamineBrain } from '../ai/brains/ExamineBrain';
 import { canSeeCircle } from '../world/visibility';
 import { T } from '../world/tiles';
 
-const SITES: readonly AccessSite[] = ['nexus', 'academy', 'depot', 'prison'];
+const SITES: readonly AccessSite[] = ['nexus', 'academy', 'depot', 'prison', 'entry'];
 
 /** Решение вахты: пропустить, пропуск поддельный (могут раскрыть) или не пускать. */
 export type AccessVerdict = 'yes' | 'forged' | 'no';
@@ -50,13 +51,18 @@ export class Access {
     // Вестибюль академии и входная дверь в него — для всех.
     const inLobby = (x: number, y: number) =>
       inRect(x, y) || (map.tileAt(x, y) === T.DOOR && (inRect(x + 1, y) || inRect(x - 1, y) || inRect(x, y + 1) || inRect(x, y - 1)));
+    // Управа просторного города: приёмная, комната заявлений и двери в них — для всех, пропуск спрашивают у турникетов.
+    const halls = [...map.poisOf('nexus_lobby'), ...map.poisOf('nexus_reports')];
+    const inHall = (x: number, y: number) => halls.some((p) => x >= p.x && y >= p.y && x < p.x + p.w! && y < p.y + p.h!);
+    const atHall = (x: number, y: number) =>
+      halls.length > 0 && (inHall(x, y) || (map.tileAt(x, y) === T.DOOR && (inHall(x + 1, y) || inHall(x - 1, y) || inHall(x, y + 1) || inHall(x, y - 1))));
     const sum = SITES.map(() => ({ x: 0, y: 0, n: 0 }));
     for (let y = 0; y < map.height; y++) {
       for (let x = 0; x < map.width; x++) {
         const z = map.zoneAtTile(x, y);
         if (!z) continue;
         const k = SITES.findIndex((s) => ACCESS.zones[s].includes(z.kind));
-        if (k < 0 || (SITES[k] === 'academy' && inLobby(x, y))) continue;
+        if (k < 0 || (SITES[k] === 'academy' && inLobby(x, y)) || (SITES[k] === 'nexus' && atHall(x, y))) continue;
         this.mask[y * map.width + x] = k + 1;
         sum[k].x += (x + 0.5) * ts;
         sum[k].y += (y + 0.5) * ts;
@@ -78,8 +84,10 @@ export class Access {
   blockerFor(c: Character): ((anchor: number) => boolean) | undefined {
     if (!this.enabled) return undefined;
     let bits = 0;
+    // Уже внутри (отпустили из тюрьмы, вывели из Управы) — выйти может каждый: свой объект путь не перекрывает.
+    const here = this.siteAt(c.x, c.y);
     SITES.forEach((s, k) => {
-      if (this.centre[s] && this.allowed(c, s) === 'no' && this.manned(s)) bits |= 1 << k;
+      if (s !== here && this.centre[s] && this.allowed(c, s) === 'no' && this.manned(s)) bits |= 1 << k;
     });
     if (!bits) return undefined;
     const m = this.anchorSite;
@@ -104,6 +112,8 @@ export class Access {
     // Вооружённый враг вахту не спрашивает — с ним бой.
     if (c.hostile || (c.faction === 'rebel' && !c.disguised)) return 'yes';
     if (c.passes.includes(site)) return 'yes';
+    // Приезжий (и сам игрок с автобуса) — на въездном КПП по направлению.
+    if (site === 'entry' && this.ctx.entry.guest(c)) return 'yes';
     const prof = c.disguised ? c.cover?.profession ?? null : c.profession;
     const civil = c.faction === 'citizen' || c.faction === 'cwu';
     if (site === 'nexus' && civil && c.loyalty >= ACCESS.minLoyalty) return 'yes';
@@ -132,11 +142,18 @@ export class Access {
         const s = c.role?.access;
         if (!s || !c.alive || c.downed || c.faction !== 'cp') continue;
         const p = this.centre[s];
-        if (!p || Math.hypot(c.x - p.x, c.y - p.y) > ACCESS.onDuty) continue;
+        if (!p || (s === 'entry' ? !this.ctx.entry.holds(c) : s === 'nexus' && this.ctx.precinct?.present ? !this.atPrecinct(c) : Math.hypot(c.x - p.x, c.y - p.y) > ACCESS.onDuty)) continue;
         (this.guardCache[s] ??= []).push(c);
       }
     }
     return this.guardCache[site] ?? [];
+  }
+
+  /** Вахта участка — у самого здания (оно вдвое больше прежнего: круг от середины до баррикад не достаёт). */
+  private atPrecinct(c: Character): boolean {
+    const r = this.ctx.precinct.rect!;
+    const m = PRECINCT.onDuty;
+    return c.x > r.x - m && c.y > r.y - m && c.x < r.x + r.w + m && c.y < r.y + r.h + m;
   }
 
   /** Объект охраняется. */

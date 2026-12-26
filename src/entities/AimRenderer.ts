@@ -2,6 +2,7 @@ import type { Character } from './Character';
 import type { View } from '../core/Camera';
 import type { GameMap } from '../world/GameMap';
 import type { CombatSystem } from '../systems/CombatSystem';
+import { arcOnScreen, clipToScreen, convexRun, seg } from './screenClip';
 import { castRay } from '../world/visibility';
 import { FACTIONS } from '../config/factions';
 import { RENDER } from '../config/render';
@@ -9,14 +10,22 @@ import { WEAPONS, type WeaponDef } from '../config/items';
 import { lerp } from '../core/math';
 import { MELEE_LOOK, type MeleeStyle } from '../config/melee';
 import { GUARD_ARC } from './meleePose';
+import { MARTIAL_LOOK } from '../config/martial';
+import { BODY } from '../config/body';
+import { FIELDCRAFT } from '../config/fieldcraft';
+import { GRENADE } from '../config/combat';
+import { RESPONSE } from '../config/response';
 
 const DEG = Math.PI / 180;
+/** Точка прицела неизвестна (ведёт цель NPC) — линия огня как по далёкой, px. */
+const AIM_FAR = 260;
 const dist: number[] = [];
 /** Цвета следов ударов и дуг — строки один раз, не на кадр. */
 const TRAIL_RGB: Record<MeleeStyle, string> = {
   fists: `rgb(${MELEE_LOOK.trail.color.fists})`,
   baton: `rgb(${MELEE_LOOK.trail.color.baton})`,
   blade: `rgb(${MELEE_LOOK.trail.color.blade})`,
+  butt: `rgb(${MELEE_LOOK.trail.color.butt})`,
 };
 const REACH_RGB = `rgb(${MELEE_LOOK.reach})`;
 const GUARD_RGB = `rgb(${MELEE_LOOK.guard})`;
@@ -41,12 +50,92 @@ export class AimRenderer {
     }
   }
 
-  /** Конус игрока (после тумана — всегда отчётливо); холодное оружие и кулаки — дуга следующего удара. */
-  drawPlayerCone(ctx: CanvasRenderingContext2D, v: View, map: GameMap, combat: CombatSystem, p: Character, alpha: number): void {
+  /**
+   * Конус игрока (после тумана — всегда отчётливо), по линии огня через дуло в точку курсора (mx, my, px экрана); холодное
+   * оружие и кулаки — дуга следующего удара.
+   */
+  drawPlayerCone(ctx: CanvasRenderingContext2D, v: View, map: GameMap, combat: CombatSystem, p: Character, alpha: number, mx: number | null = null, my = 0): void {
     if (!p.alive || p.brain) return;
     const w = p.weapon ? WEAPONS[p.weapon] : null;
     if (!w || w.mode === 'melee') return this.meleeReach(ctx, v, combat, p, alpha);
-    this.cone(ctx, v, map, combat, p, w, alpha, true);
+    const d = mx === null ? AIM_FAR : Math.hypot(mx / v.scale + v.left - lerp(p.prevX, p.x, alpha), my / v.scale + v.top - lerp(p.prevY, p.y, alpha));
+    this.cone(ctx, v, map, combat, p, w, alpha, true, d);
+  }
+
+  /**
+   * Граната в руке (T зажата, FIELDCRAFT.cook): путь до места падения, круг взрыва и кольцо запала — сколько ему осталось.
+   * mx, my — курсор, px экрана; held — сколько держит, с.
+   */
+  drawGrenadeAim(ctx: CanvasRenderingContext2D, v: View, combat: CombatSystem, p: Character, alpha: number, held: number, mx: number, my: number): void {
+    const C = FIELDCRAFT.cook;
+    const k = held >= C.aim && p.fit ? combat.grenadeOf(p) : null;
+    if (!k) return;
+    const s = v.scale;
+    const { ang, land } = combat.grenadeLanding(p, mx / s + v.left, my / s + v.top);
+    const x0 = (lerp(p.prevX, p.x, alpha) - v.left) * s;
+    const y0 = (lerp(p.prevY, p.y, alpha) - v.top) * s;
+    const x = x0 + Math.cos(ang) * land * s;
+    const y = y0 + Math.sin(ang) * land * s;
+    const R = (k === 'smoke_grenade' ? GRENADE.smoke.radius : k === 'fire_grenade' ? GRENADE.fire.radius : k === 'flashbang' ? RESPONSE.flash.radius : GRENADE.radius) * s;
+    ctx.save();
+    ctx.lineWidth = Math.max(1, s * 0.6);
+    ctx.strokeStyle = C.look.path;
+    ctx.setLineDash([4 * s, 3 * s]);
+    ctx.beginPath();
+    ctx.moveTo(x0, y0);
+    ctx.lineTo(x, y);
+    ctx.stroke();
+    // Заденет и самого — круг красный (дым не страшен).
+    const self = k !== 'smoke_grenade' && land * s < R;
+    ctx.fillStyle = self ? C.look.selfArea : C.look.area;
+    ctx.strokeStyle = self ? C.look.fuse : C.look.edge;
+    ctx.beginPath();
+    ctx.arc(x, y, R, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.beginPath();
+    ctx.arc(x, y, C.look.spot * s, 0, Math.PI * 2);
+    ctx.stroke();
+    const cooked = held - C.hold;
+    if (cooked > 0) {
+      ctx.strokeStyle = C.look.fuse;
+      ctx.lineWidth = Math.max(2, s);
+      ctx.beginPath();
+      ctx.arc(x, y, C.look.spot * 2.4 * s, -Math.PI / 2, -Math.PI / 2 + Math.PI * 2 * Math.max(0, 1 - cooked / combat.fuseOf(k)));
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
+
+  /**
+   * Кольцо разброса у курсора (игрок, огнестрел; RENDER.aimRing): куда сейчас ляжет пуля — на расстоянии курсора по
+   * стволу (с уводом от отдачи и качанием), радиус — полуширина конуса там. Ствол ещё догоняет курсор или его увело
+   * очередью — кольцо в стороне от перекрестья; ствол опущен или перезарядка — бледнее. mx, my — курсор, px экрана.
+   */
+  drawSpreadRing(ctx: CanvasRenderingContext2D, v: View, combat: CombatSystem, p: Character, alpha: number, mx: number, my: number, dpr: number): void {
+    if (!p.alive || p.brain || !p.weapon) return;
+    const w = WEAPONS[p.weapon];
+    if (w.mode === 'melee') return;
+    const A = RENDER.aimRing;
+    const s = v.scale;
+    const x = (lerp(p.prevX, p.x, alpha) - v.left) * s;
+    const y = (lerp(p.prevY, p.y, alpha) - v.top) * s;
+    const d = Math.hypot(mx - x, my - y) / s;
+    if (d < p.radius + A.minDist) return;
+    // Линия огня — через нарисованное дуло (BALLISTICS.barrel): без увода отдачей кольцо — точно на перекрестье.
+    const bore = combat.boreOf(p, w, p.x + Math.cos(p.facing) * d, p.y + Math.sin(p.facing) * d);
+    const dir = bore.ang + p.kick + p.sway;
+    const mzx = bore.x - p.x;
+    const mzy = bore.y - p.y;
+    const far = Math.hypot(Math.cos(p.facing) * d - mzx, Math.sin(p.facing) * d - mzy);
+    const r = Math.max(A.min * dpr, d * Math.tan(Math.max(0.2, combat.spreadOf(p, w)) * DEG) * s);
+    const dim = combat.reloading(p) || (combat.weight && p.lowered > BODY.ready.block);
+    ctx.strokeStyle = `rgba(${RENDER.aim.player},${dim ? A.dim : A.alpha})`;
+    ctx.lineWidth = A.width * dpr;
+    ctx.beginPath();
+    ctx.arc(x + (mzx + Math.cos(dir) * far) * s, y + (mzy + Math.sin(dir) * far) * s, r, 0, Math.PI * 2);
+    ctx.stroke();
   }
 
   /**
@@ -64,9 +153,14 @@ export class AimRenderer {
       const tail = age <= L.sweep ? 0 : Math.min(1, (age - L.sweep) / L.fade);
       if (head - tail < 0.02) continue;
       const x = (lerp(c.prevX, c.x, alpha) - v.left) * s;
-      const y = (lerp(c.prevY, c.y, alpha) - v.top) * s;
-      const w = L.width[sw.style] * (sw.heavy ? 1.45 : 1) * s;
-      const R = sw.reach * s;
+      let y = (lerp(c.prevY, c.y, alpha) - v.top) * s;
+      // Ногой — толще и на своей высоте: в голову — выше, подсечка — по земле.
+      const T = MARTIAL_LOOK.trail;
+      const leg = sw.strike.limb === 'kick';
+      if (leg) y += (sw.strike.aim === 'high' ? T.high : sw.strike.aim === 'low' ? T.low : T.mid) * s;
+      const w = L.width[sw.style] * (sw.heavy ? 1.45 : 1) * (leg ? T.kick : 1) * s;
+      // След ноги — у цели, а не за её спиной.
+      const R = (leg ? Math.min(sw.reach, sw.stop + 9) : sw.reach) * s;
       ctx.globalAlpha = (sw.hit ? L.hitAlpha : L.alpha) * (1 - tail * 0.5);
       ctx.fillStyle = TRAIL_RGB[sw.style];
       ctx.beginPath();
@@ -100,6 +194,32 @@ export class AimRenderer {
       }
       ctx.closePath();
       ctx.fill();
+    }
+    ctx.globalAlpha = 1;
+    this.strikeLabels(ctx, v, combat);
+  }
+
+  /** Названия приёмов над дракой: всплывают и гаснут. */
+  private strikeLabels(ctx: CanvasRenderingContext2D, v: View, combat: CombatSystem): void {
+    const list = combat.melee.labels;
+    const L = MARTIAL_LOOK.label;
+    if (!list.length || v.scale < L.from) return;
+    const s = v.scale;
+    const font = (k: number): string => `${L.font} ${Math.round(Math.max(11, L.size * s) * k)}px "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif`;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'alphabetic';
+    ctx.lineJoin = 'round';
+    ctx.lineWidth = Math.max(2.5, 1.2 * s);
+    ctx.strokeStyle = L.stroke;
+    for (const q of list) {
+      const k = 1 - q.t / q.life;
+      ctx.font = font(q.color ? L.rankSize : 1);
+      const x = Math.round((q.x - v.left) * s);
+      const y = Math.round((q.y + L.y - L.rise * (1 - (1 - k) * (1 - k)) - v.top) * s);
+      ctx.globalAlpha = k > 0.65 ? (1 - k) / 0.35 : 1;
+      ctx.strokeText(q.text, x, y);
+      ctx.fillStyle = q.color ?? (q.counter ? L.counter : L.color);
+      ctx.fillText(q.text, x, y);
     }
     ctx.globalAlpha = 1;
   }
@@ -142,16 +262,20 @@ export class AimRenderer {
     ctx.globalAlpha = 1;
   }
 
-  private cone(ctx: CanvasRenderingContext2D, v: View, map: GameMap, combat: CombatSystem, c: Character, w: WeaponDef, alpha: number, player: boolean): void {
+  private cone(ctx: CanvasRenderingContext2D, v: View, map: GameMap, combat: CombatSystem, c: Character, w: WeaponDef, alpha: number, player: boolean, aimAt = AIM_FAR): void {
     const A = RENDER.aim;
     const s = v.scale;
-    const wx = lerp(c.prevX, c.x, alpha);
-    const wy = lerp(c.prevY, c.y, alpha);
+    // Вершина конуса — на линии огня у тела: она проходит через нарисованное дуло.
+    const bore = combat.boreOf(c, w, c.x + Math.cos(c.facing) * aimAt, c.y + Math.sin(c.facing) * aimAt);
+    // Ствол качается (темп перестрелки) и его уводит отдача — конус вместе с ним: видно, куда уйдёт пуля сейчас.
+    const dir = bore.ang + c.kick + c.sway;
+    const back = bore.on ? (c.x - bore.x) * Math.cos(dir) + (c.y - bore.y) * Math.sin(dir) : 0;
+    const wx = lerp(c.prevX, c.x, alpha) + bore.x - c.x + Math.cos(dir) * back;
+    const wy = lerp(c.prevY, c.y, alpha) + bore.y - c.y + Math.sin(dir) * back;
     const range = w.range;
     // Конус за пределами экрана целиком — не рисуем.
     if (wx + range < v.left || wx - range > v.left + v.width / s || wy + range < v.top || wy - range > v.top + v.height / s) return;
     const half = Math.max(0.2, combat.spreadOf(c, w)) * DEG;
-    const dir = c.facing;
     const x = (wx - v.left) * s;
     const y = (wy - v.top) * s;
     const rgb = player ? A.player : FACTIONS[c.faction].authority ? A.combine : c.faction === 'rebel' ? A.rebel : A.neutral;
@@ -165,29 +289,46 @@ export class AimRenderer {
       dist[k] = castRay(map, wx, wy, Math.cos(a), Math.sin(a), range);
     }
     ctx.fillStyle = `rgba(${rgb},${player ? lerp(A.fillHip, A.fillAim, aimK) : A.fillNpc})`;
-    ctx.beginPath();
-    ctx.moveTo(x, y);
-    for (let k = 0; k <= n; k++) {
-      const a = dir - half + (2 * half * k) / n;
-      ctx.lineTo(x + Math.cos(a) * dist[k] * s, y + Math.sin(a) * dist[k] * s);
+    // У NPC — выпуклыми кусками: вогнутый контур во весь экран видеокарта считает ~1 мс, выпуклый — почти даром. При такой бледной
+    // заливке стыков не видно; у игрока она гуще — одним контуром.
+    for (let k = 0; k < n; ) {
+      const to = player ? n : convexRun(dist, k, n, (2 * half) / n);
+      ctx.beginPath();
+      ctx.moveTo(x, y);
+      for (; ; k++) {
+        const a = dir - half + (2 * half * k) / n;
+        ctx.lineTo(x + Math.cos(a) * dist[k] * s, y + Math.sin(a) * dist[k] * s);
+        if (k === to) break;
+      }
+      ctx.closePath();
+      ctx.fill();
     }
-    ctx.closePath();
-    ctx.fill();
 
     // Стороны треугольника — от края кружка до дальности (сквозь стены — как контур).
     const r0 = (c.radius + 2) * s;
     const R = range * s;
     ctx.strokeStyle = `rgba(${rgb},${player ? lerp(A.edgeHip, A.edgeAim, aimK) : A.edgeNpc})`;
+    if (!player) ctx.fillStyle = ctx.strokeStyle;
     ctx.lineWidth = Math.max(1, s);
-    ctx.beginPath();
+    // Обрезаны краем экрана, у NPC — повёрнутыми прямоугольниками: длинный наклонный путь видеокарта считает ~1 мс, а конусов в бою десяток.
+    if (player) ctx.beginPath();
     for (const a of [dir - half, dir + half]) {
-      ctx.moveTo(x + Math.cos(a) * r0, y + Math.sin(a) * r0);
-      ctx.lineTo(x + Math.cos(a) * R, y + Math.sin(a) * R);
+      if (!clipToScreen(x + Math.cos(a) * r0, y + Math.sin(a) * r0, x + Math.cos(a) * R, y + Math.sin(a) * R, v.width, v.height, ctx.lineWidth)) continue;
+      if (player) {
+        ctx.moveTo(seg.x0, seg.y0);
+        ctx.lineTo(seg.x1, seg.y1);
+        continue;
+      }
+      const m = ctx.getTransform();
+      ctx.translate(seg.x0, seg.y0);
+      ctx.rotate(a);
+      ctx.fillRect(0, -ctx.lineWidth / 2, Math.hypot(seg.x1 - seg.x0, seg.y1 - seg.y0), ctx.lineWidth);
+      ctx.setTransform(m);
     }
-    ctx.stroke();
+    if (player) ctx.stroke();
 
     // Дальность полного урона — штрихами (у дробовика и ПП заметно ближе предельной).
-    if (w.effectiveRange < range * 0.95) {
+    if (w.effectiveRange < range * 0.95 && arcOnScreen(x, y, w.effectiveRange * s, dir - half, dir + half, v.width, v.height, ctx.lineWidth)) {
       ctx.setLineDash([3 * s, 4 * s]);
       ctx.beginPath();
       ctx.arc(x, y, w.effectiveRange * s, dir - half, dir + half);
@@ -196,6 +337,7 @@ export class AimRenderer {
     }
 
     // Дуга на предельной дальности; при перезарядке — серая, заполняется по мере готовности.
+    if (!arcOnScreen(x, y, R, dir - half, dir + half, v.width, v.height, 8 * s)) return;
     const reloading = combat.reloading(c);
     const steady = player && c.aim > 0.98 && c.recoil < 0.3;
     const arcA = player ? A.arc : A.arcNpc;

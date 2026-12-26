@@ -6,6 +6,7 @@ import type { HatchTravel } from './HatchTravel';
 import type { Vec2 } from '../core/math';
 import type { UndergroundGroup } from '../systems/InsurgencySystem';
 import { PARTISANS } from '../config/underground';
+import { REAR } from '../config/uprising';
 import { CHARACTER } from '../config/entities';
 import { faceTowards } from './facing';
 import { canSeeCircle } from '../world/visibility';
@@ -34,6 +35,14 @@ export class HuntAmbush {
     return true;
   }
 
+  /** Своих на ногах: группа и пришедшие с ней бойцы банд. */
+  private static strength(g: UndergroundGroup): number {
+    let n = 0;
+    for (const m of g.members) if (m.fit) n++;
+    for (const m of g.allies) if (m.alive && m.fit) n++;
+    return n;
+  }
+
   /** Шаг: true — ещё в деле, false — закончил (домой). */
   step(self: Character, ctx: AiContext, g: UndergroundGroup | null, travel: HatchTravel, mover: Mover, gunner: Gunner, dt: number, fighting: boolean): boolean {
     const H = PARTISANS.hunt;
@@ -43,6 +52,10 @@ export class HuntAmbush {
     this.repath -= dt;
     if (g.attack) {
       if (now - g.firedAt > H.fight) return false;
+      // Ударили — и уходить, пока не набежали (REAR.hunt).
+      if (ctx.prowls?.enabled && now - g.firedAt > REAR.hunt.settle) {
+        if (now - g.firedAt > REAR.hunt.fight || ctx.prowls.around(self.x, self.y) > HuntAmbush.strength(g) * REAR.hunt.outnumber) return false;
+      }
       mover.speed = CHARACTER.runSpeed * 0.8;
       const t = gunner.target;
       if (fighting && t && Math.hypot(t.x - self.x, t.y - self.y) <= H.engage) {
@@ -86,7 +99,8 @@ export class HuntAmbush {
     const assembled = near >= Math.min(2, g.members.length);
     // Бойцы банд, ещё идущие на это дело, подошли.
     const allies = g.allies.every((a) => !a.alive || !a.fit || !ctx.gangs.stormingWith(a, g) || Math.hypot(a.x - self.x, a.y - self.y) < H.allyHuddle);
-    if (city && assembled && d < H.engage && canSeeCircle(ctx.map, self.x, self.y, prey.x, prey.y, prey.radius)) {
+    const lone = !ctx.prowls?.enabled || ctx.prowls.around(prey.x, prey.y) <= HuntAmbush.strength(g) * REAR.hunt.company;
+    if (city && assembled && lone && d < H.engage && canSeeCircle(ctx.map, self.x, self.y, prey.x, prey.y, prey.radius)) {
       ctx.insurgency.groupAttack(g, self);
       return true;
     }

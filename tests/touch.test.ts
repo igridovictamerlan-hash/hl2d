@@ -2,6 +2,7 @@ import { describe, expect, test } from 'vitest';
 import { stickOf, moveOf, aimPoint, Trigger, roleButtons } from '../src/core/touch';
 import { TOUCH } from '../src/config/touch';
 import { CP_UNIT } from '../src/config/factions';
+import { Inventory } from '../src/entities/Inventory';
 import type { Character } from '../src/entities/Character';
 
 describe('сенсорное управление', () => {
@@ -57,10 +58,14 @@ describe('сенсорное управление', () => {
   });
 
   test('ролевые кнопки: ВС — проверка, медик — лечить, глава — клич, горожанин — нет', () => {
-    const c = (o: Partial<Character>) => ({ faction: 'citizen', profession: 'citizen', rank: 0, cadet: null, disguised: false, ...o }) as unknown as Character;
+    const c = (o: Partial<Character>) => ({ faction: 'citizen', profession: 'citizen', rank: 0, cadet: null, disguised: false, leading: null, inventory: new Inventory(4), ...o }) as unknown as Character;
     expect(roleButtons(c({ faction: 'cp', profession: null, rank: CP_UNIT.pcu3 })).f).toBe('ДОК');
     expect(roleButtons(c({ faction: 'cwu', profession: 'cwu_medic' })).g).toBe('Лечить');
     expect(roleButtons(c({ faction: 'rebel', profession: 'rebel_leader' })).g).toBe('Клич');
+    // Наручники в рюкзаке — кнопка F есть и у горожанина.
+    const inventory = new Inventory(4);
+    inventory.add('cuffs', 1);
+    expect(roleButtons(c({ inventory })).f).toBe('НАРУЧ');
     const civ = roleButtons(c({}));
     expect(civ.f).toBeNull();
     expect(civ.g).toBeNull();

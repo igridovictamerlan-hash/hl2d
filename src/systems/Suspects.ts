@@ -84,6 +84,8 @@ export interface Case {
   kills: number;
   wounds: number;
   victims: string[];
+  /** Убитые: кто (pid) и где — участки улиц (systems/Sectors) греет каждый на своём месте. */
+  dead?: { pid: number; x: number; y: number }[];
   /** Чем (вид оружия на момент преступления; экспертиза знает точно). */
   weapon: WeaponClass | null;
   witnesses: Map<number, Witness>;
@@ -95,6 +97,8 @@ export interface Case {
   /** Ориентировка: сведённые приметы и уверенность по каждому признаку. */
   desc: Look | null;
   conf: Partial<Record<Feature, number>>;
+  /** Что было на виновнике в миг преступления (outfitOf): назовут по имени — переодетого узнают только вблизи (Headquarters.faceMul). */
+  wore: string;
   /** Последнее известное ВС место и куда ушёл. */
   lastX: number;
   lastY: number;
@@ -220,6 +224,12 @@ export class Suspects {
     };
   }
 
+  /** Одежда, что видна издалека, одной строкой: сменил верх или убор — строка другая. */
+  outfitOf(c: Character): string {
+    const l = this.lookOf(c);
+    return `${l.torso}|${l.head}`;
+  }
+
   /** Сходство приметы (с учётом уверенности по признакам) и того, кто перед глазами: 0..1. */
   similarity(desc: Look, conf: Partial<Record<Feature, number>>, o: Look): number {
     const W = SUSPECTS.weights;
@@ -296,7 +306,11 @@ export class Suspects {
     // Стычка армии с кем-то в городе при штурме — война, не уголовщина.
     if (a.faction === 'rebel' && !a.disguised && v.faction === 'rebel') return null;
     const w = a.weapon ? WEAPONS[a.weapon] : null;
-    return this.open(a, s.kind === 'kill', s.kind !== 'downed', s.x, s.y, v.name, w ? w.class : null);
+    const cs = this.open(a, s.kind === 'kill', s.kind !== 'downed', s.x, s.y, v.name, w ? w.class : null);
+    if (cs && s.kind === 'kill') (cs.dead ??= []).push({ pid: v.pid, x: s.x, y: s.y });
+    // Следствие (systems/Casework): что осталось на месте — гильзы, кровь, отпечатки.
+    if (cs) this.ctx.casework?.onCrime(cs, a, v);
+    return cs;
   }
 
   /** Завести дело или дописать в открытое (серия): только в городе, виновник — не Протекторат. */
@@ -312,13 +326,14 @@ export class Suspects {
       cs = {
         id: this.nextId++, kind: kill ? 'murder' : 'assault', first: now, at: now, x, y, zone, actor: a, actorPid: a.pid,
         kills: 0, wounds: 0, victims: [], weapon, witnesses: new Map(), statements: [], known: false, named: false, seenByCp: false,
-        desc: null, conf: {}, lastX: x, lastY: y, dir: null, closed: false, cleared: new Set(),
+        desc: null, conf: {}, wore: '', lastX: x, lastY: y, dir: null, closed: false, cleared: new Set(),
       };
       this.cases.push(cs);
       this.stats.cases++;
       if (this.cases.length > 80) this.cases.splice(0, this.cases.length - 80);
     }
     cs.at = now;
+    cs.wore = this.outfitOf(a);
     cs.x = x;
     cs.y = y;
     cs.zone = zone;
@@ -507,7 +522,8 @@ export class Suspects {
       return;
     }
     const w = cs.witnesses.get(o.pid);
-    if (!w || w.told) return;
+    // Дело уже закрыто (взят, розыск снят) — донос ничего не меняет.
+    if (!w || w.told || cs.closed) return;
     w.told = true;
     const st = this.statementOf(cs, w);
     cs.statements.push(st);
@@ -520,6 +536,8 @@ export class Suspects {
     if (st.named && !cs.named) this.identify(cs, cp, `показания ${st.name}`);
     this.radio(cs, cp, first);
     ctx.escalation?.caseKnown(cs, first);
+    ctx.sectors?.crime(cs);
+    ctx.hq?.crime(cs);
     // Сотрудник, которому рассказали, идёт сам (если свободен) — по рации его и пошлют.
   }
 
@@ -560,18 +578,19 @@ export class Suspects {
 
   /** Личность установлена: розыск по имени (CID), ориентировка в эфир. */
   identify(cs: Case, by: Character | null, how: string): void {
-    if (cs.named) return;
+    if (cs.named || cs.closed) return;
     cs.named = true;
     cs.known = true;
     this.stats.named++;
     const a = cs.actor;
     if (a.alive) {
       this.ctx.law.declare(a, cs.kind === 'murder' ? 'murder' : 'assault');
+      this.ctx.hq?.wore(a, cs.wore);
       this.ctx.war.operatives.add(a);
       this.ctx.war.lastKnown.set(a, { x: cs.lastX, y: cs.lastY });
     }
     const line = fmt(this.rng.pick(SUSPECTS.lines.named), { name: displayName(a), cid: a.passport?.no ?? a.cid });
-    this.ctx.law.log(`${line} (${how})`, 'radio');
+    this.ctx.law.log(`${line} (${how})`, 'radio', a.isPlayer ? { you: true } : {});
     if (a.isPlayer) this.ctx.bus.emit('announce', { text: 'Вас опознали — розыск' });
     this.ctx.talk?.event('wanted', cs.x, cs.y, { who: displayName(a), big: true });
     void by;
@@ -585,7 +604,8 @@ export class Suspects {
       kind, reporter: cp, suspect: cs.named ? cs.actor : null, victim: cs.victims.length ? { name: cs.victims[cs.victims.length - 1] } : null,
       desc: this.describe(cs), dirText: this.dirWord(cs.dir), sweep: this.sweepPoint(cs),
     });
-    void first;
+    // Свежее дело — поиск по карте вероятностей с перекрытием (systems/Search).
+    if (first) this.ctx.search?.openCase(cs);
   }
 
   /** Где искать: последнее место + по направлению (свидетель видел, куда ушёл). */
@@ -626,6 +646,8 @@ export class Suspects {
       if (s.kind === 'kill') {
         this.radio(cs, cp, false);
         this.ctx.escalation?.caseKnown(cs, false);
+        this.ctx.sectors?.crime(cs);
+        this.ctx.hq?.crime(cs);
       }
       return;
     }
@@ -635,6 +657,8 @@ export class Suspects {
     this.desc(cs, this.lookOf(a), 1);
     this.radio(cs, cp, true);
     this.ctx.escalation?.caseKnown(cs, true);
+    this.ctx.sectors?.crime(cs);
+    this.ctx.hq?.crime(cs);
   }
 
   /** Приметы с полной уверенностью (видел сотрудник, установлено). */
@@ -685,11 +709,16 @@ export class Suspects {
     const killer = k.killer;
     if (!killer) return null;
     this.stats.forensic++;
+    // Тело по закрытому делу: новое на того же человека не заводят.
+    const done = this.cases.find((o) => o.closed && o.actorPid === killer.pid && o.dead?.some((d) => d.pid === k.pid));
+    if (done) return done.named;
     let cs = this.caseOf(killer);
     if (!cs) cs = this.open(killer, true, true, k.x, k.y, k.name, k.weapon ?? null);
     // Не по делу (война, Протекторат) — дела нет.
     if (!cs) return null;
     cs.known = true;
+    // Следствие (systems/Casework): осмотр места — улики у тела.
+    this.ctx.casework?.collect(cs, k.x, k.y);
     const F = SUSPECTS.forensic;
     const cls = k.weapon ?? cs.weapon;
     const chance = cls === 'blade' || cls === 'melee' || cls === null ? F.blade : cls === 'pistol' || cls === 'rifle' || cls === 'smg' || cls === 'shotgun' || cls === 'sniper' ? F.gun : F.other;
@@ -737,8 +766,8 @@ export class Suspects {
         cs.closed = true;
         continue;
       }
-      // Опознан по имени — узнают в лицо вблизи.
-      if (cs.named && cs.actorPid === o.pid && d <= R.face) {
+      // Опознан по имени — узнают в лицо вблизи; переоделся — ещё ближе, под личиной — нет (как LawSystem.observe).
+      if (cs.named && cs.actorPid === o.pid && !o.disguised && d <= R.face * this.ctx.law.faceMul(o)) {
         best = cs;
         bs = 1;
         break;
@@ -784,18 +813,27 @@ export class Suspects {
     return null;
   }
 
-  /** Виновник задержан или погиб — дело закрыто. */
+  /**
+   * Человека посадили — закрыть дела, по которым ВС знает, что это он (назван, взят или разыскивается за убийство либо
+   * нападение). Сидит за другое — нераскрытое дело живёт дальше: раньше задержание за бег сразу после убийства стирало
+   * и дело, и показания свидетелей.
+   */
   close(c: Character): void {
-    for (const cs of this.cases) if (!cs.closed && cs.actorPid === c.pid) cs.closed = true;
+    const law = c.law;
+    const violent = (r: string | null | undefined): boolean => r === 'murder' || r === 'assault';
+    const known = violent(law.reason) || (law.wanted && violent(law.wantedFor));
+    for (const cs of this.cases) if (!cs.closed && cs.actorPid === c.pid && (known || cs.named)) cs.closed = true;
   }
 
-  /** Строка для игрока: ищут ли его и как (HUD). */
-  playerStatus(p: Character): string | null {
-    const cs = this.knownCaseOf(p);
-    if (!cs) return null;
-    if (cs.seenByCp || cs.named) return 'Вас знают в лицо — розыск';
-    const d = this.describe(cs);
-    return `Вас ищут по приметам: ${d}`;
+  /** Розыск снят совсем (LawSystem.pardon): дела, по которым его знают в лицо, — в архив; неопознанное дело живёт дальше. */
+  settle(c: Character): void {
+    for (const cs of this.cases) if (!cs.closed && cs.actorPid === c.pid && (cs.named || cs.seenByCp)) cs.closed = true;
+  }
+
+  /** Новый персонаж: дела прежнего — в архив все, и нераскрытые. */
+  forget(c: Character): void {
+    for (const cs of this.cases) if (cs.actorPid === c.pid) cs.closed = true;
+    this.lastCheck.delete(c);
   }
 
   update(): void {
@@ -803,7 +841,7 @@ export class Suspects {
     for (const cs of this.cases) {
       if (cs.closed) continue;
       const a = cs.actor;
-      if (!a.alive || now - cs.at > SUSPECTS.memory || a.law.phase === 'jailed') cs.closed = true;
+      if (!a.alive || now - cs.at > SUSPECTS.memory) cs.closed = true;
     }
     if (this.enabled) this.updateCanvass(now);
     void civilian;
@@ -911,12 +949,12 @@ export class Suspects {
   /** Строка в журнал — игроку из силового блока или тому, кто рядом. */
   private announce(text: string, x: number, y: number): void {
     const p = this.ctx.player;
-    if (p && (p.faction === 'cp' || Math.hypot(p.x - x, p.y - y) < SUSPECTS.canvass.hear)) this.ctx.law.log(text, 'radio');
+    if (p && (p.faction === 'cp' || Math.hypot(p.x - x, p.y - y) < SUSPECTS.canvass.hear)) this.ctx.law.log(text, 'radio', { you: true });
   }
 
   /** Свободен ли сотрудник для обхода: не на посту, не в службе, не в деле и не занят вызовом не ниже по важности. */
   private canvassFree(b: CpBrain, now: number): boolean {
-    if (b.guardPost || b.medicStation || b.rally || b.raidPost || b.formation || b.ward || b.scene || b.front >= 0 || b.target) return false;
+    if (b.guardPost || b.medicStation || b.rally || b.raidPost || b.formation || b.ward || b.scene || b.crew || b.front >= 0 || b.target) return false;
     if (b.duty && b.duty !== 'squad') return false;
     if (b.call && now < b.call.until && b.call.prio >= SUSPECTS.canvass.prio) return false;
     return CANVASS_FREE.has(b.fsm.current);

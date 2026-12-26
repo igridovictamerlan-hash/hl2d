@@ -18,8 +18,8 @@ import { lineOfSight } from '../world/visibility';
 
 /** Место больного: койка (рамка для отрисовки лёжа — px мира, центр и размер) или носилки в приёмном покое. */
 export interface Bed {
-  /** Центр и размер койки (px) — больной рисуется лёжа на ней; null — носилки на полу. */
-  box: { x: number; y: number; w: number; h: number } | null;
+  /** Центр и размер койки (px), head — где подушка: больной рисуется лёжа на ней; null — носилки на полу. */
+  box: Character['sleepAt'];
   /** Где стоит больной (клетка за изножьем), px. */
   spot: Vec2;
   occupant: Character | null;
@@ -95,7 +95,8 @@ export class HospitalSystem {
       // Место больного — клетка за изножьем (face — от изголовья к изножью).
       const sx = b.face === 'E' ? b.x + w : b.face === 'W' ? b.x - 1 : b.x;
       const sy = b.face === 'S' ? b.y + h : b.face === 'N' ? b.y - 1 : b.y;
-      this.beds.push({ box: { x: (b.x + w / 2) * ts, y: (b.y + h / 2) * ts, w: w * ts, h: h * ts }, spot: c(sx, sy), occupant: null, reserved: null });
+      const head = ({ S: 'N', N: 'S', E: 'W', W: 'E' } as const)[b.face ?? 'S'];
+      this.beds.push({ box: { x: (b.x + w / 2) * ts, y: (b.y + h / 2) * ts, w: w * ts, h: h * ts, head }, spot: c(sx, sy), occupant: null, reserved: null });
     }
     for (const s of map.poisOf('hospital_intake')) this.stretchers.push({ box: null, spot: c(s.x, s.y), occupant: null, reserved: null });
     for (const s of map.poisOf('hospital_hub_spot')) this.hub.push(c(s.x, s.y));
@@ -137,7 +138,8 @@ export class HospitalSystem {
 
   /** Лежащий в городе, которого можно увезти в больницу. */
   private eligible(c: Character): boolean {
-    if (!c.alive || !c.downed || c.isPlayer || c.faction === 'ota' || c.law.phase !== 'none') return false;
+    // Легион и десант (временный, systems/Airlift) — свои медики и борт, не городская больница.
+    if (!c.alive || !c.downed || c.isPlayer || c.faction === 'ota' || c.temp || c.law.phase !== 'none') return false;
     const map = this.ctx.map;
     if (map.levelAt(c.x, c.y) !== 'city') return false;
     const k = map.zoneAtWorld(c.x, c.y)?.kind ?? '';
@@ -240,7 +242,7 @@ export class HospitalSystem {
     }
     if (m.faction === 'cp' && b instanceof CpBrain && cpHas(m, 'medic')) {
       // Медик КПП — при своём бункере.
-      if (b.front >= 0 || b.medicStation || b.rally || b.formation || b.scene || b.gunner.target || b.target) return false;
+      if (b.front >= 0 || b.medicStation || b.rally || b.formation || b.scene || b.crew || b.gunner.target || b.target) return false;
       return FREE.has(b.fsm.current);
     }
     return false;
@@ -344,6 +346,9 @@ export class HospitalSystem {
       p.y = p.prevY = slot.spot.y;
     }
     const custody = this.criminal(p);
+    // На койке — ствол из рук; под охраной — изъять (раньше бандит лежал под охраной с пистолетом в руке).
+    this.ctx.combat.equip(p, null);
+    if (custody) this.ctx.law.confiscate(p);
     p.brain = new PatientBrain(this, slot, p.brain, custody, walkIn);
     if (custody) {
       // Под охраной — уже не «напавший» (как задержанный): по койке не стреляют; за что задержат — запомнить.
@@ -424,7 +429,7 @@ export class HospitalSystem {
     for (const u of this.ctx.entities.list) {
       const b = u.brain;
       if (!u.alive || !u.fit || u.isPlayer || u.cadet || u.faction !== 'cp' || !(b instanceof CpBrain)) continue;
-      if (b.guardPost || b.front >= 0 || b.medicStation || b.rally || b.formation || b.scene || b.target || b.gunner.target || b.ward) continue;
+      if (b.guardPost || b.front >= 0 || b.medicStation || b.rally || b.formation || b.scene || b.crew || b.target || b.gunner.target || b.ward) continue;
       if ((b.duty && b.duty !== 'squad') || !FREE.has(b.fsm.current) || this.ctx.map.levelAt(u.x, u.y) !== 'city') continue;
       const d = Math.hypot(u.x - p.x, u.y - p.y);
       if (d > HOSPITAL.custody.seek) continue;

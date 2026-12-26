@@ -31,6 +31,12 @@ const rows: Row[] = [
   { title: 'Патрульный: жилет поверх куртки', look: cp('pcu3', kitFrom(['helmet_cp', 'un_flak_vest']), civ(cloth('turtleneck'), cloth('zip'))) },
   { title: 'Горожанин в каске ВС и противогазе', look: { faction: 'citizen', rank: 0, color: '#6a6f75', seed: 99, kit: kitFrom(['helmet_cp', 'un_gasmask']), clothes: civ(cloth('sweater'), cloth('quilted')) } },
   { title: 'Горожанин в шинели инспектора', look: { faction: 'citizen', rank: 0, color: '#6a6f75', seed: 41, kit: kitFrom(['un_greatcoat']), clothes: civ(cloth('shirt'), cloth('flatcap')) } },
+  // Слои: одежда и её мелочи — под бронёй, шарф — поверх; рубаха формы — под гражданской курткой.
+  { title: 'Оборванец в плитнике: заплаты и дыры под бронёй', look: { faction: 'citizen', rank: 0, color: '#6a6f75', seed: 52, kit: kitFrom(['plate_vest', 'helmet']), clothes: civ(cloth('sweater'), cloth('ragcoat'), cloth('scarf')) } },
+  { title: 'Служащий в бронежилете ВС: галстук под бронёй', look: { faction: 'citizen', rank: 0, color: '#6a6f75', seed: 61, kit: kitFrom(['un_flak_vest']), clothes: civ(cloth('shirt'), cloth('tie')) } },
+  // Ключ кэша внешности — свой: иначе совпадёт с «Патрульный: жилет поверх куртки» (тот же юнит и зерно).
+  { title: 'Куртка поверх рубахи ВС, каска', look: { ...cp('pcu3', kitFrom(['un_cp_shirt', 'helmet_cp']), { ...civ(cloth('zip', 2)), noTop: true }), clothesKey: 'sheet:jacket-over-shirt' } },
+  { title: 'Платок на лице и очки пиротехника', look: { faction: 'citizen', rank: 0, color: '#6a6f75', seed: 73, kit: kitFrom(['rb_goggles']), clothes: civ(cloth('turtleneck'), cloth('quilted'), cloth('facemask', 1)) } },
 ];
 
 const DIRS: PawnDir[] = ['S', 'E', 'N'];

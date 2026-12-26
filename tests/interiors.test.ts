@@ -140,7 +140,7 @@ describe('планировка в городе', () => {
     for (const seed of [12345, 7919]) {
       const map = get(seed);
       fixtures += map.poisOf('shop_fixture').length;
-      shops += map.poisOf('facade').filter((q) => q.use === 'shop' || q.use === 'cafe').length;
+      shops += map.poisOf('facade').filter((q) => (q.use === 'shop' || q.use === 'cafe') && q.sub !== 'bar').length;
     }
     expect(fixtures).toBeGreaterThan(shops * 2);
   });
@@ -149,7 +149,7 @@ describe('планировка в городе', () => {
     test(`сид ${seed}: у лавок и кафе — прилавок, стеллажи и столики; у квартир — комнаты по назначению`, () => {
       const map = get(seed);
       const fixtures = map.poisOf('shop_fixture');
-      const shops = map.poisOf('facade').filter((q) => q.use === 'shop' || q.use === 'cafe');
+      const shops = map.poisOf('facade').filter((q) => (q.use === 'shop' || q.use === 'cafe') && q.sub !== 'bar');
       for (const f of shops) {
         const own = fixtures.filter((x) => x.id === f.id);
         expect(own.some((x) => x.sub === 'counter' || x.sub === 'case' || x.sub === 'bar'), `лавка ${f.sub}`).toBe(true);
@@ -169,7 +169,8 @@ describe('планировка в городе', () => {
       for (const k of ['hall', 'kitchen', 'bedroom', 'living', 'sales']) expect(kinds.has(k), k).toBe(true);
       const communal = map.poisOf('home').filter((h) => rooms.some((r) => r.sub === 'room' && r.x === h.x && r.y === h.y && r.w === h.w && r.h === h.h));
       expect(communal.length).toBeGreaterThan(5);
-      for (const h of communal) expect(map.districtAt(h.x, h.y)).toBe('slum');
+      // В других районах коммуналка — только запасной план дома, куда квартира не вписалась (flats.ts, planHouse).
+      expect(communal.filter((h) => map.districtAt(h.x, h.y) !== 'slum').length / communal.length).toBeLessThan(0.05);
     });
   }
 });

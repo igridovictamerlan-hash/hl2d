@@ -1,0 +1,20 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Ремонты домов</title>
+  <style>
+    body { margin: 0; background: #23211e; color: #e8e2d4; font: 15px "PT Sans Narrow", sans-serif; }
+    #sheet { display: flex; flex-wrap: wrap; gap: 10px; padding: 10px; align-items: flex-start; }
+    .card { background: #2e2b27; padding: 5px; }
+    .card div { font: 14px "PT Mono", monospace; color: #e0d6c2; padding: 0 0 4px; }
+    canvas { display: block; }
+  </style>
+</head>
+<body>
+  <!-- Лист ремонтов: npm run dev → http://localhost:5173/sheets/renovations.html -->
+  <main id="sheet"></main>
+  <script type="module" src="/src/dev/renovationSheet.ts"></script>
+</body>
+</html>

@@ -127,8 +127,8 @@ export const HOSPITAL_LOOK = {
   outline: 'rgba(0,0,0,0.55)',
   /** Знак над входом: белый круг с красным крестом (px мира). */
   sign: { r: 7, ring: '#f2f2f2' },
-  font: 'bold 7px monospace',
-  text: '#3a3f44',
+  font: 'bold 9px sans-serif',
+  text: 'rgba(62, 92, 84, 0.5)',
   labels: { ward: 'ПАЛАТА', hub: 'ОРДИНАТОРСКАЯ', reception: 'ПРИЁМНЫЙ ПОКОЙ' },
   /**
    * «!» над тяжелораненым, который ждёт помощи (как в RimWorld): count знаков по очереди всплывают от головы на

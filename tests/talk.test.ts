@@ -17,7 +17,7 @@ const run = (sim: Sim, sec: number, until?: () => boolean) => {
   return false;
 };
 
-function city(seed = 12345): Sim {
+function city(seed = 12346): Sim {
   const sim = makeSim(seed);
   spawnPopulation(sim.ctx, 30);
   sim.war.reinforcements = false;

@@ -58,7 +58,8 @@ export class ExamineBrain implements Brain {
       this.arrived = true;
       self.say(ctx.rng.pick(S.lines.cwuMedic), ctx.law.now, 2.5);
     }
-    self.notepadUntil = ctx.combat.now + 0.3;
+    if (ctx.sceneWork?.enabled) ctx.sceneWork.medic(self, this.left, S.examTime);
+    else self.notepadUntil = ctx.combat.now + 0.3;
     if (ctx.rng.chance(dt * 0.25)) self.say(ctx.rng.pick(S.lines.examine), ctx.law.now, 2.5);
     if ((this.left -= dt) <= 0) {
       // Следующее тело зоны — заново; все упакованы — назад к работе.

@@ -70,8 +70,9 @@ describe('оружие: конус разброса как в Foxhole', () => {
       sim.combat.bullets.length = 0;
       sim.combat.fire(c, tx, ty);
       const b = sim.combat.bullets[0];
-      // Пуля вылетает у дульного среза (сбоку от центра), но летит по лучу от центра стрелка.
-      const d = Math.abs(angleDiff(Math.atan2(b.dy, b.dx), aim));
+      // Пуля вылетает у дульного среза (сбоку от центра), но летит по лучу от центра стрелка. Ось конуса — курсор и
+      // качание ствола (темп перестрелки; без него sway = 0): нарисованный конус качается вместе со стволом.
+      const d = Math.abs(angleDiff(Math.atan2(b.dy, b.dx), aim + c.sway));
       worst = Math.max(worst, d / spread);
     }
     expect(worst).toBeLessThanOrEqual(1 + 1e-9);

@@ -10,8 +10,8 @@
  * Время — секунды, расстояния — px, скорости — px/с, углы — градусы.
  */
 
-/** Стиль ближнего боя: кулаки (без оружия), дубинка (класс melee), нож (blade). */
-export type MeleeStyle = 'fists' | 'baton' | 'blade';
+/** Стиль ближнего боя: кулаки (без оружия), дубинка (класс melee), нож (blade), приклад огнестрела (butt; урон — FIELDCRAFT.butt). */
+export type MeleeStyle = 'fists' | 'baton' | 'blade' | 'butt';
 
 export interface StrikeDef {
   /** Название (журнал, отладка). */
@@ -38,7 +38,36 @@ export interface StrikeDef {
   head: number;
   /** Тяжёлый: пробивает блок, после него серия сначала. */
   heavy?: boolean;
+  // ——— Боевые искусства (config/martial.ts) ———
+  /** Чем бьёт, если не кулаком и не оружием: урон — от кулаков (FISTS), ногой — и с дубинкой в руке. */
+  limb?: Limb;
+  /** Куда: high — в голову, над присевшим пройдёт мимо; low — по ногам, уклоном корпуса не уйти. */
+  aim?: 'high' | 'low';
+  /** Поза ног (config/stance.ts KICK); нет — обычный выпад. */
+  pose?: KickPose;
+  /** Бьёт с разворота всем телом: +1 — по часовой. */
+  spin?: 1 | -1;
+  /** Обеими руками (захват, толчок); снизу вверх (апперкот); вынос руки × (локоть — короче). */
+  both?: boolean;
+  rise?: boolean;
+  ext?: number;
+  /** Шанс сбить с ног (× выучки). */
+  fell?: number;
+  /** Бросок: hip — через бедро (летит за спину бросающему), legs — проход в ноги (на спину перед собой). */
+  throws?: 'hip' | 'legs';
+  /** Достаёт всех противников в секторе (вертушка, подсечка), а не одного. */
+  wide?: boolean;
+  /** Зрелищный приём: название всплывает над дракой. */
+  show?: boolean;
+  /** Подпрыгивает на столько px; полных оборотов у удара с разворота (1). */
+  hop?: number;
+  turns?: number;
+  /** Бросок выше и дальше обычного: высота и дальность, px, лишних оборотов в воздухе, время полёта, с. */
+  toss?: { h: number; dist: number; turns: number; time: number };
 }
+
+export type Limb = 'kick' | 'knee' | 'elbow' | 'head' | 'grab' | 'push';
+export type KickPose = 'front' | 'high' | 'side' | 'low' | 'sweep' | 'knee' | 'throw' | 'butt';
 
 const S = (d: StrikeDef): StrikeDef => d;
 
@@ -66,9 +95,11 @@ export const MELEE = {
       S({ name: 'обратным', motion: 'slash', side: -1, hand: 1, windup: 0.08, recover: 0.16, damage: 0.72, reach: 1, arc: 50, lunge: 95, knock: 35, stagger: 0.15, stun: 0.5, head: 0.12 }),
       S({ name: 'ткнул', motion: 'thrust', side: 1, hand: 1, windup: 0.16, recover: 0.32, damage: 1.35, reach: 1.25, arc: 24, lunge: 175, knock: 70, stagger: 0.35, stun: 1, head: 0.05, heavy: true }),
     ],
+    /** Прикладом (рукоятью): один тяжёлый удар сплеча — отбрасывает, сбивает прицел, пробивает блок; потом ствол снова к плечу. */
+    butt: [S({ name: 'прикладом', motion: 'slash', side: -1, hand: 1, windup: 0.15, recover: 0.4, damage: 1, reach: 1, arc: 55, lunge: 120, knock: 210, stagger: 0.55, stun: 1, head: 0.35, heavy: true })],
   } satisfies Record<MeleeStyle, readonly StrikeDef[]>,
-  /** Урон по зонам (руки — когда закрылся голыми руками от ножа). */
-  zones: { head: 1.35, torso: 1, arm: 0.7 },
+  /** Урон по зонам (руки — когда закрылся голыми руками от ножа; ноги — лоу-кик, подсечка). */
+  zones: { head: 1.35, torso: 1, arm: 0.7, leg: 0.8 },
   /** Кулак или дубинка в спину: × урон и сбивает дольше. */
   backMul: 1.3,
   /**
@@ -88,9 +119,10 @@ export const MELEE = {
     heavyTake: 0.6,
     knockMul: 0.45,
     take: {
-      fists: { fists: 0.15, baton: 0.45, blade: 0.5 },
-      baton: { fists: 0.1, baton: 0.25, blade: 0.2 },
-      blade: { fists: 0.2, baton: 0.4, blade: 0.3 },
+      fists: { fists: 0.15, baton: 0.45, blade: 0.5, butt: 0.5 },
+      baton: { fists: 0.1, baton: 0.25, blade: 0.2, butt: 0.3 },
+      blade: { fists: 0.2, baton: 0.4, blade: 0.3, butt: 0.45 },
+      butt: { fists: 0.15, baton: 0.3, blade: 0.25, butt: 0.3 },
     } satisfies Record<MeleeStyle, Record<MeleeStyle, number>>,
   },
   /** После выпада или отброса столько секунд скорость — не бег (ВС не считает нарушением). */
@@ -103,7 +135,7 @@ export const MELEE = {
    */
   hitstop: { hit: 0.03, heavy: 0.065, parry: 0.085, scale: 0.12 },
   /** Тряска экрана игроку: свой удар (по стилю), тяжёлый × heavyMul, блок, по нему попали — как от пули. */
-  shake: { fists: 1.4, baton: 2, blade: 2.2, heavyMul: 1.7, block: 1 },
+  shake: { fists: 1.4, baton: 2, blade: 2.2, butt: 1.6, heavyMul: 1.7, block: 1 },
   /**
    * Драка NPC (MeleeFighter): держится чуть дальше удара (band px сверх дальности) и обходит по кругу
    * (circle × шаг, сторону меняет в среднем раз в turn с), заходит серией в combo ударов, отходит back с,
@@ -140,17 +172,19 @@ export const MELEE_LOOK = {
   trail: {
     sweep: 0.075,
     fade: 0.16,
-    width: { fists: 2.6, baton: 5.5, blade: 3 },
-    color: { fists: '255,244,226', baton: '150,212,255', blade: '236,244,252' },
+    width: { fists: 2.6, baton: 5.5, blade: 3, butt: 3.2 },
+    color: { fists: '255,244,226', baton: '150,212,255', blade: '236,244,252', butt: '226,214,196' },
     alpha: 0.42,
     hitAlpha: 0.75,
     segments: 12,
   },
   /**
    * Кулаки: в стойке — у груди (fwd вперёд, side в стороны, y — высота от центра), в блоке — у лица
-   * (guard*), замах отводит на pull, выпад выносит на ext; хук — дугой с боку (hookSide); r — радиус.
+   * (guard*), замах отводит на pull, выпад выносит на ext; хук — дугой с боку (hookSide); r — радиус. Пиксельная пешка: к нам и
+   * от нас вынос короче (flat), кулак к нам крупнее (r × near); руки в стойке подняты к подбородку (raise) и дальше от
+   * груди (ahead), передняя — ещё чуть. Апперкот: от пояса (riseLow) вверх (riseUp).
    */
-  fists: { fwd: 4.6, side: 3.4, y: 2.2, guardFwd: 4.2, guardSide: 2, guardY: -5.5, pull: 2.4, ext: 9.5, hookSide: 7, r: 2.4 },
+  fists: { fwd: 4.6, side: 3.4, y: 2.2, guardFwd: 4.2, guardSide: 2, guardY: -5.5, pull: 2.4, ext: 9.5, hookSide: 7, r: 2.4, flat: 0.42, near: 1.3, raise: -1.8, ahead: 1.3, riseLow: 5, riseUp: 5.5 },
   /** Оружие: замах — отвести на windupAng (дуга) / pull (выпад), удар — до swingAng / ext; блок — поперёк (blockAng). */
   weapon: { windupAng: 70, swingAng: 70, pull: 3, ext: 5, blockAng: 78, blockPull: 2.5 },
   /** Получил удар: наклон от удара (lean рад), сдвиг (shift), вспышка (flash с, flashAlpha) — time с. */

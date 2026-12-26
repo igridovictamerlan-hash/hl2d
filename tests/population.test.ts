@@ -54,6 +54,9 @@ describe('население', () => {
     const fy = (pc.y + 0.5) * ts;
     // Счётчик решений мозга у каждого.
     const calls = new Map<Character, number>();
+    // Мозг за прогон сменился (арестовали, ранили) — счётчик остался на прежнем: такие не в счёт.
+    const brains = new Map(sim.entities.list.map((c) => [c, c.brain]));
+    const same = (c: Character): boolean => brains.get(c) === c.brain;
     for (const c of sim.entities.list) {
       const b = c.brain;
       if (!b) continue;
@@ -76,12 +79,12 @@ describe('население', () => {
       sim.step();
     }
     expect(calls.get(fighter)).toBe(ticks);
-    const lazy = far.slice(1).filter((c) => c.alive && c.lodFar);
+    const lazy = far.slice(1).filter((c) => c.alive && c.lodFar && same(c));
     expect(lazy.length).toBeGreaterThan(5);
     // Дальние думают не чаще раза в every тиков (совсем далеко — ещё реже; ± один из-за такта по id).
     for (const c of lazy.slice(0, 8)) expect(calls.get(c) ?? 0).toBeLessThanOrEqual(Math.ceil(ticks / LOD.every) + 1);
     // Ближние (у площади) — каждый тик.
-    const nearby = sim.entities.list.filter((c) => c.brain && c.alive && Math.hypot(c.x - fx, c.y - fy) < LOD.radius * 0.5 && !c.lodFar);
+    const nearby = sim.entities.list.filter((c) => c.brain && c.alive && same(c) && Math.hypot(c.x - fx, c.y - fy) < LOD.radius * 0.5 && !c.lodFar);
     expect(nearby.length).toBeGreaterThan(0);
     for (const c of nearby.slice(0, 5)) expect(calls.get(c)).toBeGreaterThan(ticks * 0.9);
     // Без фокуса (тесты, учения) — никто не дальний.

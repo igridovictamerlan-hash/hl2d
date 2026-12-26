@@ -119,4 +119,20 @@ export class PortSystem {
   }
 }
 
+/** Нос баржи — доля её ширины. */
+export const BARGE_BOW = 0.6;
+
+/** Корпус баржи без носа, px мира: [x0, y0, x1, y1]. */
+export function bargeHull(b: Barge, ts: number): [number, number, number, number] {
+  const vertical = b.heading === 'N' || b.heading === 'S';
+  const beam = Math.min(b.berth.w!, b.berth.h!) * ts * 0.9;
+  const len = Math.max(b.berth.w!, b.berth.h!) * ts;
+  const w = vertical ? beam : len;
+  const h = vertical ? len : beam;
+  const bow = Math.min(w, h) * BARGE_BOW;
+  const x = b.x - w / 2;
+  const y = b.y - h / 2;
+  return [x + (b.heading === 'W' ? bow : 0), y + (b.heading === 'N' ? bow : 0), x + w - (b.heading === 'E' ? bow : 0), y + h - (b.heading === 'S' ? bow : 0)];
+}
+
 const face = (p: Poi): Barge['heading'] => (p.face === 'N' || p.face === 'S' || p.face === 'E' ? p.face : 'W');

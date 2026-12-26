@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Драки</title>
+  <style>
+    body { margin: 0; background: #23211e; color: #e8e2d4; font: 15px "PT Sans Narrow", sans-serif; }
+    #game { display: block; width: 100vw; height: auto; }
+    #ui { display: none; }
+    #bar { display: flex; flex-wrap: wrap; gap: 8px 14px; align-items: center; padding: 8px 12px; }
+    #bar a { color: #ffcc78; } #bar a.on { color: #fff; text-decoration: none; }
+    #bar output { display: flex; gap: 14px; }
+  </style>
+</head>
+<body>
+  <!-- Съёмка драк (школы боя): npm run dev → http://localhost:5173/sheets/fights.html?scene=duel -->
+  <div id="bar"></div>
+  <canvas id="game"></canvas>
+  <div id="ui"></div>
+  <script type="module" src="/src/dev/fightReel.ts"></script>
+</body>
+</html>

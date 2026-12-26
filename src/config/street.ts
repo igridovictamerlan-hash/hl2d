@@ -8,7 +8,7 @@ export const STREET = {
   /** Доля решений после паузы, отданных уличным занятиям (иначе — обычная прогулка). */
   activityChance: 0.6,
   /** Веса занятий. */
-  weights: { chat: 4, barrel: 2.2, home: 1.6, bench: 3, family: 2.5, cards: 2, smoke: 1.5, notice: 1.2 },
+  weights: { chat: 4, barrel: 2.2, home: 1.6, bench: 3, family: 2.5, cards: 2, smoke: 1.5, notice: 1.2, lounge: 6 },
   /** Разговор: партнёр в радиусе seek (px), стоят на расстоянии gap, time с, реплика раз в lineEvery. */
   chat: {
     seek: 260,
@@ -83,6 +83,21 @@ export const STREET = {
   cards: { seats: 4, radius: 26, time: [30, 70] as const, seek: 1800, lineEvery: [3, 6] as const },
   /** Перекур у стены: место в радиусе spot якорей, сколько стоять, реплика раз в lineEvery. */
   smoke: { spot: [2, 7] as const, time: [12, 25] as const, lineEvery: [7, 14] as const },
+  /**
+   * Постоять у стены или у фонаря (docs/city-life.md): место в seek px от человека, места — не ближе every px друг к другу, не ближе
+   * clear px к скамейкам и доскам и avoidDoor тайлов к дверям; стоит time с, взгляд меняет раз в look с (в пределах sway рад от
+   * стены), боком к стене — с шансом side; реплика раз в lineEvery с с шансом line. step — последний шаг вплотную к стене: зазор gap,
+   * скорость speed, не дольше time с; оттеснили дальше pushed px — возвращается, но не чаще раза в retry с. lamp — у фонаря: сбоку от столба, px.
+   */
+  lounge: {
+    seek: [40, 420] as const, every: 40, clear: 36, avoidDoor: 2, avoidGate: 96,
+    time: [18, 46] as const, look: [3, 8] as const, sway: 0.55, side: 0.3, lineEvery: [12, 24] as const, line: 0.3,
+    step: { gap: 0.8, near: 1, speed: 34, time: 1.6, pushed: 4, retry: 5 }, lamp: 9,
+  },
+  loungeLines: [
+    'Постою немного. Спешить некуда.', 'Стена тёплая. Хоть что-то.', 'Кого-то опять повели…', 'Скоро ли раздача…',
+    'Тихо сегодня. Не к добру.', 'Ноги гудят.', 'Стою, никому не мешаю.', 'Красивый был дом когда-то.',
+  ] as readonly string[],
   /** Доска объявлений у стены улицы: не ближе every px друг к другу, читать time с, искать в seek. */
   notice: { every: 420, max: 40, time: [6, 12] as const, seek: 1300 },
   /** Зайти домой (в подъезд или квартиру): сколько пробыть, дальность поиска (якоря). */

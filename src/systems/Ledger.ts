@@ -44,6 +44,8 @@ export class Ledger {
   blocked: () => boolean = () => false;
   /** Касса, которая не сдаёт выручку в фонд ТС (частная лавка — systems/Commerce). */
   keepTill: ((w: Wallet) => boolean) | null = null;
+  /** Токены в шкафах квартир (systems/Households): в карманах их нет, но они в городе. */
+  stored: (() => number) | null = null;
   readonly treasury: Wallet = { money: 0 };
   readonly cwu: Wallet = { money: 0 };
   readonly flows = new Map<FlowId, FlowStat>();
@@ -74,6 +76,11 @@ export class Ledger {
     // Новый человек приносит свои токены в город, погибший (или ушедший) уносит.
     entities.onAdd = (c) => this.external(c.money, 'arrival');
     entities.onRemove = (c) => this.external(-c.money, c.alive ? 'left' : 'death');
+  }
+
+  /** Сбережения, что лежали по домам при старте. */
+  found(amount: number): void {
+    this.external(amount, 'start');
   }
 
   /** Счёт учреждения: что на нём уже лежит — «остаток при старте». */
@@ -276,7 +283,7 @@ export class Ledger {
     let s = 0;
     for (const c of this.entities.list) s += c.money;
     for (const a of this.accounts) s += a.wallet.money;
-    return s;
+    return s + (this.stored?.() ?? 0);
   }
 
   /** Расхождение: «есть в городе» минус «пришло − ушло». Не ноль — где-то платят мимо счётов. */

@@ -1,3 +1,4 @@
+import type { Rect } from '../../core/math';
 import { hash2, type Rng } from '../../core/rng';
 import type { District, Poi } from '../GameMap';
 import { T } from '../tiles';
@@ -5,6 +6,7 @@ import { GENERATOR, HOUSES } from '../../config/generator';
 import { computeLots } from '../houses';
 import type { GenGrid } from './GenGrid';
 import { CELL, planHome } from './interiors';
+import { houseFrame, planHouse, type EntranceSide } from './flats';
 
 /**
  * Жилые дома: из участков застройки (computeLots) — прямоугольные, у переулка, в жилом квартале —
@@ -113,4 +115,156 @@ export function addHomes(
     else apply();
   }
   return made;
+}
+
+/** Прямоугольник застройки под дом и его вход: столбцы двери вдоль стены side. */
+interface Site {
+  rect: Rect;
+  side: EntranceSide;
+  cols: number[];
+}
+
+/**
+ * Просторные дома кварталов (GENERATOR.homes = 'roomy'): в каждом массиве глухой застройки — самые большие прямоугольники
+ * (HOUSES.homes: сторона minSide..max), у которых есть стена на переулок; остаток массива — глухие пристройки. Планировка —
+ * generator/flats.ts. Как и addHomes, только добавляет проходимое за дверью; перегородки и POI — отложенно (later).
+ */
+export function addRoomyHomes(
+  g: GenGrid,
+  rng: Rng,
+  seed: number,
+  isResidential: (x: number, y: number) => boolean,
+  pois: Poi[],
+  district: (x: number, y: number) => District | null,
+  later: (() => void)[],
+): number {
+  const H = HOUSES.homes;
+  const { w: W } = g;
+  const free = Uint8Array.from(g.tiles, (t, i) => (t === T.WALL && !g.locked[i] ? 1 : 0));
+  const open = (x: number, y: number) => g.passable(x, y) && g.get(x, y) !== T.DOOR && g.get(x, y) !== T.GATE;
+  /** Стены со входом: у двери снаружи два ряда по два тайла проходимого (не ворот). */
+  const entrances = (r: Rect): Site[] => {
+    const inner = { x: r.x + 1, y: r.y + 1, w: r.w - 2, h: r.h - 2 };
+    const out: Site[] = [];
+    for (const side of ['S', 'N', 'E', 'W'] as const) {
+      const f = houseFrame(inner, side);
+      const ok = (c: number) => {
+        for (const k of [-2, -3]) {
+          const p = f.cell(c, k);
+          if (!open(p.x, p.y)) return false;
+        }
+        return true;
+      };
+      const cols: number[] = [];
+      for (let c = 0; c + 1 < f.W; c++) if (ok(c) && ok(c + 1)) cols.push(c);
+      if (cols.length) out.push({ rect: r, side, cols });
+    }
+    return out;
+  };
+  const [long, short] = H.max;
+  const seen = new Uint8Array(free.length);
+  const stack: number[] = [];
+  let made = 0;
+  for (let start = 0; start < free.length; start++) {
+    if (!free[start] || seen[start]) continue;
+    // Связный массив свободной застройки и его рамка.
+    let x0 = W, y0 = g.h, x1 = -1, y1 = -1;
+    seen[start] = 1;
+    stack.push(start);
+    while (stack.length) {
+      const i = stack.pop()!;
+      const x = i % W;
+      const y = (i - x) / W;
+      x0 = Math.min(x0, x); y0 = Math.min(y0, y); x1 = Math.max(x1, x); y1 = Math.max(y1, y);
+      for (const j of [i - 1, i + 1, i - W, i + W]) {
+        if (j < 0 || j >= free.length || !free[j] || seen[j]) continue;
+        seen[j] = 1;
+        stack.push(j);
+      }
+    }
+    if (x1 - x0 + 1 < H.minSide || y1 - y0 + 1 < H.minSide) continue;
+    // Пока помещается ещё один дом: самый большой прямоугольник, у которого есть вход.
+    for (;;) {
+      let best: Site[] | null = null;
+      let area = H.minArea - 1;
+      const up = new Int16Array(x1 - x0 + 1);
+      for (let y = y0; y <= y1; y++) {
+        for (let x = x0; x <= x1; x++) up[x - x0] = free[y * W + x] ? up[x - x0] + 1 : 0;
+        for (let a = x0; a + H.minSide - 1 <= x1; a++) {
+          let h = Infinity;
+          for (let b = a; b <= x1 && b - a < long; b++) {
+            h = Math.min(h, up[b - x0]);
+            if (h < H.minSide) break;
+            const w = b - a + 1;
+            if (w < H.minSide) continue;
+            const hh = Math.min(h, w > short ? short : long);
+            if (w * hh <= area) continue;
+            const r = { x: a, y: y - hh + 1, w, h: hh };
+            if (!isResidential(r.x + (w >> 1), r.y + (hh >> 1))) continue;
+            const e = entrances(r);
+            if (!e.length) continue;
+            best = e;
+            area = w * hh;
+          }
+        }
+      }
+      if (!best) break;
+      const r = best[0].rect;
+      for (let y = r.y; y < r.y + r.h; y++) for (let x = r.x; x < r.x + r.w; x++) free[y * W + x] = 0;
+      if (rng.chance(H.share) && build(best)) made++;
+    }
+  }
+  return made;
+
+  function build(sites: Site[]): boolean {
+    // Вход — чаще с той стороны, где переулок длиннее; дверь выбирает план.
+    const order = sites.map((s) => ({ s, v: s.cols.length + rng.next() * 4 })).sort((p, q) => q.v - p.v).map((o) => o.s);
+    const r = order[0].rect;
+    const inner = { x: r.x + 1, y: r.y + 1, w: r.w - 2, h: r.h - 2 };
+    const area = { x: r.x - 2, y: r.y - 2, w: r.w + 4, h: r.h + 4 };
+    const dist = district(r.x + (r.w >> 1), r.y + (r.h >> 1));
+    for (const { side, cols } of order) {
+      const f = houseFrame(inner, side);
+      const plan = planHouse(f.W, f.D, cols, dist, hash2(seed, r.x, r.y));
+      const d0 = f.cell(plan.door, -1);
+      const d1 = f.cell(plan.door + 1, -1);
+      const snap = g.snapshot(area);
+      g.fillRect(inner, T.INTERIOR);
+      g.set(d0.x, d0.y, T.DOOR);
+      g.set(d1.x, d1.y, T.DOOR);
+      // Дверь в створ переулка продолжила бы прострел дальше нормы — попробовать другую стену.
+      if (g.maxRunIn(area) > GENERATOR.alley.maxStraight) {
+        g.restore(snap);
+        continue;
+      }
+      /** Дом цел: стены, дверь и пол — как поставлены (тоннель связности не прошёл сквозь него). */
+      const intact = () => {
+        for (let y = r.y; y < r.y + r.h; y++) {
+          for (let x = r.x; x < r.x + r.w; x++) {
+            const edge = x === r.x || x === r.x + r.w - 1 || y === r.y || y === r.y + r.h - 1;
+            const door = (x === d0.x && y === d0.y) || (x === d1.x && y === d1.y);
+            if (g.get(x, y) !== (door ? T.DOOR : edge ? T.WALL : T.INTERIOR)) return false;
+          }
+        }
+        return true;
+      };
+      later.push(() => {
+        if (!intact()) {
+          pois.push({ type: 'home', ...inner });
+          return;
+        }
+        for (let q = 0; q < f.D; q++) {
+          for (let c = 0; c < f.W; c++) {
+            const v = plan.cells[q * f.W + c];
+            const p = f.cell(c, q);
+            g.set(p.x, p.y, v === CELL.WALL ? T.WALL : v === CELL.DOOR ? T.DOOR : T.INTERIOR);
+          }
+        }
+        for (const rm of plan.rooms) pois.push({ type: 'room', ...f.rectOf(rm), sub: rm.kind });
+        for (const q of plan.homes ?? []) pois.push({ type: 'home', ...f.rectOf(q) });
+      });
+      return true;
+    }
+    return false;
+  }
 }

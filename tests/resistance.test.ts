@@ -62,7 +62,7 @@ describe('юниты сопротивления', () => {
     // Коммандос — один на сервер.
     expect(ROSTER.hydra.find(([p]) => p === 'commando')?.[1]).toBe(1);
 
-    const sim = makeSim(12345);
+    const sim = makeSim(12346);
     spawnPopulation(sim.ctx, 20);
     const leader = sim.entities.list.find((c) => c.profession === 'rebel_leader')!;
     expect(leader.name).toBe(ROSTER.leaderName);
@@ -74,7 +74,7 @@ describe('юниты сопротивления', () => {
   });
 
   test('подполье: партизаны в личине горожанина или ТС и спецагенты (ROSTER)', () => {
-    const sim = makeSim(12345);
+    const sim = makeSim(12346);
     spawnPopulation(sim.ctx, 20);
     const g = sim.insurgency.garrison;
     expect(g).toHaveLength(ROSTER.partisans);
@@ -94,7 +94,8 @@ describe('юниты сопротивления', () => {
 
 describe('тюрьма Протектората: допрос и рейд', () => {
   test('пойманного партизана ведут в тюрьму, начальник тюрьмы допрашивает — тот выдаёт второго', { timeout: 120_000 }, () => {
-    const sim = makeSim(12345);
+    // Старый допрос: выданного — сразу в розыск (с наружкой — его ведут: tests/surveillance.test.ts).
+    const sim = makeSim(12346, { surveillance: false });
     sim.war.command.paused = true;
     sim.war.reinforcements = false;
     spawnPopulation(sim.ctx, 10);
@@ -126,7 +127,7 @@ describe('тюрьма Протектората: допрос и рейд', () =
   });
 
   test('двое подпольщиков в тюрьме — гарнизоны КПП и OTA штурмуют лагерь', { timeout: 120_000 }, () => {
-    const sim = makeSim(12345);
+    const sim = makeSim(12346);
     sim.war.command.paused = true;
     sim.war.reinforcements = false;
     spawnPopulation(sim.ctx, 10);
@@ -157,7 +158,7 @@ describe('тюрьма Протектората: допрос и рейд', () =
 
 describe('спецагент', () => {
   test('в форме ВС — ВС не проверяет; взлом камеры тюрьмы; раскрытие', () => {
-    const sim = makeSim(12345);
+    const sim = makeSim(12346);
     sim.war.command.paused = true;
     spawnPopulation(sim.ctx, 10);
     sim.insurgency.paused = true;
@@ -185,7 +186,7 @@ describe('спецагент', () => {
   });
 
   test('переодевается в убитого сотрудника ВС', () => {
-    const sim = makeSim(12345);
+    const sim = makeSim(12346);
     sim.war.command.paused = true;
     spawnPopulation(sim.ctx, 10);
     const agent = sim.insurgency.agent!;
@@ -202,7 +203,7 @@ describe('спецагент', () => {
   });
 
   test('в OTA не переодевается: без свежего тела ВС — на дело под гражданской личиной', () => {
-    const sim = makeSim(12345);
+    const sim = makeSim(12346);
     sim.war.command.paused = true;
     spawnPopulation(sim.ctx, 10);
     sim.insurgency.paused = true;
@@ -224,7 +225,7 @@ describe('спецагент', () => {
   });
 
   test('бунт: горожане вокруг бунтуют, ВС видит нарушение, тревога', () => {
-    const sim = makeSim(12345);
+    const sim = makeSim(12346);
     sim.war.command.paused = true;
     sim.war.reinforcements = false;
     const p = poiWorld(sim.ctx, 'plaza_center')!;
@@ -253,7 +254,7 @@ describe('спецагент', () => {
   });
 
   test('маскировку снимает только убийство: ствол в руках и ранение — нет', () => {
-    const sim = makeSim(12345);
+    const sim = makeSim(12346);
     sim.war.command.paused = true;
     spawnPopulation(sim.ctx, 10);
     sim.insurgency.paused = true;
@@ -281,7 +282,7 @@ describe('спецагент', () => {
 
 describe('подполье: взлом и растяжки', () => {
   test('в КПЗ Управы сидят — подпольщик идёт через люк и выбивает дверь, у двери оставляет растяжку', { timeout: 240_000 }, () => {
-    const sim = makeSim(12345);
+    const sim = makeSim(12346);
     sim.war.command.paused = true;
     sim.war.reinforcements = false;
     spawnPopulation(sim.ctx, 20);
@@ -325,7 +326,7 @@ describe('подполье: взлом и растяжки', () => {
   });
 
   test('минирование: подпольщик ставит растяжку в городе', { timeout: 240_000 }, () => {
-    const sim = makeSim(12345);
+    const sim = makeSim(12346);
     sim.war.command.paused = true;
     sim.war.reinforcements = false;
     spawnPopulation(sim.ctx, 20);
@@ -342,7 +343,8 @@ describe('подполье: взлом и растяжки', () => {
 
 describe('подполье группами', () => {
   test('охота на патруль ВС: партизаны, спецагенты и бандиты собираются, по сигналу бьют патруль', { timeout: 240_000 }, () => {
-    const sim = makeSim(12345);
+    // Механика охоты: без перестрелок банд с ВС по городу (GangAid) — иначе к началу всё в огне и охоту отменяют.
+    const sim = makeSim(12346, { gangAid: false });
     sim.war.command.paused = true;
     spawnPopulation(sim.ctx, 10);
     sim.insurgency.paused = true;
@@ -377,7 +379,7 @@ describe('подполье группами', () => {
   });
 
   test('саботаж вдвоём: первый ломает узел, второй — дозорный; заметил ВС — группа уходит', { timeout: 120_000 }, () => {
-    const sim = makeSim(12345);
+    const sim = makeSim(12346);
     sim.war.command.paused = true;
     spawnPopulation(sim.ctx, 10);
     sim.insurgency.paused = true;
@@ -398,7 +400,7 @@ describe('подполье группами', () => {
   });
 
   test('взлом вдвоём: второй прикрывает у камер', () => {
-    const sim = makeSim(12345);
+    const sim = makeSim(12346);
     sim.war.command.paused = true;
     spawnPopulation(sim.ctx, 10);
     sim.insurgency.paused = true;
@@ -411,7 +413,7 @@ describe('подполье группами', () => {
   });
 
   test('засада на конвой ВС: группа ждёт на пути, открывает огонь, раскрывается и забирает брошенные ящики', { timeout: 240_000 }, () => {
-    const sim = makeSim(12345);
+    const sim = makeSim(12346);
     sim.war.command.paused = true;
     spawnPopulation(sim.ctx, 20);
     sim.insurgency.paused = true;
@@ -484,7 +486,7 @@ describe('подполье группами', () => {
   });
 
   test('спецагенты парой: второй идёт прикрытием к покушению', () => {
-    const sim = makeSim(12345);
+    const sim = makeSim(12346);
     sim.war.command.paused = true;
     spawnPopulation(sim.ctx, 10);
     sim.insurgency.paused = true;

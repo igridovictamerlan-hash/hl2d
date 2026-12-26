@@ -1,4 +1,5 @@
 /** Описание системы — docs/arsenal.md. */
+import { about } from '../core/journal';
 import type { AiContext } from '../ai/AiContext';
 import type { Character } from '../entities/Character';
 import type { Vec2 } from '../core/math';
@@ -132,6 +133,8 @@ export type DepotAct = 'steal' | 'taint' | 'bomb' | 'beacon';
 
 const near: Character[] = [];
 const AREA_OF: Record<CrateKind, SlotArea> = { ammo: 'hall', grenades: 'vault', weapons: 'repair' };
+/** Что банда выносит со склада первым: стволы со стоек, стволы в консервации, гранаты, патроны. */
+const PLUNDER_ORDER: readonly SlotArea[] = ['rack', 'repair', 'vault', 'hall', 'shelf'];
 
 /**
  * Склад Протектората на окраине (config/arsenal.ts). Всё по ячейкам: что видно на стеллажах — то и лежит.
@@ -230,7 +233,7 @@ export class ArsenalSystem {
     flights: 0, aborted: 0, delivered: 0, stored: 0, restocked: 0, convoys: 0, convoyCrates: 0, pointDraws: 0, pointEmpty: 0,
     issued: 0, drawn: 0, repaired: 0, checked: 0, caught: 0, stolen: 0, tainted: 0, jams: 0, bombs: 0, defused: 0,
     shortages: 0, inspections: 0, requisitions: 0, requests: 0, repairedBeacon: 0, shifts: 0, shiftChecks: 0,
-    convoysDone: 0, convoyLost: 0, looted: 0,
+    convoysDone: 0, convoyLost: 0, looted: 0, plundered: 0,
   };
 
   constructor(private readonly ctx: AiContext) {
@@ -513,11 +516,14 @@ export class ArsenalSystem {
     const nexus = new Set(map.zones.filter((z) => z.kind === 'nexus').map((z) => z.id));
     if (nexus.size) {
       const ts = map.tileSize;
-      const at = bunks.length
+      // Участок: ящики стоят в оружейной.
+      const room = map.poisOf('nexus_armory')[0];
+      const at = room ? { x: (room.x + room.w! / 2) * ts, y: (room.y + room.h! / 2) * ts } : bunks.length
         ? { x: (bunks.reduce((sum, p) => sum + p.x, 0) / bunks.length + 0.5) * ts, y: (bunks.reduce((sum, p) => sum + p.y, 0) / bunks.length + 0.5) * ts }
         : poiWorld(ctx, 'nexus_yard');
       const N = ARSENAL.nexus;
-      const k = niche((q) => nexus.has(nav.zone[q]) && !ctx.law.inAnyCell(nav.worldX(q), nav.worldY(q), 12), at, N.within);
+      const inRoom = (q: number) => !room || (nav.worldX(q) > room.x * ts && nav.worldX(q) < (room.x + room.w!) * ts && nav.worldY(q) > room.y * ts && nav.worldY(q) < (room.y + room.h!) * ts);
+      const k = niche((q) => nexus.has(nav.zone[q]) && inRoom(q) && !ctx.law.inAnyCell(nav.worldX(q), nav.worldY(q), 12), at, N.within);
       if (k >= 0) this.points.push({ front: -1, name: N.name, x: nav.worldX(k), y: nav.worldY(k), kits: N.start, grenades: N.grenadesStart, cap: N.cap, low: N.low, grenadesCap: N.grenadesCap, grenadesLow: N.grenadesLow, guns: 0, gunsCap: 0, gunsLow: 0, tainted: 0, convoy: null });
     }
   }
@@ -1439,13 +1445,23 @@ export class ArsenalSystem {
       this.playerFrom.set(p, 'ground');
       return best.kind === 'ammo' ? 'Ящик патронов — на стеллаж зала.' : best.kind === 'grenades' ? 'Ящик гранат — в отсек (дверь отопрут, когда подойдёте).' : 'Ящик стволов в консервации — в мастерскую, к верстаку.';
     }
-    const s = this.slotNear(p.x, p.y, reach, (q) => !!q.crate && q.crate.left > 0 && q.area !== 'shelf' && q.area !== 'repair' && !(q.crate.kind === 'gun' && q.crate.broken));
+    const s = this.takeSlot(p, reach);
     if (!s?.crate) return null;
     this.carried.set(p, s.crate);
     this.playerFrom.set(p, s.area);
     s.crate = null;
     p.carrying = true;
     return 'Взяли груз — на расходный стеллаж у окна или конвоем на пункт боепитания КПП.';
+  }
+
+  /** Ячейка, с которой грузчик-игрок может взять груз. */
+  private takeSlot(p: Character, reach: number): Slot | null {
+    return this.slotNear(p.x, p.y, reach, (q) => !!q.crate && q.crate.left > 0 && q.area !== 'shelf' && q.area !== 'repair' && !(q.crate.kind === 'gun' && q.crate.broken)) ?? null;
+  }
+
+  /** Есть ли грузчику что взять рядом (подсказка E). */
+  canPlayerTake(p: Character, reach: number): boolean {
+    return this.crates.some((c) => !this.claimed(c) && Math.hypot(c.x - p.x, c.y - p.y) < reach) || !!this.takeSlot(p, reach);
   }
 
   /** E с грузом: поставить в подходящую ячейку рядом или сдать на пункт КПП. Сообщение. */
@@ -1537,7 +1553,7 @@ export class ArsenalSystem {
     this.beaconBy = null;
     this.stats.repairedBeacon++;
     this.ctx.ledger.fromTreasury(c, ARSENAL.work.payStore * 2, 'depot');
-    this.ctx.law.log(`${c.name} (ТС) починил маяк крыльца склада.`, 'world');
+    this.ctx.law.log(`${c.name} (ТС) починил маяк крыльца склада.`, 'world', about(c));
     return true;
   }
 
@@ -1933,6 +1949,22 @@ export class ArsenalSystem {
     else this.crates.splice(this.crates.indexOf(hit.crate), 1);
     this.stats.stolen++;
     return hit.crate.kind as CrateKind;
+  }
+
+  /**
+   * Налёт банды (красный код при вакханалии, Gangs.grab): ящик со стеллажа без описи — стволы со стоек и из мастерской,
+   * гранаты из отсека, патроны из зала (что есть, по порядку; недостачу найдёт инспекция). Что вынесли (или null — пусто).
+   */
+  plunder(): LoadKind | null {
+    for (const area of PLUNDER_ORDER) {
+      const s = this.slots.find((k) => k.area === area && k.crate && !k.reserved && !k.crate.broken);
+      if (!s) continue;
+      const kind = s.crate!.kind;
+      s.crate = null;
+      this.stats.plundered++;
+      return kind;
+    }
+    return null;
   }
 
   /** Стойка зала с исправным стволом ближе r px к (x, y) — ближайшая (или null). */

@@ -61,7 +61,7 @@ function clearGuards(sim: Sim): void {
 
 describe('тюрьма Протектората', () => {
   test('здание: 8 камер с решётками, посты, ворота; охрана SU.GUARD и третий инспектор', { timeout: 60_000 }, () => {
-    const sim = makeSim(12345);
+    const sim = makeSim(12346);
     spawnPopulation(sim.ctx, 10);
     expect(sim.prison.present).toBe(true);
     const cells = sim.law.prisonCells;
@@ -94,7 +94,7 @@ describe('тюрьма Протектората', () => {
   });
 
   test('повстанец сидит бессрочно, оружие — в изъятом; гражданина в тюрьму не ведут', { timeout: 60_000 }, () => {
-    const sim = makeSim(12345);
+    const sim = makeSim(12346);
     spawnPopulation(sim.ctx, 10);
     sim.war.command.paused = true;
     sim.insurgency.paused = true;
@@ -113,8 +113,43 @@ describe('тюрьма Протектората', () => {
     expect(sim.law.freeCell(citizen.x, citizen.y, citizen)?.prison ?? false).toBe(false);
   });
 
+  test('этап: сверх keep сидящих повстанцев дольше всех сидящего увозят, сторона набирает нового', { timeout: 120_000 }, () => {
+    const sim = makeSim(12346);
+    spawnPopulation(sim.ctx, 10);
+    sim.war.command.paused = true;
+    sim.insurgency.paused = true;
+    const T = PRISON.transfer as { keep: number; after: number; every: number };
+    const was = { ...T };
+    T.after = 20;
+    T.every = 5;
+    try {
+      const cp = sim.entities.list.find((c) => c.faction === 'cp' && (c.brain as CpBrain).duty === 'squad')!;
+      const jailed: Character[] = [];
+      for (let k = 0; k < T.keep + 2; k++) {
+        const r = spawnRole(sim.ctx, armySpec('rebel_soldier', 'rebel_raider', 0), nearGate(sim, k % 3))!;
+        jail(sim, cp, r);
+        jailed.push(r);
+      }
+      const pending = sim.roster.pending('army');
+      run(sim, T.after + T.every * 2 + 2, () => sim.prison.stats.transferred >= 2);
+      // Увезли двоих — первых посаженных; в камерах осталось keep.
+      expect(sim.prison.stats.transferred).toBe(2);
+      expect(jailed.slice(0, 2).every((r) => !r.alive && !sim.entities.list.includes(r))).toBe(true);
+      expect(jailed.slice(2).every((r) => r.alive && r.law.phase === 'jailed')).toBe(true);
+      // Камеры освобождены, на их место армия наберёт новых (очередь возрождения).
+      expect(sim.law.prisonCells.flatMap((c) => c.slots).filter((s) => s.occupant && jailed.slice(0, 2).includes(s.occupant))).toHaveLength(0);
+      expect(sim.roster.pending('army')).toBe(pending + 2);
+      expect(sim.log.some((l) => l.includes('этапирован в Центр'))).toBe(true);
+      // Больше не увозят: сидит keep.
+      run(sim, T.every * 3);
+      expect(sim.prison.stats.transferred).toBe(2);
+    } finally {
+      Object.assign(T, was);
+    }
+  });
+
   test('ВС ведёт задержанного повстанца через город в тюрьму', { timeout: 120_000 }, () => {
-    const sim = makeSim(12345);
+    const sim = makeSim(12346);
     spawnPopulation(sim.ctx, 10);
     sim.war.command.paused = true;
     sim.insurgency.paused = true;
@@ -136,7 +171,7 @@ describe('тюрьма Протектората', () => {
   });
 
   test('подполье штурмует тюрьму: свой на свободе вооружается (оружейная, изъятое), уходит к люку', { timeout: 120_000 }, () => {
-    const sim = makeSim(12345);
+    const sim = makeSim(12346);
     spawnPopulation(sim.ctx, 10);
     sim.war.command.paused = true;
     sim.insurgency.paused = true;
@@ -166,7 +201,7 @@ describe('тюрьма Протектората', () => {
   });
 
   test('налёт на тюрьму без своих в ней: подполье и спецагенты с бандами, бандиты по сигналу бьют и входят внутрь', { timeout: 180_000 }, () => {
-    const sim = makeSim(12345);
+    const sim = makeSim(12346);
     spawnPopulation(sim.ctx, 10);
     sim.war.command.paused = true;
     sim.insurgency.paused = true;
@@ -207,7 +242,7 @@ describe('тюрьма Протектората', () => {
   });
 
   test('армии на воле мало — волна выручает своих из тюрьмы, потом снова на Управу', { timeout: 180_000 }, () => {
-    const sim = makeSim(12345);
+    const sim = makeSim(12346);
     spawnPopulation(sim.ctx, 10);
     sim.war.command.paused = true;
     sim.insurgency.paused = true;
@@ -222,6 +257,8 @@ describe('тюрьма Протектората', () => {
       return r;
     });
     const free = [0, 1].map((k) => spawnRole(sim.ctx, armySpec('rebel_soldier', 'rebel_raider', 0), nearGate(sim, 4 + k))!);
+    // Двор держит тот, кто в нём стоит: гарнизонов нет.
+    for (const c of sim.entities.list) if ((c.faction === 'cp' || c.faction === 'ota') && sim.war.frontAt(c.x, c.y)) sim.combat.damage(c, 99999, null, null, true);
     for (const f of sim.war.fronts) {
       f.held = f.points.length;
       f.owner = 'rebels';
@@ -252,7 +289,7 @@ describe('тюрьма Протектората', () => {
   });
 
   test('режимный объект: приёмная, шлюз с решётками, оружейная под замком — пункт склада, площадка с маяками', { timeout: 60_000 }, () => {
-    const sim = makeSim(12345);
+    const sim = makeSim(12346);
     const P = sim.prison;
     expect(P.present).toBe(true);
     // Карта годна: мебель тюрьмы не отрезает углов комнат (одна компонента связности).
@@ -289,7 +326,7 @@ describe('тюрьма Протектората', () => {
   });
 
   test('беглый выбивает запертую оружейную, берёт ствол, магазины и гранату, потом своё из изъятого', { timeout: 90_000 }, () => {
-    const sim = makeSim(12345);
+    const sim = makeSim(12346);
     spawnPopulation(sim.ctx, 10);
     sim.war.command.paused = true;
     sim.insurgency.paused = true;
@@ -321,7 +358,7 @@ describe('тюрьма Протектората', () => {
   });
 
   test('оружейную тюрьмы пополняет конвой склада: ящики патронов и стволы со стоек', { timeout: 240_000 }, () => {
-    const sim = makeSim(12345);
+    const sim = makeSim(12346);
     sim.war.command.paused = true;
     sim.insurgency.paused = true;
     const A = sim.arsenal;
@@ -359,7 +396,7 @@ describe('тюрьма Протектората', () => {
   });
 
   test('охрана тюрьмы пополняет патроны в своей оружейной', { timeout: 120_000 }, () => {
-    const sim = makeSim(12345);
+    const sim = makeSim(12346);
     spawnPopulation(sim.ctx, 10);
     sim.war.command.paused = true;
     sim.insurgency.paused = true;

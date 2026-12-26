@@ -1,7 +1,10 @@
 import { describe, it, expect } from 'vitest';
 import { animOf, hurtFlash, isStriking, smokeCycle, strikeSweep } from '../src/entities/poses';
 import { PAWN } from '../src/config/pawns';
-import { Character } from '../src/entities/Character';
+import { Character, type SceneAct } from '../src/entities/Character';
+import { drawSceneAct } from '../src/entities/scenePose';
+import { HandRecorder } from '../src/entities/pixel/pixelPawn';
+import type { PawnLook } from '../src/entities/PawnRenderer';
 import { FISTS } from '../src/config/brawl';
 
 function pawn(id = 1): Character {
@@ -152,5 +155,44 @@ describe('бытовые анимации пешек', () => {
     c.asleep = false;
     c.sleepAt = null;
     expect(animOf(c, 1, false, false).kind).toBe('stand');
+  });
+});
+
+describe('руки за делом: место преступления (scenePose)', () => {
+  const ACTS: SceneAct[] = ['look', 'inspect', 'mark', 'photo', 'bag', 'note', 'radio', 'halt', 'think', 'chalk', 'pulse', 'zip', 'torch', 'calm'];
+  const FACE = { E: 0, W: Math.PI, S: Math.PI / 2, N: -Math.PI / 2 } as const;
+  const look = { faction: 'cp', rank: 7, color: '#445', seed: 5, profession: null } as unknown as PawnLook;
+
+  it('у каждого дела руки заняты, двигаются и не улетают от пешки; со спины — не видны', () => {
+    const rec = new HandRecorder();
+    for (const act of ACTS) {
+      for (const dir of ['E', 'W', 'S', 'N'] as const) {
+        const c = pawn();
+        c.act = act;
+        c.actAt = 10;
+        c.actUntil = 20;
+        c.facing = FACE[dir];
+        const places = new Set<string>();
+        for (let t = 10; t < 13; t += 0.1) {
+          rec.reset();
+          expect(drawSceneAct(rec.ctx, c, look, 0, 0, 1, dir, t), act).toBe(true);
+          for (const h of rec.hands) {
+            expect(Math.abs(h.x), `${act} ${dir}`).toBeLessThan(11);
+            expect(h.y, `${act} ${dir}`).toBeGreaterThan(-9);
+            expect(h.y, `${act} ${dir}`).toBeLessThan(14);
+            places.add(`${h.x.toFixed(1)}:${h.y.toFixed(1)}`);
+          }
+        }
+        if (dir === 'N') expect(places.size).toBe(0);
+        else if (act !== 'look' && act !== 'calm') expect(places.size, `${act} ${dir}`).toBeGreaterThan(act === 'torch' ? 0 : 2);
+      }
+    }
+  });
+
+  it('дело кончилось — руки снова у оружия', () => {
+    const c = pawn();
+    c.act = 'note';
+    c.actUntil = 5;
+    expect(drawSceneAct(new HandRecorder().ctx, c, look, 0, 0, 1, 'S', 5.1)).toBe(false);
   });
 });

@@ -4,9 +4,11 @@ import type { Character } from '../entities/Character';
 import { CpBrain } from '../ai/brains/CpBrain';
 import { STAFFING } from '../config/staffing';
 import { ZONE_NAMES } from '../config/names';
+import type { PrecinctPostId } from '../config/precinct';
+import type { EntryPostId } from '../config/entry';
 import { cpUnit, CP_UNIT, type CpUnitId } from '../config/factions';
 import { KITS, ITEMS, type ItemId } from '../config/items';
-import { brainFor, type RoleSpec } from './Roster';
+import { brainFor, spawnRole, type RoleSpec } from './Roster';
 
 /** Должность в штатном расписании силового блока: роль (пост, группа, КПП…) и кто её занимает. */
 export interface StaffSlot {
@@ -22,10 +24,17 @@ function cpName(front: number | undefined): string {
   return (ZONE_NAMES.checkpoints[front ?? 0] ?? ZONE_NAMES.checkpoints[0]).replace(/^Пограничный\s+/, '');
 }
 
+const PRECINCT_POST: Record<PrecinctPostId, string> = { nest: 'часовой у Управы', check: 'досмотр у Управы', door: 'пост у дверей Управы', turnstile: 'вахта Управы', clerk: 'дежурный по Управе', patrol: 'патруль у Управы' };
+
+const ENTRY_POST: Record<EntryPostId, string> = {
+  tower: 'стрелок на вышке', nest: 'часовой в гнезде', boom: 'пост у шлагбаума', door: 'пост у двери', queue: 'порядок в очереди', window: 'инспектор у окна', chief: 'начальник КПП', search: 'досмотр', cell: 'изолятор', armory: 'оружейная',
+  reserve: 'дежурное звено', medic: 'медик', clerk: 'выдача бумаг', truck: 'досмотр машин', gate: 'ворота в город', check: 'проверка документов', block: 'блок-пост на магистрали', patrolOut: 'патруль у очереди', patrolIn: 'патруль двора', patrolRoad: 'патруль магистрали', rounds: 'офицер смены',
+};
+
 /** Описание должности для журнала: «пост у Управы», «ведущий группы 2»… */
 export function postName(spec: RoleSpec): string {
   switch (spec.kind) {
-    case 'post': return spec.access === 'nexus' ? 'вахта Управы' : spec.access === 'academy' ? 'вахта академии' : spec.hospital ? 'пост у больницы' : 'пост в городе';
+    case 'post': return spec.entry ? `въездной КПП: ${ENTRY_POST[spec.entry]}` : spec.precinct ? PRECINCT_POST[spec.precinct] : spec.access === 'nexus' ? 'вахта Управы' : spec.access === 'academy' ? 'вахта академии' : spec.hospital ? 'пост у больницы' : 'наряд в городе';
     case 'hmedic': return 'медик больницы';
     case 'swat': return spec.lead ? `ведущий группы реагирования ${(spec.squad ?? 0) + 1}` : `группа реагирования ${(spec.squad ?? 0) + 1}`;
     case 'gate': return `проходная ${cpName(spec.front)}`;
@@ -58,10 +67,15 @@ export class Staffing {
   readonly slots: StaffSlot[] = [];
   /** Выпускники академии без должности (RCT в резерве — дневальные академии). */
   readonly reserve: Character[] = [];
-  readonly stats = { promotions: 0, acting: 0, vacated: 0, graduates: 0, playerPromotions: 0 };
+  readonly stats = { promotions: 0, acting: 0, vacated: 0, graduates: 0, playerPromotions: 0, drafts: 0, drafted: 0 };
   /** Выключено — должности не разбираются (тесты). */
   enabled = true;
+  /** Переброска рекрутов из Центра при нехватке штата (STAFFING.reinforce); выключено — только академия. */
+  reinforce = true;
   private next = 0;
+  private nextDraft: number = STAFFING.reinforce.firstAfter;
+  /** Когда прибыл каждый переброшенный (для лимита за сутки). */
+  private draftTimes: number[] = [];
 
   constructor(private readonly ctx: AiContext) {
     ctx.combat.deathListeners.push((c) => this.onDeath(c));
@@ -147,11 +161,43 @@ export class Staffing {
     this.next = this.now + STAFFING.every;
     // Резерв: погибшие выпускники — вон.
     for (let i = this.reserve.length - 1; i >= 0; i--) if (!this.reserve[i].alive || this.reserve[i].faction !== 'cp') this.reserve.splice(i, 1);
+    this.draft();
     const ready = this.slots.filter((s) => !s.holder && this.now - s.vacantSince >= STAFFING.wait);
     if (!ready.length) return;
     ready.sort((a, b) => this.priority(b) - this.priority(a));
     // За раз — одно назначение (приказы идут по очереди, не вся вертикаль сразу).
     for (const s of ready) if (this.fill(s)) return;
+  }
+
+  /**
+   * Переброска из Центра: штат ниже STAFFING.reinforce.below — группа рекрутов RCT появляется в казарме Управы
+   * и занимает свободные должности RCT (самые важные — первыми). Лимит — perDay человек за window с.
+   */
+  private draft(): void {
+    const R = STAFFING.reinforce;
+    if (!this.reinforce || this.now < this.nextDraft || this.staffed >= R.below) return;
+    this.nextDraft = this.now + R.every;
+    while (this.draftTimes.length && this.now - this.draftTimes[0] > R.window) this.draftTimes.shift();
+    const room = R.perDay - this.draftTimes.length;
+    const vacant = this.vacancies('rct').length;
+    const n = Math.min(room, vacant, this.ctx.rng.int(R.group[0], R.group[1]));
+    if (n <= 0) return;
+    let came = 0;
+    for (let k = 0; k < n; k++) {
+      const slot = this.bestVacancy('rct');
+      if (!slot) break;
+      const spec: RoleSpec = { kind: 'reserve', faction: 'cp', profession: null, division: 'pcu', rank: CP_UNIT.rct, kit: 'cp', post: slot.spec.post };
+      const c = spawnRole(this.ctx, spec);
+      if (!c) break;
+      c.serviceSince = this.now;
+      this.assign(c, slot, false);
+      this.draftTimes.push(this.now);
+      this.stats.drafted++;
+      came++;
+    }
+    if (!came) return;
+    this.stats.drafts++;
+    this.ctx.law.log(`Надзор: переброска из Центра — прибыло рекрутов: ${came}, казарма Управы.`, 'radio');
   }
 
   /** Важность должности: уровень командования, потом вид роли. */
@@ -164,9 +210,11 @@ export class Staffing {
   free(c: Character): boolean {
     const b = c.brain;
     if (!(b instanceof CpBrain)) return false;
-    if (b.target || b.scene || b.formation || b.ward || b.rally || b.raidPost || b.gunner.target) return false;
+    if (b.target || b.scene || b.crew || b.formation || b.raidPost || b.gunner.target) return false;
+    // Пост района и охрана офицера (systems/Headquarters) подождут: заставы важнее, на место в городе выйдет резерв.
+    if ((b.rally || b.ward) && !this.ctx.hq?.spare(c)) return false;
     if (this.ctx.arsenal?.convoyOf(c)) return false;
-    return STAFFING.freeStates.includes(b.fsm.current);
+    return STAFFING.freeStates.includes(b.fsm.current) || (b.fsm.current === 'bodyguard' && !!b.ward);
   }
 
   /** Занять должность: выпускник из резерва (RCT) или лучший из младших. */
@@ -189,6 +237,8 @@ export class Staffing {
       if (!c.isPlayer && (!this.free(c) || (!this.slotOf(c) && !this.reserve.includes(c)))) continue;
       // Игрока — только по заслугам (без «врио»).
       if (c.isPlayer && this.score(c) < STAFFING.minScore[unit]) continue;
+      // Гарнизон въездного КПП — свой: в город на чужие должности его не забирают.
+      if (!c.isPlayer && c.role?.entry && !s.spec.entry) continue;
       const key = this.score(c) - pri * 5;
       if (key > bestKey) {
         bestKey = key;
@@ -200,6 +250,13 @@ export class Staffing {
     if (!enough && this.now - s.vacantSince < STAFFING.actingAfter) return false;
     this.assign(best, s, !enough);
     return true;
+  }
+
+  /** Сменились постами (systems/EntryCrew): должность у каждого теперь по новому месту. */
+  swap(a: Character, b: Character): void {
+    const p = this.slotOf(a);
+    const q = this.slotOf(b);
+    if (p && q) [p.holder, q.holder] = [b, a];
   }
 
   /** Важность должности (для выбора вакансии: уровень командования, потом вид роли). */

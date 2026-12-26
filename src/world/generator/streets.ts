@@ -5,7 +5,7 @@ import { T } from '../tiles';
 import type { GenGrid } from './GenGrid';
 import { areaMul } from './features';
 import type { Lattice, LEdge } from './lattice';
-import { ACADEMY_TEMPLATE, ARSENAL_TEMPLATE, DORM_TEMPLATE, HOSPITAL_TEMPLATE, PRISON_TEMPLATE, VILLA_TEMPLATE } from './templates';
+import { ACADEMY_TEMPLATE, ARSENAL_TEMPLATE, DORM_ROOMY, DORM_TEMPLATE, HOSPITAL_TEMPLATE, PRISON_TEMPLATE, VILLA_ROOMY, VILLA_TEMPLATE } from './templates';
 
 /** Улица-артерия: рёбра и узлы решётки, по которым она идёт. */
 export interface Artery {
@@ -227,8 +227,9 @@ export function planStreets(lat: Lattice, rng: Rng, hLines: readonly number[], p
   const V = GENERATOR.villas;
   // Общежитий и особняков — по площади города (числа конфига — на GENERATOR.areaBase).
   const k = areaMul(mapW, mapH);
-  const dorms = place(DORM_TEMPLATE, Math.round(rng.int(D.count[0], D.count[1]) * k), D.gap, Math.round(D.tries * k), west);
-  const villas = place(VILLA_TEMPLATE, Math.round(rng.int(V.count[0], V.count[1]) * k), V.gap, Math.round(V.tries * k), east);
+  const roomy = GENERATOR.homes === 'roomy';
+  const dorms = place(roomy ? DORM_ROOMY : DORM_TEMPLATE, Math.round(rng.int(D.count[0], D.count[1]) * k), D.gap, Math.round(D.tries * k), west);
+  const villas = place(roomy ? VILLA_ROOMY : VILLA_TEMPLATE, Math.round(rng.int(V.count[0], V.count[1]) * k), V.gap, Math.round(V.tries * k), east);
 
   // Склад Протектората — последним и на своём генераторе (fork не сдвигает общий — штаб, общежития и
   // особняки остаются где были). Здание с крыльцом велико для места «вдоль улицы», поэтому — любое

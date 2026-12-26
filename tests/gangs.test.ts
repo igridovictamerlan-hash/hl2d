@@ -6,6 +6,7 @@ import { UndergroundBrain } from '../src/ai/brains/UndergroundBrain';
 import { GangOpBrain } from '../src/ai/brains/GangOpBrain';
 import { CitizenBrain } from '../src/ai/brains/CitizenBrain';
 import { GANGS } from '../src/config/gangs';
+import { DOWNED } from '../src/config/tactics';
 import { ECONOMY } from '../src/config/economy';
 import type { Inventory } from '../src/entities/Inventory';
 import { CP_UNIT } from '../src/config/factions';
@@ -84,6 +85,56 @@ describe('банды', () => {
     expect(sim.log.some((l) => l.includes('Стычка банд'))).toBe(true);
   });
 
+  test('свой из банды тяжело ранен — боец подбегает и поднимает (и без бинта); чужой банды — не трогает', { timeout: 60_000 }, () => {
+    const sim = setup();
+    const G = sim.ctx.gangs;
+    const [ga, gb] = G.gangs;
+    const [a, b] = G.members(ga).filter((c) => c.profession === 'bandit' && c.brain instanceof CitizenBrain);
+    const c = G.members(gb).find((m) => m.profession === 'bandit' && m.brain instanceof CitizenBrain)!;
+    const place = (m: Character, x: number, y: number) => {
+      m.x = m.prevX = x;
+      m.y = m.prevY = y;
+      m.asleep = false;
+    };
+    const at = (an: number) => ({ x: sim.nav.worldX(an), y: sim.nav.worldY(an) });
+    const spot = ga.anchors.find((an) => {
+      const k = sim.nav.nearestWalkable(at(an).x + 110, at(an).y, 1);
+      return k >= 0 && lineOfSight(sim.map, at(an).x, at(an).y, at(k).x, at(k).y);
+    })!;
+    const s = at(spot);
+    const k = at(sim.nav.nearestWalkable(s.x + 110, s.y, 1));
+    place(a, s.x, s.y);
+    a.brain = null;
+    // Бинтов нет — поднимет подручными.
+    for (const m of [b, c]) {
+      m.inventory.remove('bandage', m.inventory.count('bandage'));
+      m.inventory.remove('medkit', m.inventory.count('medkit'));
+    }
+    let by: Character | null = null;
+    const onRevive = sim.combat.onRevive;
+    sim.combat.onRevive = (h, t) => {
+      if (t === a) by = h;
+      onRevive(h, t);
+    };
+    sim.combat.damage(a, a.health + 5, null, 'torso');
+    expect(a.downed).toBe(true);
+    // Рядом только боец чужой банды — лежит.
+    const back = { x: c.x, y: c.y };
+    place(c, k.x, k.y);
+    sim.entities.rebuildHash();
+    for (let t = 0; t < 4 * 60; t++) sim.step();
+    expect(a.downed).toBe(true);
+    expect(sim.combat.reviverOf(a)).toBe(null);
+    // Чужой ушёл, подошёл свой — поднимает.
+    place(c, back.x, back.y);
+    place(b, k.x, k.y);
+    sim.entities.rebuildHash();
+    for (let t = 0; t < (DOWNED.time - 5) * 60 && !a.fit; t++) sim.step();
+    expect(a.fit).toBe(true);
+    expect(by).toBe(b);
+    expect(a.health).toBeCloseTo(a.maxHealth * DOWNED.bare.hp, 0);
+  });
+
   test('война банд: стычка на районе — свои сбегаются; убили бойца — налёт мести на район обидчика', { timeout: 120_000 }, () => {
     const sim = setup();
     const G = sim.ctx.gangs;
@@ -118,6 +169,12 @@ describe('банды', () => {
     expect(op.kind).toBe('raid');
     expect(op.revenge).toBe(true);
     expect(op.rival).toBe(gb);
+    // Идут на улицу района: за чужим замком пути нет, и команда не вышла бы из общаги.
+    expect(sim.war.outdoors(op.target!)).toBe(true);
+    for (let k = 0; k < 40; k++) {
+      const q = G.turfStreet(gb);
+      expect(sim.war.outdoors({ x: sim.nav.worldX(q), y: sim.nav.worldY(q) })).toBe(true);
+    }
     expect(op.team.length).toBeGreaterThanOrEqual(GANGS.war.size[0] - 1);
     expect(ga.grudge.has(gb.id)).toBe(false);
     expect(sim.log.some((l) => l.includes('идут мстить'))).toBe(true);
@@ -308,7 +365,8 @@ describe('по одному — только на районе, в городе 
         // Одинокий, что идёт прочь от района, — нарушение; одинокий, что возвращается на район (напарника задержали, дело
         // кончилось), — норма. Состав пары — ведущий с ведомыми, ведомый или команда дела.
         const paired = (b instanceof CitizenBrain && (b.escort.length > 0 || !!b.crewLead)) || (!!g.op && g.op.team.includes(c));
-        const goal = b instanceof CitizenBrain ? b.mover.goal : -1;
+        // Раненый, что бежит от перестрелки куда глаза глядят, — тоже не прогулка.
+        const goal = b instanceof CitizenBrain && b.stateName !== 'flee' ? b.mover.goal : -1;
         if (!paired && goal >= 0 && !G.anchorInTurf(g, goal)) outbound++;
       }
     }

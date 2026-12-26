@@ -5,6 +5,7 @@ import type { Vec2 } from '../core/math';
 import type { Poi } from '../world/GameMap';
 import { Inventory } from '../entities/Inventory';
 import { furnishMap } from '../world/furnish';
+import { FURN } from '../config/homeFurniture';
 import { ZONE_NAMES } from '../config/names';
 import { HOUSING, type DwellingKind } from '../config/housing';
 import { HOODS } from '../config/crowd';
@@ -21,6 +22,8 @@ export interface Dwelling {
   bed: Vec2 | null;
   /** Сама кровать (центр и размер, px) — на ней рисуется спящий (только отрисовка). */
   bedBox: { x: number; y: number; w: number; h: number } | null;
+  /** Спальных мест (настоящая мебель); в тесном городе — сколько угодно: спят, где придётся. */
+  places: number;
   /** Сколько семей/одиночек тут живёт (обычно одна). */
   households: number;
   /** Явка подполья: тайник с добычей (оружие, патроны, гранаты). */
@@ -39,6 +42,8 @@ export interface Dwelling {
 export class Housing {
   readonly dwellings: Dwelling[] = [];
   readonly stats = { settled: 0, visits: 0, sleeps: 0, stashed: 0, taken: 0 };
+  /** Кого куда селить решают домохозяйства (systems/Households); undefined — по prefs, как прежде. */
+  policy: ((c: Character, near: Vec2 | null) => Dwelling | null | undefined) | null = null;
 
   constructor(private readonly ctx: AiContext) {
     const { map, nav } = ctx;
@@ -58,7 +63,8 @@ export class Housing {
       }
       return false;
     };
-    const beds = furnishMap(map).filter((f) => f.kind === 'bed' || f.kind === 'bed_double');
+    const real = map.poisOf('furn').filter((f) => FURN[f.sub ?? '']?.use === 'sleep').map((f) => ({ x: f.x * ts, y: f.y * ts, w: (f.w ?? 1) * ts, h: (f.h ?? 1) * ts, n: f.sub === 'bed2' ? 2 : 1 }));
+    const beds: { x: number; y: number; w: number; h: number; n?: number }[] = real.length ? real : furnishMap(map).filter((f) => f.kind === 'bed' || f.kind === 'bed_double');
     for (const p of map.poisOf('home')) {
       const room = { x: p.x, y: p.y, w: p.w ?? 1, h: p.h ?? 1 };
       // Места — якоря 2×2 целиком в комнате.
@@ -72,7 +78,8 @@ export class Housing {
       const cx = (room.x + room.w / 2) * ts;
       const cy = (room.y + room.h / 2) * ts;
       const near = (x: number, y: number) => spots.reduce((a, b) => (Math.hypot(b.x - x, b.y - y) < Math.hypot(a.x - x, a.y - y) ? b : a));
-      const bed = beds.find((b) => b.x + b.w / 2 >= room.x * ts && b.y + b.h / 2 >= room.y * ts && b.x + b.w / 2 < (room.x + room.w) * ts && b.y + b.h / 2 < (room.y + room.h) * ts);
+      const here = beds.filter((b) => b.x + b.w / 2 >= room.x * ts && b.y + b.h / 2 >= room.y * ts && b.x + b.w / 2 < (room.x + room.w) * ts && b.y + b.h / 2 < (room.y + room.h) * ts);
+      const bed = here[0];
       const facade = !p.kind ? facades.find((f) => inRect(p, f)) : undefined;
       const kind: DwellingKind = p.kind === 'dorm' ? 'dorm' : p.kind === 'villa' ? 'villa' : facade ? (onArbat(facade) ? 'arbat' : 'street') : 'house';
       this.dwellings.push({
@@ -83,6 +90,7 @@ export class Housing {
         spots,
         bed: bed ? near(bed.x + bed.w / 2, bed.y + bed.h / 2) : null,
         bedBox: bed ? { x: bed.x + bed.w / 2, y: bed.y + bed.h / 2, w: bed.w, h: bed.h } : null,
+        places: real.length ? here.reduce((n, b) => n + (b.n ?? 1), 0) : Infinity,
         households: 0,
         stash: null,
         building: p.kind === 'dorm' ? p.id ?? -1 : -1,
@@ -93,6 +101,22 @@ export class Housing {
 
   of(c: Character): Dwelling | null {
     return c.home >= 0 ? this.dwellings[c.home] ?? null : null;
+  }
+
+  /** Мебель переставили (Furnishings): где в комнате стоят, где «дома» и у кровати — заново. */
+  resettle(id: number): void {
+    const d = this.dwellings[id];
+    const { nav, map } = this.ctx;
+    const ts = map.tileSize;
+    const spots: Vec2[] = [];
+    for (let ay = d.room.y; ay + 1 < d.room.y + d.room.h; ay++) {
+      for (let ax = d.room.x; ax + 1 < d.room.x + d.room.w; ax++) if (nav.isWalkable(ax, ay)) spots.push({ x: (ax + 1) * ts, y: (ay + 1) * ts });
+    }
+    if (!spots.length) return;
+    d.spots = spots;
+    const near = (p: Vec2) => spots.reduce((a, b) => (Math.hypot(b.x - p.x, b.y - p.y) < Math.hypot(a.x - p.x, a.y - p.y) ? b : a));
+    d.at = near(d.at);
+    if (d.bed) d.bed = near(d.bed);
   }
 
   /** Внутри ли p своей (или любой) комнаты d. */
@@ -125,8 +149,8 @@ export class Housing {
    * Расселение по всему городу (HOODS.homes): любое свободное жильё из видов prefs (у near — ближайшее), а не
    * первый вид целиком — иначе вдоль главного проспекта жила бы треть города. Свободного нет — null.
    */
-  spread(prefs: readonly DwellingKind[], near: Vec2 | null = null): Dwelling | null {
-    const list = this.dwellings.filter((d) => prefs.includes(d.kind) && !d.households && !d.reserved);
+  spread(prefs: readonly DwellingKind[], near: Vec2 | null = null, accept?: (d: Dwelling) => boolean): Dwelling | null {
+    const list = this.dwellings.filter((d) => prefs.includes(d.kind) && !d.households && !d.reserved && (!accept || accept(d)));
     if (!list.length) return null;
     if (!near) return this.ctx.rng.pick(list);
     return list.reduce((a, b) => (Math.hypot(b.at.x - near.x, b.at.y - near.y) < Math.hypot(a.at.x - near.x, a.at.y - near.y) ? b : a));
@@ -149,7 +173,9 @@ export class Housing {
     if (c.role) c.role.home = undefined;
     if (!d) return;
     const still = this.ctx.entities.list.some((o) => o !== c && o.alive && o.home === d.id);
-    if (!still) d.households = Math.max(0, d.households - 1);
+    if (!still) d.households = this.policy ? 0 : Math.max(0, d.households - 1);
+    // Общежитие: сосед съехал — койка свободна.
+    else if (this.policy && d.kind === 'dorm') d.households = Math.max(1, d.households - 1);
   }
 
   /** Вид жилья по жителю (кого куда селить). */
@@ -176,6 +202,11 @@ export class Housing {
    */
   house(c: Character, near: Vec2 | null = null): Dwelling | null {
     if (c.home >= 0) return this.of(c);
+    const own = this.policy?.(c, near);
+    if (own !== undefined) {
+      if (own) this.settle([c], own);
+      return own;
+    }
     const underground = c.faction === 'rebel';
     const d = underground
       ? this.pick(this.prefsOf(c), near, this.safeOk) ?? this.pick(this.prefsOf(c), near)

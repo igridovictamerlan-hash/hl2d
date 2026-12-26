@@ -9,9 +9,9 @@ import { INTERIORS } from '../../config/interiors';
 export const CELL = { FLOOR: 0, WALL: 1, DOOR: 2, FIX: 3 } as const;
 
 /** Назначение комнаты: жильё (прихожая, коридор коммуналки, кухня, гостиная, спальня, санузел, студия, комната
- * коммуналки) и лавки (торговый зал, подсобка, зал кафе, кухня кафе). */
+ * коммуналки; в просторных домах — ещё подъезд, кабинет, кладовая) и лавки (торговый зал, подсобка, зал кафе, кухня кафе). */
 export type RoomKind =
-  | 'hall' | 'corridor' | 'kitchen' | 'living' | 'bedroom' | 'bath' | 'studio' | 'room'
+  | 'hall' | 'corridor' | 'kitchen' | 'living' | 'bedroom' | 'bath' | 'studio' | 'room' | 'lobby' | 'study' | 'storage'
   | 'sales' | 'backroom' | 'cafe' | 'cafe_kitchen';
 
 /** Торговое оборудование: прилавок, витрина со стеклом, барная стойка, стеллаж у стены, островной стеллаж,
@@ -61,6 +61,8 @@ export interface Plan {
   fixtures: PlanFixture[];
   front: Spot | null;
   vendor: Spot | null;
+  /** Квартиры дома (generator/flats.ts): прямоугольник жилья со всеми его комнатами; нет — жильё по rooms (dwelling). */
+  homes?: Box[];
   /** Тесная лавка: покупатель у прилавка загораживает вход (как ни ставь — 4 клетки с дверью посередине). */
   tight?: boolean;
 }

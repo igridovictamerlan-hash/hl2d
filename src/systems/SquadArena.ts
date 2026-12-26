@@ -51,6 +51,9 @@ class ArenaBrain implements Brain {
     } else if (fighting && t) {
       // Бой из укрытия; укрытия нет — враг на виду: стоит и стреляет (прицел сужается стоя).
       if (!this.tactics.fight(self, ctx, this.gunner, this.mover, dt) && canSeeCircle(ctx.map, self.x, self.y, t.x, t.y, t.radius)) this.mover.stop();
+    } else if (self.moraleState === 2) {
+      // Сломлен (мораль): не идёт вперёд и в колонну, сидит, пока не соберётся.
+      this.mover.stop();
     } else if (lead && lead !== self) {
       if (this.tactics.mode !== 'none') {
         this.tactics.reset(self);
@@ -107,6 +110,8 @@ export class SquadArena {
   lastWinner: ArenaSide | 'draw' | null = null;
 
   constructor(private readonly ctx: AiContext, readonly playerSide: ArenaSide, private readonly player: Character | null) {
+    // Мораль: на арене сдаются и на КПП, сдавшийся ждёт конца раунда.
+    ctx.morale.arena = true;
     const f = ctx.war.fronts[Math.min(ARENA.front, ctx.war.fronts.length - 1)];
     const nav = ctx.nav;
     const at = (a: number) => ({ x: nav.worldX(a), y: nav.worldY(a) });
@@ -192,11 +197,19 @@ export class SquadArena {
     c.burnUntil = 0;
     c.downedUntil = 0;
     c.suppress = 0;
+    c.morale = 1;
+    c.moraleState = 0;
+    c.surrendering = false;
+    c.task = '';
     c.crouch = false;
     c.reviveUntil = 0;
     c.reviving = null;
     c.dragging = c.draggedBy = null;
     resetMelee(c.melee);
+    c.stamina = 1;
+    c.spent = false;
+    c.dash = null;
+    c.dashNext = 0;
     c.hostile = u.faction === 'rebel';
     c.disguised = false;
     c.cover = null;
@@ -207,26 +220,26 @@ export class SquadArena {
     equipKit(c, u.kit, this.ctx);
   }
 
-  /** Сколько бойцов стороны в строю (тяжелораненые — не в счёт: им уже не воевать). */
+  /** Сколько бойцов стороны в строю (тяжелораненые и сдавшиеся — не в счёт: им уже не воевать). */
   alive(side: ArenaSide): number {
-    return this.members[side].filter((c) => c.fit).length;
+    return this.members[side].filter((c) => c.fit && !c.surrendering).length;
   }
 
   /** Сколько боеспособных NPC в отряде (колонна; игрок идёт сам по себе). */
   fitCount(side: ArenaSide): number {
-    return this.members[side].filter((c) => c.fit && !c.isPlayer).length;
+    return this.members[side].filter((c) => c.fit && !c.isPlayer && !c.surrendering).length;
   }
 
   /** Ведущий колонны отряда: первый боеспособный NPC. */
   pointman(side: ArenaSide): Character | null {
-    return this.members[side].find((c) => c.fit && !c.isPlayer) ?? null;
+    return this.members[side].find((c) => c.fit && !c.isPlayer && !c.surrendering) ?? null;
   }
 
   /** Место бойца в колонне за ведущим (1 — сразу за ним). */
   columnIndex(side: ArenaSide, c: Character): number {
     let k = 0;
     for (const m of this.members[side]) {
-      if (!m.fit || m.isPlayer) continue;
+      if (!m.fit || m.isPlayer || m.surrendering) continue;
       if (m === c) return Math.max(1, k);
       k++;
     }

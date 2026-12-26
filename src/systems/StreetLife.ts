@@ -2,9 +2,11 @@
 import type { AiContext } from '../ai/AiContext';
 import type { Character } from '../entities/Character';
 import type { Vec2 } from '../core/math';
+import type { Seat } from './Furnishings';
 import { STREET } from '../config/street';
 import { T, SOLID } from '../world/tiles';
 import { poiWorld } from './Population';
+import { wallBy, type WallSide } from '../ai/leaning';
 
 /** Бочка с огнём: где стоит и кто занял места вокруг. */
 export interface Barrel {
@@ -38,6 +40,18 @@ export interface CardTable {
   y: number;
   seats: Vec2[];
   taken: (Character | null)[];
+  /** Настоящие стулья у стола (systems/Furnishings.ts), по местам; нет — играют, где встали. */
+  chairs?: Seat[];
+}
+
+const near: LeanSpot[] = [];
+/** Место постоять у стены или у фонаря: якорь подхода, стена и точка вплотную к ней по длинной стороне, кто занял. */
+export interface LeanSpot {
+  anchor: number;
+  x: number;
+  y: number;
+  side: WallSide;
+  taken: Character | null;
 }
 
 /** Доска объявлений у стены улицы: где висит, нормаль от стены, где стоит читающий. */
@@ -62,6 +76,9 @@ export class StreetLifeSystem {
   /** Столы для карт в общежитиях и доски объявлений на улицах. */
   readonly tables: CardTable[] = [];
   readonly boards: NoticeBoard[] = [];
+  /** Постоять у стены (часть мира lounge): выкл. — курят, где остановились, и у стен не стоят. */
+  leaning = false;
+  readonly leans: LeanSpot[] = [];
   /** Якоря в помещениях жилых кварталов (подъезды, квартиры). */
   readonly homes: number[] = [];
   /** Идёт ли обращение и его номер (слушатель решает идти один раз на обращение). */
@@ -78,7 +95,7 @@ export class StreetLifeSystem {
   private nextLine = 0;
   private line = 0;
   /** Сколько бесед и сборов у бочек было (для тестов и отладки). */
-  readonly stats = { chats: 0, barrels: 0, homes: 0, listeners: 0, benches: 0, benchTalks: 0, family: 0, cards: 0, smokes: 0, notices: 0 };
+  readonly stats = { chats: 0, barrels: 0, homes: 0, listeners: 0, benches: 0, benchTalks: 0, family: 0, cards: 0, smokes: 0, notices: 0, lounges: 0 };
 
   constructor(private readonly ctx: AiContext) {
     this.plaza = poiWorld(ctx, 'plaza_center');
@@ -89,6 +106,7 @@ export class StreetLifeSystem {
     this.placeBarrels();
     this.placeAvenue();
     this.placeTables();
+    this.placeLeans();
     const { map, nav } = ctx;
     for (const a of nav.walkable) {
       if (map.tileAt(nav.ax(a) + 1, nav.ay(a) + 1) !== T.INTERIOR) continue;
@@ -102,6 +120,81 @@ export class StreetLifeSystem {
 
   get broadcasting(): boolean {
     return this.time < this.broadcastUntil;
+  }
+
+  /**
+   * Где постоять у стены: якоря на улице вплотную к стене дома (сверху или сбоку), не у дверей, не у постов КПП, не под доской и
+   * не на скамейке; у фонаря с домом за спиной — по обе стороны столба. Без rng: на той же карте — те же места.
+   */
+  private placeLeans(): void {
+    const L = STREET.lounge;
+    const { map, nav } = this.ctx;
+    const ts = map.tileSize;
+    const gates = map.poisOf('gate_post').map((p) => ({ x: (p.x + 0.5) * ts, y: (p.y + 0.5) * ts }));
+    const cells = new Map<number, LeanSpot[]>();
+    const far = (list: readonly Vec2[], x: number, y: number, d: number): boolean => list.every((o) => Math.hypot(o.x - x, o.y - y) >= d);
+    const free = (x: number, y: number): boolean => {
+      const cx = Math.floor(x / 64);
+      const cy = Math.floor(y / 64);
+      for (let j = cy - 1; j <= cy + 1; j++) for (let i = cx - 1; i <= cx + 1; i++) if (!far(cells.get(j * 4096 + i) ?? [], x, y, L.every)) return false;
+      return true;
+    };
+    const add = (anchor: number, x: number, y: number, side: WallSide): void => {
+      const s: LeanSpot = { anchor, x, y, side, taken: null };
+      this.leans.push(s);
+      const k = Math.floor(y / 64) * 4096 + Math.floor(x / 64);
+      const list = cells.get(k);
+      if (list) list.push(s);
+      else cells.set(k, [s]);
+    };
+    const door = (ax: number, ay: number): boolean => {
+      for (let y = ay - L.avoidDoor; y <= ay + 1 + L.avoidDoor; y++) for (let x = ax - L.avoidDoor; x <= ax + 1 + L.avoidDoor; x++) {
+        const t = map.inBounds(x, y) ? map.tileAt(x, y) : T.FLOOR;
+        if (t === T.DOOR || t === T.GATE || t === T.ARCH) return true;
+      }
+      return false;
+    };
+    const outside = (t: number): boolean => t === T.FLOOR || t === T.STREET || t === T.PLAZA || t === T.COURTYARD;
+    const ok = (a: number): boolean => {
+      const ax = nav.ax(a);
+      const ay = nav.ay(a);
+      const kind = map.zones[nav.zone[a]]?.kind;
+      if (kind !== 'residential' && kind !== 'avenue' && kind !== 'plaza' && kind !== 'industrial') return false;
+      return nav.cost[a] <= 1 && outside(map.tileAt(ax, ay)) && outside(map.tileAt(ax + 1, ay + 1)) && !door(ax, ay) && far(gates, nav.worldX(a), nav.worldY(a), L.avoidGate);
+    };
+    for (const l of this.lamps) {
+      if (l.ny !== 1) continue;
+      for (const d of [-L.lamp, L.lamp]) {
+        const a = nav.nearestWalkable(l.x + d, l.y + ts, 1);
+        const side = a >= 0 ? wallBy(map, nav.worldX(a), nav.worldY(a)) : null;
+        if (side?.ny === 1 && ok(a) && far(this.benches, l.x + d, nav.worldY(a), L.clear)) add(a, l.x + d, nav.worldY(a), side);
+      }
+    }
+    for (const a of nav.walkable) {
+      const x = nav.worldX(a);
+      const y = nav.worldY(a);
+      const side = wallBy(map, x, y);
+      if (!side || map.tileAt(side.nx ? (side.nx > 0 ? nav.ax(a) - 1 : nav.ax(a) + 2) : nav.ax(a), side.ny ? nav.ay(a) - 1 : nav.ay(a)) !== T.WALL) continue;
+      if (!ok(a) || !free(x, y) || !far(this.benches, x, y, L.clear) || !far(this.boards, x, y, L.clear) || !far(this.barrels, x, y, L.clear)) continue;
+      add(a, x, y, side);
+    }
+  }
+
+  /** Свободное место у стены рядом с c (занимает его); нет — null. */
+  claimLean(c: Character): LeanSpot | null {
+    const S = STREET.lounge.seek;
+    const { nav, rng } = this.ctx;
+    const level = nav.levelAt(c.x, c.y);
+    near.length = 0;
+    for (const s of this.leans) {
+      const d = Math.abs(s.x - c.x) + Math.abs(s.y - c.y);
+      if (d < S[0] || d > S[1] || (s.taken && s.taken !== c && s.taken.alive) || nav.level[s.anchor] !== level || !nav.isWalkable(nav.ax(s.anchor), nav.ay(s.anchor))) continue;
+      near.push(s);
+    }
+    if (!near.length) return null;
+    const s = rng.pick(near);
+    s.taken = c;
+    return s;
   }
 
   /** Бочки — во дворах-колодцах и на широких местах жилых кварталов, не ближе minSpacing друг к другу. */
@@ -169,6 +262,7 @@ export class StreetLifeSystem {
       { nx: 1, ny: 0, wall: (ax: number, ay: number) => solid(ax - 1, ay) && solid(ax - 1, ay + 1) },
       { nx: -1, ny: 0, wall: (ax: number, ay: number) => solid(ax + 2, ay) && solid(ax + 2, ay + 1) },
     ];
+    const post = map.poisOf('entry_check')[0];
     interface Spot { ax: number; ay: number; x: number; y: number; nx: number; ny: number }
     const spots: Spot[] = [];
     const key = new Map<number, Spot>();
@@ -181,6 +275,8 @@ export class StreetLifeSystem {
       const x = nav.worldX(a);
       const y = nav.worldY(a);
       if (gates.some((g) => Math.hypot(g.x - x, g.y - y) < A.avoidGate)) continue;
+      // Блок-пост въездного КПП: ни скамеек, ни досок за мешками.
+      if (post && ax >= post.x - 2 && ay >= post.y && ax < post.x + post.w! + 2 && ay < post.y + post.h! + 2) continue;
       const sp = { ax, ay, x, y, nx: side.nx, ny: side.ny };
       spots.push(sp);
       key.set((ay * map.width + ax) * 4 + sides.indexOf(side), sp);
@@ -188,8 +284,19 @@ export class StreetLifeSystem {
     // Вдоль проспекта: сперва по одной оси, потом по другой.
     spots.sort((p, q) => p.ay - q.ay || p.ax - q.ax);
     const far = (list: readonly Vec2[], x: number, y: number, d: number) => list.every((o) => Math.hypot(o.x - x, o.y - y) >= d);
+    // Фонарь — только у стены дома (не у ларька и не у клумбы: столб встал бы перед окошком).
+    const house = (x: number, y: number) => {
+      const t = map.tileAt(x, y);
+      return t === T.WALL || t === T.METAL;
+    };
+    const backed = (sp: Spot) =>
+      sp.ny > 0 ? house(sp.ax, sp.ay - 1) && house(sp.ax + 1, sp.ay - 1)
+      : sp.ny < 0 ? house(sp.ax, sp.ay + 2) && house(sp.ax + 1, sp.ay + 2)
+      : sp.nx > 0 ? house(sp.ax - 1, sp.ay) && house(sp.ax - 1, sp.ay + 1)
+      : house(sp.ax + 2, sp.ay) && house(sp.ax + 2, sp.ay + 1);
     for (const sp of spots) {
       if (this.lamps.length >= A.lampMax) break;
+      if (!backed(sp)) continue;
       // Столб — у самой стены, на середине якоря.
       const x = sp.x - sp.nx * (ts - 4);
       const y = sp.y - sp.ny * (ts - 4);
@@ -232,8 +339,8 @@ export class StreetLifeSystem {
     const { map, nav } = this.ctx;
     const ts = map.tileSize;
     for (const p of map.poisOf('dorm_table')) {
-      const x = (p.x + 0.5) * ts;
-      const y = (p.y + 0.5) * ts;
+      const x = (p.x + (p.w ?? 1) / 2) * ts;
+      const y = (p.y + (p.h ?? 1) / 2) * ts;
       const seats: Vec2[] = [];
       for (let k = 0; k < C.seats; k++) {
         const ang = (k / C.seats) * Math.PI * 2;

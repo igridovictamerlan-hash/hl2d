@@ -1,6 +1,5 @@
-import { plainclothesOf } from '../config/clothes';
 import type { PawnDir, PawnLook } from '../entities/PawnRenderer';
-import { lookSeed } from '../entities/PawnRenderer';
+import { defaultKit, lookSeed } from '../entities/PawnRenderer';
 import { drawPawnFigure } from './pawnFigure';
 import { colorsOf, cpUnit, rebelUnitOf, type FactionId } from '../config/factions';
 import { PROFESSIONS, type ProfessionId } from '../config/professions';
@@ -9,8 +8,9 @@ import { KITS, WEAPONS, type WeaponId } from '../config/items';
 /** Внешность «образца» стороны для меню: фракция, ранг и профессия, лицо — по зерну. */
 export function previewLook(faction: FactionId, rank: number, profession: ProfessionId | null, seed: number): PawnLook {
   const r = faction === 'rebel' ? rebelUnitOf(profession)?.rank ?? 0 : rank;
-  const op = faction === 'cp' && cpUnit(r).plainclothes ? plainclothesOf(seed) : null;
-  return { faction, rank: r, color: colorsOf(faction, r).color, seed: lookSeed(seed), profession, clothes: op?.clothes, clothesKey: op?.key };
+  // Следователь — в своих вещах (руки без перчаток формы).
+  const kit = faction === 'cp' && cpUnit(r).plainclothes ? defaultKit(faction, r, profession, lookSeed(seed)) : undefined;
+  return { faction, rank: r, color: colorsOf(faction, r).color, seed: lookSeed(seed), profession, kit };
 }
 
 /** Классы оружия по «весу»: на образце — самый тяжёлый ствол набора. */
@@ -56,5 +56,5 @@ export function drawPortrait(canvas: HTMLCanvasElement, look: PawnLook | null, w
   ctx.beginPath();
   ctx.ellipse(w / 2, h * ground, scale * 5.5, scale * 1.4, 0, 0, Math.PI * 2);
   ctx.fill();
-  drawPawnFigure(ctx, look, weapon, w / 2, h * ground, scale, dir);
+  drawPawnFigure(ctx, look, weapon, w / 2, h * ground, scale, dir, false, h * ground - 2);
 }

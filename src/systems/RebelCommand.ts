@@ -9,6 +9,7 @@ import type { ProfessionId } from '../config/professions';
 import { CHARACTER } from '../config/entities';
 import { armySpec, equipKit } from './Population';
 import { WAR } from '../config/war';
+import { FIRETEAMS } from '../config/fireteams';
 import type { Front } from './WarSystem';
 import type { LinePos } from './FrontLine';
 
@@ -19,6 +20,8 @@ export interface Offensive {
   committed: Set<Character>;
   /** Повстанцы уже рвались в город (прорыв КПП) — наступление кончится, когда выход в город закроют. */
   pushed: boolean;
+  /** С какого времени у КПП бойцов наступления меньше WAR.capture.minAttackers (-1 — хватает). */
+  thinSince: number;
 }
 
 /** Идущий клич главы: кто кричал, до какого времени, на каком фронте. */
@@ -206,7 +209,7 @@ export class RebelCommand {
     const list = (this.lineDeaths[b.front] ??= []);
     list.push(this.time);
     while (list.length && this.time - list[0] > X.window) list.shift();
-    if (list.length >= X.count && !this.linePaused(this.ctx.war.fronts[b.front])) {
+    if (this.offensive?.front !== b.front && list.length >= X.count && !this.linePaused(this.ctx.war.fronts[b.front])) {
       this.linePause[b.front] = this.time + X.pause;
       list.length = 0;
       this.stats.linePauses++;
@@ -243,6 +246,7 @@ export class RebelCommand {
       const holders = this.lineOf(f);
       const bunker = this.bunkerOf(f);
       // Потери велики — линия на паузе: бойцы (и из блиндажа) отходят в лагерь, замену не шлют.
+      const attack = this.offensive?.front === f.index;
       if (active && this.linePaused(f)) {
         for (const h of [...holders, ...bunker]) (h.brain as RebelBrain).withdraw();
         continue;
@@ -309,7 +313,8 @@ export class RebelCommand {
       if (war.cityPush) continue;
       // Не хватает — смена: сперва отдохнувшие из резерва блиндажа (рядом, патроны на месте), потом свежие из лагеря —
       // солдаты и ветераны, здоровые и с полными подсумками.
-      let need = Math.min(L.holders, positions.length) - fresh;
+      // Наступление на этот КПП: огневой бой ведёт основная сила — на позиции и те, кто на сборе (WAR.battle.line).
+      let need = Math.min(attack ? WAR.battle.line : L.holders, positions.length) - fresh;
       const camp = this.army
         .filter((c) => {
           const b = c.brain;
@@ -325,7 +330,10 @@ export class RebelCommand {
               })
               .sort((a, b) => b.health - a.health || a.id - b.id)
           : [];
-        for (const c of [...reserve, ...camp]) {
+        const muster = attack
+          ? f.squad.filter((c) => c.fit && c !== this.leader && c.moraleState === 0 && c.brain instanceof RebelBrain && c.brain.mode === 'gather' && !c.brain.isHydra && c.health >= c.maxHealth * COMMAND.readyHealth * 0.8)
+          : [];
+        for (const c of [...reserve, ...muster, ...camp]) {
           if (need <= 0) break;
           const p = free();
           if (!p) break;
@@ -353,11 +361,13 @@ export class RebelCommand {
     return c.alive && !c.isPlayer && b instanceof RebelBrain && b.mode === 'camp' && c.health >= c.maxHealth * COMMAND.readyHealth;
   }
 
-  /** Выбыл из наступления: убит, лежит, задержан или ушёл в лагерь. */
+  /**
+   * Выбыл из наступления насовсем: убит, задержан, сдался. Лежащий — ещё нет: поднимут. Раненый, ушедший лечиться в лагерь, —
+   * тоже не потеря наступления (его сменяют готовые из лагеря; некому драться у КПП — правило thin): иначе раненые, державшиеся
+   * до конца капта, разом уходили после взятой точки, и наступление сворачивалось сразу после успеха.
+   */
   private out(c: Character): boolean {
-    if (!c.alive || c.downed || c.law.phase !== 'none') return true;
-    const b = c.brain;
-    return !(b instanceof RebelBrain) || b.mode === 'retreat' || b.mode === 'camp';
+    return !c.alive || c.law.phase !== 'none' || !(c.brain instanceof RebelBrain);
   }
 
   /** Подходящий час для наступления: ночь и рассвет (WAR.offensive.hours). */
@@ -373,7 +383,7 @@ export class RebelCommand {
     this.started = true;
     if (front !== null) this.target = front;
     else this.pickTarget();
-    this.offensive = { since: this.time, front: this.target, committed: new Set(), pushed: false };
+    this.offensive = { since: this.time, front: this.target, committed: new Set(), pushed: false, thinSince: -1 };
     this.stats.offensives++;
     const f = this.ctx.war.fronts[this.target];
     if (!f) return;
@@ -397,7 +407,7 @@ export class RebelCommand {
     for (const c of this.army) {
       const b = c.brain;
       if (!(b instanceof RebelBrain) || c.isPlayer) continue;
-      if (b.mode === 'gather' || b.mode === 'raid' || b.mode === 'capture' || b.mode === 'assault') b.withdraw();
+      b.pullBack();
     }
     const f = this.ctx.war.fronts[o.front];
     this.ctx.insurgency.radio(`${this.leader?.name ?? 'Штаб'}: отходим в лагерь — ${reason}.`);
@@ -432,14 +442,41 @@ export class RebelCommand {
       this.endOffensive('прорыв в город отбит', true);
       return;
     }
-    const committed = [...o.committed];
-    const lost = committed.filter((c) => this.out(c)).length;
-    if (committed.length >= COMMAND.diversion + 2 && lost >= committed.length * O.breakLoss) {
-      this.endOffensive(`потеряли ${lost} из ${committed.length}`, true);
+    const capturing = war.fronts.some((f) => f.capture);
+    // Волнами, а не до первой крови: павших сменяют подходящие из лагеря, сломленные отходят на сбор и возвращаются.
+    // Захлебнулось — у КПП бойцов наступления меньше, чем нужно на капт, дольше thin с (и подмоги из лагеря нет).
+    let fighters = 0;
+    for (const c of o.committed) if (this.fighting(c)) fighters++;
+    if (capturing || fighters >= WAR.capture.minAttackers) o.thinSince = -1;
+    else if (o.thinSince < 0) o.thinSince = this.time;
+    const lost = [...o.committed].filter((c) => this.out(c)).length;
+    const thin = o.thinSince >= 0 && this.time - o.thinSince >= O.thin && this.time - o.since >= O.thin;
+    // Или настоящие потери — убиты, задержаны — достигли доли breakLoss ушедших (лежащих могут поднять, сломленные отходят
+    // на сбор и вернутся, раненых в лагере сменяют свежие — не в счёт).
+    if (thin || (o.committed.size >= COMMAND.diversion + 2 && lost >= o.committed.size * O.breakLoss)) {
+      this.endOffensive(`потеряли ${lost} из ${o.committed.size}`, true);
       return;
     }
-    const capturing = war.fronts.some((f) => f.capture);
-    if (!leader?.isPlayer && this.time - o.since >= O.maxTime && !capturing) this.endOffensive('штурм выдохся', false);
+  }
+
+  /** Можно ли идти на приступ: наступление, клич главы, игрок-глава ведёт сам или армии приказано иначе (тесты); между наступлениями — нет. */
+  get mayAssault(): boolean {
+    return !!this.offensive || this.paused || !!this.rally || !!this.leader?.isPlayer;
+  }
+
+  /** Разведчик между наступлениями: перестреливается с постами, но боя за двор сам (без клича главы) не начинает. */
+  scouting(c: Character): boolean {
+    return !this.offensive && !this.rally && this.scouts.has(c);
+  }
+
+  /**
+   * Боец наступления ещё в деле у КПП (идёт на сбор, на сборе, в капте, на подходе, держит взятый пост); не лежит, не сломлен,
+   * не отходит.
+   */
+  private fighting(c: Character): boolean {
+    if (!c.fit || c.law.phase !== 'none' || c.moraleState === 2) return false;
+    const b = c.brain;
+    return b instanceof RebelBrain && (b.mode === 'gather' || b.mode === 'raid' || b.mode === 'capture' || b.mode === 'assault' || b.mode === 'hold');
   }
 
   /**
@@ -586,6 +623,11 @@ export class RebelCommand {
         this.ctx.economy.feed(c, ECONOMY.meals.camp, dt);
         if (!b.restocked) {
           this.ctx.economy.refillAmmo(c, COMMAND.campMags);
+          const S = FIRETEAMS.army.smoke;
+          if (this.ctx.fireteams?.enabled && this.ctx.rng.chance(S.share)) {
+            const n = S.each - c.inventory.count('smoke_grenade');
+            if (n > 0) c.inventory.add('smoke_grenade', n);
+          }
           b.restocked = true;
         }
       }
@@ -612,7 +654,7 @@ export class RebelCommand {
     // NPC-глава в капте кричит клич, как только готов.
     if (leader && !leader.isPlayer && leader.brain instanceof RebelBrain && leader.brain.mode === 'capture' && this.time >= this.rallyReady) {
       const f = war.frontAt(leader.x, leader.y);
-      if (f?.capture) this.shout(leader);
+      if (f?.capture?.press) this.shout(leader);
     }
   }
 }

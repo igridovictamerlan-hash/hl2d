@@ -1,10 +1,12 @@
 /** Описание системы — docs/city-reacts.md. */
+import { about } from '../core/journal';
 import type { AiContext } from '../ai/AiContext';
 import type { Character } from '../entities/Character';
 import type { Stimulus } from './Senses';
 import type { Case } from './Suspects';
 import type { Rng } from '../core/rng';
 import { ESCALATION } from '../config/escalation';
+import { CODE7 } from '../config/codeSeven';
 import { FACTIONS } from '../config/factions';
 import { whereOf } from '../world/places';
 import { fmt } from './Radio';
@@ -42,6 +44,8 @@ export class Escalation {
   private readonly heat: Float32Array;
   private readonly heatAt: Float32Array;
   readonly tier: Uint8Array;
+  /** Когда в квартале последний раз убили сотрудника ВС (для объявлений). */
+  private readonly officers = new Map<number, number>();
   private readonly curfewSince: Float32Array;
   private readonly patrolAt: Float32Array;
   /** Когда квартал стал страшным для дома (переезд). */
@@ -73,7 +77,7 @@ export class Escalation {
   private readonly avoidCache = new WeakMap<ReadonlySet<number>, { v: number; set: ReadonlySet<number> }>();
   /** Код жёлтый держится, пока по городу серия. */
   serial = false;
-  readonly stats = { notes: 0, tierUps: 0, patrols: 0, moves: 0, serial: 0, curfews: 0, warns: 0, posts: 0 };
+  readonly stats = { notes: 0, tierUps: 0, patrols: 0, moves: 0, serial: 0, curfews: 0, warns: 0, posts: 0, officer: 0 };
 
   constructor(private readonly ctx: AiContext) {
     const n = Math.max(1, ctx.map.zones.length);
@@ -165,6 +169,20 @@ export class Escalation {
     this.timer = 0;
   }
 
+  /**
+   * Код 7 (systems/CodeSeven): убит сотрудник ВС — внимание квартала сразу на высшую ступень (CODE7.heat): комендантский
+   * час (в жилых и заводских кварталах), посты на выходах и проверки всех; спадает, как всякое внимание.
+   */
+  officerDown(x: number, y: number, heat: number = CODE7.heat): void {
+    if (!this.enabled) return;
+    const z = this.zoneAt(x, y);
+    if (z < 0) return;
+    this.addHeat(z, heat);
+    this.officers.set(z, this.now);
+    this.stats.officer++;
+    this.timer = 0;
+  }
+
   // ───────────────────────────── ступени ─────────────────────────────
 
   update(dt: number): void {
@@ -211,8 +229,9 @@ export class Escalation {
     }
     this.curfews = curfewN;
     this.updatePosts(now);
-    // Серия — код жёлтый (держит WarSystem.holdYellow, пока серия идёт).
-    if ((this.serial || curfewN > 0) && this.ctx.war.code === 'green') {
+    // Серия — код жёлтый (держит WarSystem.holdYellow, пока серия идёт). Комендантский час в квартале (убит ВС) код города
+    // не меняет: он — дело квартала (без секторов улиц — меняет, как раньше).
+    if ((this.serial || (curfewN > 0 && !this.ctx.sectors?.enabled)) && this.ctx.war.code === 'green') {
       this.stats.serial++;
       const k = this.kills[this.kills.length - 1];
       const z = k ? k.zone : 0;
@@ -225,13 +244,21 @@ export class Escalation {
     }
   }
 
+  /** За что ступень: серия по городу, убитый сотрудник ВС, убийства в квартале. */
+  private reason(z: number, t: Tier): string {
+    const W = ESCALATION.why;
+    if (t >= 3 && this.serial) return W.serial;
+    if (this.now - (this.officers.get(z) ?? -Infinity) < ESCALATION.heat.halfLife) return W.officer;
+    return t >= 2 ? W.kills : W.assault;
+  }
+
   private setTier(z: number, t: Tier): void {
     const prev = this.tier[z] as Tier;
     this.tier[z] = t;
     const zone = this.ctx.map.zones[z];
     if (!zone) return;
     const L = ESCALATION.lines;
-    const vars = { zone: zone.name, where: whereOf(zone), what: t >= 3 ? 'серия убийств' : t === 2 ? 'убийства в квартале' : 'нападение', grace: ESCALATION.curfewGrace };
+    const vars = { zone: zone.name, where: whereOf(zone), what: this.reason(z, t), grace: ESCALATION.curfewGrace };
     if (t > prev) {
       this.stats.tierUps++;
       if (t === 3) {
@@ -240,7 +267,7 @@ export class Escalation {
       }
       const text = fmt(L.up[t - 1], vars);
       this.ctx.radio?.announce(text, 3);
-      this.ctx.talk?.event(t === 3 ? 'serial' : 'district', this.zonePoint(z)?.x ?? 0, this.zonePoint(z)?.y ?? 0, { what: vars.what, big: t >= 2, radius: 900 });
+      this.ctx.talk?.event(t === 3 && vars.what === ESCALATION.why.serial ? 'serial' : 'district', this.zonePoint(z)?.x ?? 0, this.zonePoint(z)?.y ?? 0, { what: vars.what, big: t >= 2, radius: 900 });
       if (this.ctx.player && this.zoneAt(this.ctx.player.x, this.ctx.player.y) === z) {
         this.ctx.bus.emit('announce', { text: `${zone.name}: ${ESCALATION.labels[t]}` });
       }
@@ -386,7 +413,8 @@ export class Escalation {
       const list = this.exitsOf(w.z);
       for (let i = 0; i < Math.min(w.n, list.length) && total < P.max; i++) {
         const p = list[i];
-        if (p.holder) continue;
+        // Район закрыл штаб — выходы держат его посты.
+        if (p.holder || this.ctx.hq.holds(p.pos.x, p.pos.y)) continue;
         pool ??= this.postPool();
         let best = -1;
         let bestD: number = P.seek;
@@ -427,7 +455,7 @@ export class Escalation {
       housing.settle([c], nd);
       this.stats.moves++;
       const zone = ctx.map.zones[z];
-      ctx.law.log(fmt(this.rng.pick(ESCALATION.lines.move), { who: c.name, where: whereOf(zone ?? null) }), 'world');
+      ctx.law.log(fmt(this.rng.pick(ESCALATION.lines.move), { who: c.name, where: whereOf(zone ?? null) }), 'world', about(c));
       return;
     }
   }

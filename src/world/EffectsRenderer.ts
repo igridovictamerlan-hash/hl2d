@@ -1,8 +1,7 @@
-import type { Vec2 } from '../core/math';
-import type { CrimeScene } from '../systems/CrimeScenes';
 import type { Cell } from '../systems/LawSystem';
 import type { View } from '../core/Camera';
-import type { CombatSystem } from '../systems/CombatSystem';
+import type { Bullet, CombatSystem } from '../systems/CombatSystem';
+import { drawGlow, glowSprite } from './glow';
 import type { LaborSystem } from '../systems/LaborSystem';
 import type { Scanner } from '../systems/ScannerSystem';
 import { CP_UNITS } from '../config/cpUnits';
@@ -11,23 +10,57 @@ import type { EconomySystem } from '../systems/EconomySystem';
 import type { Character } from '../entities/Character';
 import type { WarSystem } from '../systems/WarSystem';
 import type { GameMap } from './GameMap';
-import { colorsOf } from '../config/factions';
 import { lookSeed } from '../entities/PawnRenderer';
-import { drawPawnSprite } from '../entities/PawnCache';
+import { corpseFall, dollSpot, drawDoll } from '../entities/dolls';
+import { corpseLook } from '../entities/corpseLook';
 import type { Barrel, Bench, Lamp, NoticeBoard } from '../systems/StreetLife';
-import type { Poi } from './GameMap';
 import { PAWN } from '../config/pawns';
 import { RENDER } from '../config/render';
-import { GRENADE, MINE } from '../config/combat';
+import { drawShell } from './shell';
+import { ejectDelay } from '../entities/gunModel';
+import { DASH } from '../config/dash';
+import { COMBAT, GRENADE, MINE } from '../config/combat';
+import { RAGDOLL } from '../config/ragdoll';
 import { FACTIONS } from '../config/factions';
 import { lineOfSight } from './visibility';
 import { smokeCycle } from '../entities/poses';
 import type { Memorial } from '../systems/Memorials';
 import { MEMORIALS } from '../config/memorials';
 import { hash2 } from '../core/rng';
+import { blit, heapSprite } from './streetSprites';
+import { StampCache } from '../core/stamps';
 
 /** Буфер цикла перекура (без выделения памяти на кадр). */
 const smokeState = { raise: 0, exhale: -1 };
+
+/** След пули в воздухе: от (x0, y0) до головы (x1, y1); t — когда пуля была там в последний раз (дальше тает live с). */
+interface Trail {
+  x0: number;
+  y0: number;
+  x1: number;
+  y1: number;
+  t: number;
+  live: number;
+  width: number;
+  alpha: number;
+  style: string;
+  /** Светится (сложением) — энергия, рикошет; снайперская полоса — обычным наложением. */
+  glow: boolean;
+}
+
+/** Цвет пули (r,g,b): ИВЛ — голубой, болт — оранжевый, отскочившая — раскалённая, снайперская — белёсая, по стороне. */
+function tracerRgb(b: Bullet): string {
+  const TR = RENDER.tracers;
+  if (b.kind === 'pulse') return TR.pulse;
+  if (b.kind === 'crossbow') return TR.bolt;
+  if (b.bounce > 0) return TR.ricochet;
+  if (b.kind === 'sniper') return TR.sniper;
+  return b.combine ? TR.combine : TR.rebel;
+}
+/** Строки цвета пуль — один раз, не на кадр. */
+const TRACER_STYLE = new Map<string, string>(
+  [RENDER.tracers.pulse, RENDER.tracers.bolt, RENDER.tracers.ricochet, RENDER.tracers.sniper, RENDER.tracers.combine, RENDER.tracers.rebel].map((c) => [c, `rgb(${c})`]),
+);
 
 /**
  * Эффекты мира: тела погибших, поломки (щитки), места в очереди за рационом, трассеры и
@@ -125,30 +158,24 @@ export class EffectsRenderer {
         ctx.fillRect(x - 8 * s, y - 9 * s, 16 * s * Math.min(1, r.progress / 5), 2 * s);
       }
     }
-    // Следы: копоть, кровь, выбоины, гильзы (исчезают к концу жизни). Прозрачность — globalAlpha,
+    // Следы: копоть, выбоины, гильзы (исчезают к концу жизни); кровь — Gore. Прозрачность — globalAlpha,
     // гильза — повёрнутый прямоугольник через setTransform: без save/restore и новых строк цвета.
     for (const d of combat.decals) {
+      if (d.kind === 'blood' || d.kind === 'splat') continue;
       const x = (d.x - v.left) * s;
       const y = (d.y - v.top) * s;
       if (!onScreen(x, y, 40)) continue;
       const a = Math.min(1, (d.until - now) / 8);
       if (a <= 0) continue;
       if (d.kind === 'casing') {
+        // Гильза ещё летит (частица Particles) — на земле её пока нет.
+        if (combat.now < d.until - COMBAT.decals.casingTime + RENDER.particles.casing.flight + (d.gun ? ejectDelay(d.gun) : 0)) continue;
         ctx.globalAlpha = a;
-        ctx.fillStyle = E.casing;
         const c = Math.cos(d.ang);
         const n = Math.sin(d.ang);
         ctx.setTransform(c, n, -n, c, x, y);
-        ctx.fillRect(-1.5 * s, -0.7 * s, 3 * s, 1.4 * s);
+        drawShell(ctx, d.gun, s);
         ctx.setTransform(1, 0, 0, 1, 0, 0);
-      } else if (d.kind === 'blood') {
-        ctx.globalAlpha = 0.55 * a;
-        ctx.fillStyle = E.bloodDecalColor;
-        ctx.beginPath();
-        ctx.ellipse(x, y, 5 * d.size * s, 3 * d.size * s, d.ang, 0, Math.PI * 2);
-        ctx.moveTo(x + Math.cos(d.ang) * 6 * s + 1.4 * s, y + Math.sin(d.ang) * 6 * s);
-        ctx.arc(x + Math.cos(d.ang) * 6 * s, y + Math.sin(d.ang) * 6 * s, 1.4 * s, 0, Math.PI * 2);
-        ctx.fill();
       } else if (d.kind === 'scorch') {
         const r = GRENADE.radius * 0.38 * s;
         const g = ctx.createRadialGradient(x, y, 0, x, y, r);
@@ -164,41 +191,28 @@ export class EffectsRenderer {
       }
     }
     ctx.globalAlpha = 1;
-    // Тела.
-    const FALL = PAWN.anim.fall;
+    // Тела: каждое лежит так, как упало (entities/dolls.ts); лужи под ними — Gore.
     for (const c of combat.corpses) {
       const x = (c.x - v.left) * s;
       const y = (c.y - v.top) * s;
       if (x < -30 || y < -30 || x > v.width + 30 || y > v.height + 30) continue;
-      const col = colorsOf(c.faction, c.rank);
-      // Падение: в первые FALL.time с корпус заваливается от ступней, скользит по удару и чуть отскакивает.
-      const f = c.fell ? Math.max(0, Math.min(1, (combat.now - c.fell.at) / FALL.time)) : 1;
-      const e = 1 - (1 - f) * (1 - f) * (1 - f);
-      ctx.fillStyle = E.blood;
-      ctx.beginPath();
-      ctx.ellipse(x + 3 * s, y + 4 * s, 16 * s * e, 9 * s * e, 0.4, 0, Math.PI * 2);
-      ctx.fill();
-      // Тело — пешка лежит на боку (повёрнута), чуть блеклая.
-      const seed = lookSeed(c.name);
+      const fall = corpseFall(c);
       // Накрытое тело — только простыня.
       if (c.covered) {
-        this.drawSheet(ctx, x, y, s, seed);
+        const at = dollSpot(fall, c.x, c.y, combat.now, map ?? null);
+        this.drawSheet(ctx, x + at.x * s, y + at.y * s, s, lookSeed(c.name));
         continue;
       }
-      const slide = c.fell && f < 1 ? FALL.slide * e * s : 0;
-      const ox = c.fell ? Math.cos(c.fell.ang) * slide : 0;
-      const oy = c.fell ? Math.sin(c.fell.ang) * slide * 0.6 : 0;
-      const pivot = (1 - e) * FALL.pivot * s;
-      ctx.save();
-      ctx.translate(x + ox, y + oy + pivot);
-      ctx.rotate((seed % 2 ? Math.PI / 2 : -Math.PI / 2) * (e + FALL.bounce * Math.sin(f * Math.PI)));
+      // Ствол лежит рядом, пока его не забрали.
+      const gun = fall.weapon && c.loot.some((q) => q.id === fall.weapon) ? fall.weapon : null;
       ctx.globalAlpha = PAWN.corpseAlpha;
-      drawPawnSprite(ctx, { faction: c.faction, rank: c.rank, color: col.color, seed, profession: c.profession, clothes: c.dressed?.clothes, kit: c.dressed?.kit ?? undefined, clothesKey: c.dressed?.clothesKey }, 0, -2 * s * e - pivot, s * PAWN.scale, 'S');
-      ctx.restore();
+      drawDoll(ctx, fall, corpseLook(c), x, y, s, c.x, c.y, combat.now, map ?? null, false, gun);
       ctx.globalAlpha = 1;
-      if (c.loot.length) {
+      // Метка вещей — когда тело легло.
+      if (c.loot.length && combat.now - fall.at > RAGDOLL.settled) {
+        const at = dollSpot(fall, c.x, c.y, combat.now, map ?? null);
         ctx.fillStyle = E.loot;
-        ctx.fillRect(x + 8 * s, y - 10 * s, 3 * s, 3 * s);
+        ctx.fillRect(x + (at.x + at.side * 8) * s, y + (at.y - 10) * s, 3 * s, 3 * s);
       }
     }
   }
@@ -207,48 +221,12 @@ export class EffectsRenderer {
    * Работы профессий на земле: кучи мусора, конвейер завода с коробками на складе, коробки у
    * будки раздачи (склад будки) с числом рационов.
    */
-  /** Деревья в садах особняков (POI tree). Обстановка комнат — world/FurnitureRenderer. */
-  drawFurniture(ctx: CanvasRenderingContext2D, v: View, pois: readonly Poi[], ts: number): void {
-    const s = v.scale;
-    const F = RENDER.effects.furniture;
-    for (let k = 0; k < pois.length; k++) {
-      const p = pois[k];
-      const x = (p.x * ts - v.left) * s;
-      const y = (p.y * ts - v.top) * s;
-      const w = (p.w ?? 1) * ts * s;
-      const h = (p.h ?? 1) * ts * s;
-      if (x > v.width + 40 || y > v.height + 40 || x + w < -40 || y + h < -40) continue;
-      switch (p.type) {
-        case 'tree': {
-          // Дерево в саду: тень, крона из трёх кругов, блик.
-          const cx = x + 8 * s;
-          const cy = y + 8 * s;
-          ctx.fillStyle = F.treeShade;
-          ctx.beginPath();
-          ctx.arc(cx + 3 * s, cy + 4 * s, 13 * s, 0, Math.PI * 2);
-          ctx.fill();
-          ctx.fillStyle = F.tree[0];
-          ctx.beginPath();
-          ctx.arc(cx, cy, 12 * s, 0, Math.PI * 2);
-          ctx.fill();
-          ctx.fillStyle = F.tree[1];
-          ctx.beginPath();
-          ctx.arc(cx - 4 * s, cy - 3 * s, 7 * s, 0, Math.PI * 2);
-          ctx.moveTo(cx + 11 * s, cy + 2 * s);
-          ctx.arc(cx + 5 * s, cy + 2 * s, 6 * s, 0, Math.PI * 2);
-          ctx.fill();
-          break;
-        }
-      }
-    }
-  }
-
   /** Пятно света фонаря — спрайт (градиент рисуется один раз, дальше drawImage). */
   private lampGlow: HTMLCanvasElement | null = null;
 
   /**
-   * Скамейки и фонари главного проспекта (под персонажами). lit — насколько горят фонари (время
-   * суток, world/Lighting): днём плафон погашен и пятна под ним нет.
+   * Скамейки, доски объявлений и пятна света фонарей главного проспекта (под персонажами); сами столбы — после крыш
+   * (world/StreetProps). lit — насколько горят фонари (время суток, world/Lighting): днём пятна нет.
    */
   drawAvenue(ctx: CanvasRenderingContext2D, v: View, lamps: readonly Lamp[], benches: readonly Bench[], boards: readonly NoticeBoard[] = [], lit = 1): void {
     const s = v.scale;
@@ -315,7 +293,7 @@ export class EffectsRenderer {
       const x = (l.x - v.left) * s;
       const y = (l.y - v.top) * s;
       if (x < -pad || y < -pad || x > v.width + pad || y > v.height + pad) continue;
-      // Плафон на кронштейне над улицей, свет — пятном под ним.
+      // Свет — пятном на мостовой чуть в сторону улицы (как в карте света), под столбом — тень цоколя.
       const hx = x + l.nx * 12 * s;
       const hy = y + l.ny * 12 * s;
       if (lit > 0.02) {
@@ -323,23 +301,9 @@ export class EffectsRenderer {
         ctx.drawImage(this.lampGlow, hx - gr, hy - gr, gr * 2, gr * 2);
         ctx.globalAlpha = 1;
       }
-      ctx.strokeStyle = L.arm;
-      ctx.lineWidth = Math.max(1, 2 * s);
+      ctx.fillStyle = L.foot;
       ctx.beginPath();
-      ctx.moveTo(x, y);
-      ctx.lineTo(hx, hy);
-      ctx.stroke();
-      ctx.fillStyle = L.post;
-      ctx.beginPath();
-      ctx.arc(x, y, 3.2 * s, 0, Math.PI * 2);
-      ctx.fill();
-      ctx.fillStyle = L.rim;
-      ctx.beginPath();
-      ctx.arc(hx, hy, 4.2 * s, 0, Math.PI * 2);
-      ctx.fill();
-      ctx.fillStyle = L.head;
-      ctx.beginPath();
-      ctx.arc(hx, hy, 3 * s, 0, Math.PI * 2);
+      ctx.ellipse(x + 0.5 * s, y + 0.5 * s, 5 * s, 2 * s, 0, 0, Math.PI * 2);
       ctx.fill();
     }
   }
@@ -459,185 +423,6 @@ export class EffectsRenderer {
     ctx.fillRect(x + (r - 4) * s, y + h * 0.12, 1.4 * s, 0.5 * s);
   }
 
-  /**
-   * Места преступления: в переулке — жёлтая лента в чёрную полоску, провисает между двумя
-   * дорожными конусами у стен (тень ленты на земле); на широких улицах — ряд козел (drawBarriers).
-   */
-  drawScenes(ctx: CanvasRenderingContext2D, v: View, scenes: readonly CrimeScene[]): void {
-    const s = v.scale;
-    const C = RENDER.effects.scene;
-    for (let k = 0; k < scenes.length; k++) {
-      const sc = scenes[k];
-      if (sc.closed) continue;
-      const cx = (sc.x - v.left) * s;
-      const cy = (sc.y - v.top) * s;
-      const R = (sc.r + 24) * s;
-      if (cx < -R || cy < -R || cx > v.width + R || cy > v.height + R) continue;
-      for (const line of sc.lines) {
-        const pts = line.pts;
-        if (pts.length < 2) continue;
-        if (line.barrier) {
-          this.drawBarriers(ctx, v, pts);
-          continue;
-        }
-        const a = pts[0];
-        const b = pts[pts.length - 1];
-        const len = Math.hypot(b.x - a.x, b.y - a.y) || 1;
-        // Конусы чуть отступают от стен внутрь прохода.
-        const ux = (b.x - a.x) / len;
-        const uy = (b.y - a.y) / len;
-        const ax = (a.x + ux * C.coneInset - v.left) * s;
-        const ay = (a.y + uy * C.coneInset - v.top) * s;
-        const bx = (b.x - ux * C.coneInset - v.left) * s;
-        const by = (b.y - uy * C.coneInset - v.top) * s;
-        const top = C.coneTape * s;
-        const sag = Math.min(len * C.sag, C.sagMax) * s;
-        const mx = (ax + bx) / 2;
-        const my = (ay + by) / 2;
-        // Тень ленты на земле.
-        ctx.beginPath();
-        ctx.moveTo(ax, ay);
-        ctx.quadraticCurveTo(mx, my + sag * 0.6 + 2 * s, bx, by);
-        ctx.lineWidth = C.width * s;
-        ctx.strokeStyle = C.tapeShadow;
-        ctx.stroke();
-        // Конус у одного конца — до ленты, у другого — тоже (лента поверх верхушек).
-        this.drawCone(ctx, ax, ay, s);
-        this.drawCone(ctx, bx, by, s);
-        ctx.beginPath();
-        ctx.moveTo(ax, ay - top);
-        ctx.quadraticCurveTo(mx, my - top + sag * 2, bx, by - top);
-        ctx.lineWidth = (C.width + 0.8) * s;
-        ctx.strokeStyle = C.outline;
-        ctx.stroke();
-        ctx.lineWidth = C.width * s;
-        ctx.strokeStyle = C.tape;
-        ctx.stroke();
-        ctx.setLineDash([C.dash * s, C.dash * s]);
-        ctx.strokeStyle = C.stripe;
-        ctx.stroke();
-        ctx.setLineDash([]);
-      }
-    }
-  }
-
-  /** Дорожный конус в изометрии: тень, квадратное основание, конус со светлой и тёмной стороной, белые полосы. */
-  private drawCone(ctx: CanvasRenderingContext2D, x: number, y: number, s: number): void {
-    const C = RENDER.effects.scene;
-    const h = C.coneH * s;
-    const w = C.coneW * s;
-    ctx.fillStyle = C.coneShadow;
-    ctx.beginPath();
-    ctx.ellipse(x + 2 * s, y + 0.8 * s, w * 0.75, w * 0.32, 0, 0, Math.PI * 2);
-    ctx.fill();
-    // Основание — ромб-плитка.
-    ctx.beginPath();
-    ctx.moveTo(x - w * 0.62, y);
-    ctx.lineTo(x, y - w * 0.3);
-    ctx.lineTo(x + w * 0.62, y);
-    ctx.lineTo(x, y + w * 0.3);
-    ctx.closePath();
-    ctx.fillStyle = C.coneBase;
-    ctx.fill();
-    ctx.lineWidth = Math.max(1, 0.7 * s);
-    ctx.strokeStyle = C.outline;
-    ctx.stroke();
-    // Тело конуса.
-    const bw = w * 0.36;
-    const tw = w * 0.08;
-    ctx.beginPath();
-    ctx.moveTo(x - bw, y - 0.4 * s);
-    ctx.lineTo(x - tw, y - h);
-    ctx.lineTo(x + tw, y - h);
-    ctx.lineTo(x + bw, y - 0.4 * s);
-    ctx.closePath();
-    ctx.fillStyle = C.cone;
-    ctx.fill();
-    ctx.stroke();
-    // Тёмная сторона.
-    ctx.beginPath();
-    ctx.moveTo(x + bw * 0.15, y - 0.4 * s);
-    ctx.lineTo(x + tw * 0.2, y - h);
-    ctx.lineTo(x + tw, y - h);
-    ctx.lineTo(x + bw, y - 0.4 * s);
-    ctx.closePath();
-    ctx.fillStyle = C.coneDark;
-    ctx.fill();
-    // Светоотражающие полосы.
-    ctx.fillStyle = C.coneStripe;
-    for (const f of [0.38, 0.68]) {
-      const yy = y - h * f;
-      const half = bw + (tw - bw) * f;
-      ctx.fillRect(x - half, yy - 0.7 * s, half * 2, 1.4 * s);
-    }
-  }
-
-  /** Ряд козел вдоль ломаной: бело-красная доска с косыми полосами на двух опорах, через C.barrierGap px. */
-  private drawBarriers(ctx: CanvasRenderingContext2D, v: View, pts: readonly Vec2[]): void {
-    const s = v.scale;
-    const C = RENDER.effects.scene;
-    const half = C.barrierLen / 2;
-    const bw = C.barrierWidth / 2;
-    let carry = C.barrierGap / 2;
-    for (let i = 1; i < pts.length; i++) {
-      const a = pts[i - 1];
-      const b = pts[i];
-      const len = Math.hypot(b.x - a.x, b.y - a.y);
-      if (len < 1e-3) continue;
-      const ux = (b.x - a.x) / len;
-      const uy = (b.y - a.y) / len;
-      const nx = -uy;
-      const ny = ux;
-      for (let d = carry; d <= len; d += C.barrierGap) {
-        const mx = (a.x + ux * d - v.left) * s;
-        const my = (a.y + uy * d - v.top) * s;
-        const P = (along: number, across: number): [number, number] => [mx + (ux * along + nx * across) * s, my + (uy * along + ny * across) * s];
-        const quad = (p: [number, number][], fill: string, stroke = false): void => {
-          ctx.beginPath();
-          ctx.moveTo(p[0][0], p[0][1]);
-          for (let q = 1; q < p.length; q++) ctx.lineTo(p[q][0], p[q][1]);
-          ctx.closePath();
-          ctx.fillStyle = fill;
-          ctx.fill();
-          if (stroke) {
-            ctx.lineWidth = Math.max(1, 0.8 * s);
-            ctx.strokeStyle = C.outline;
-            ctx.stroke();
-          }
-        };
-        // Тень.
-        ctx.fillStyle = C.barrierShadow;
-        const [shx, shy] = P(0, 0);
-        ctx.beginPath();
-        ctx.ellipse(shx + 1.5 * s, shy + 2.5 * s, (half + 1) * s, 3 * s, Math.atan2(uy, ux), 0, Math.PI * 2);
-        ctx.fill();
-        // Опоры — поперёк доски.
-        for (const k of [-half + 2.5, half - 2.5]) quad([P(k - 1.4, -3.4), P(k + 1.4, -3.4), P(k + 1.4, 3.4), P(k - 1.4, 3.4)], C.barrierLeg, true);
-        // Доска и косые красные полосы.
-        quad([P(-half, -bw), P(half, -bw), P(half, bw), P(-half, bw)], C.barrierWhite, true);
-        for (let t = -half; t < half - 1; t += C.barrierStripe * 2) {
-          const t1 = Math.min(t + C.barrierStripe, half);
-          quad([P(t, -bw), P(Math.min(t1, half), -bw), P(Math.max(t1 - 1.6, -half), bw), P(Math.max(t - 1.6, -half), bw)], C.barrierRed);
-        }
-        ctx.lineWidth = Math.max(1, 0.8 * s);
-        ctx.strokeStyle = C.outline;
-        const c0 = P(-half, -bw);
-        const c1 = P(half, bw);
-        ctx.beginPath();
-        const c2 = P(half, -bw);
-        const c3 = P(-half, bw);
-        ctx.moveTo(c0[0], c0[1]);
-        ctx.lineTo(c2[0], c2[1]);
-        ctx.lineTo(c1[0], c1[1]);
-        ctx.lineTo(c3[0], c3[1]);
-        ctx.closePath();
-        ctx.stroke();
-      }
-      carry = C.barrierGap - ((len - carry) % C.barrierGap);
-      if (carry > C.barrierGap) carry -= C.barrierGap;
-    }
-  }
-
   /** Планшет с зажимом в руках у медика на месте происшествия (пишет — строки прибавляются). */
   drawNotepads(ctx: CanvasRenderingContext2D, v: View, list: readonly Character[], now: number, lawNow: number): void {
     const s = v.scale;
@@ -672,7 +457,7 @@ export class EffectsRenderer {
    * Решётки камер тюрьмы: поверх закрытой двери — рама и прутья (видно, кто сидит), выбитая — погнутая
    * решётка настежь. ts — размер тайла в px мира.
    */
-  drawPrisonBars(ctx: CanvasRenderingContext2D, v: View, cells: readonly Cell[], ts: number, now: number): void {
+  drawPrisonBars(ctx: CanvasRenderingContext2D, v: View, cells: readonly Cell[], ts: number, now: number, openOf: ((d: NonNullable<Cell['door']>) => number) | null = null): void {
     const s = v.scale;
     const C = RENDER.effects.cage;
     for (let k = 0; k < cells.length; k++) {
@@ -685,10 +470,13 @@ export class EffectsRenderer {
       const y1 = Math.round(((d.bounds.y1 + 1) * ts - v.top) * s);
       if (x1 < 0 || y1 < 0 || x0 > v.width || y0 > v.height) continue;
       const broken = c.brokenUntil > now;
-      if (!d.closed && !broken) continue;
+      const gone = broken ? 0 : openOf ? openOf(d) : d.closed ? 0 : 1;
+      if (gone > 0.97) continue;
       const w = x1 - x0;
       const h = y1 - y0;
       const vertical = h > w;
+      // Решётка отъезжает в стену: сдвиг вдоль проёма, лишнее — за косяком.
+      const slide = Math.round(gone * (vertical ? h : w));
       ctx.fillStyle = C.floor;
       ctx.fillRect(x0, y0, w, h);
       ctx.fillStyle = C.bar;
@@ -696,15 +484,15 @@ export class EffectsRenderer {
       const step = C.step * s;
       // Прутья поперёк проёма; выбитая дверь — прутья вполовину (решётка сорвана).
       const part = broken ? 0.4 : 1;
-      if (vertical) for (let by = y0 + step / 2; by < y1; by += step) ctx.fillRect(x0, by - bw / 2, w * part, bw);
-      else for (let bx = x0 + step / 2; bx < x1; bx += step) ctx.fillRect(bx - bw / 2, y0, bw, h * part);
+      if (vertical) for (let by = y0 + step / 2 + slide; by < y1; by += step) ctx.fillRect(x0, by - bw / 2, w * part, bw);
+      else for (let bx = x0 + step / 2 + slide; bx < x1; bx += step) ctx.fillRect(bx - bw / 2, y0, bw, h * part);
       ctx.fillStyle = C.frame;
       const t = Math.max(1.5, 2 * s);
       if (vertical) {
-        ctx.fillRect(x0, y0, w, t);
+        ctx.fillRect(x0, y0 + slide, w, t);
         ctx.fillRect(x0, y1 - t, w, t);
       } else {
-        ctx.fillRect(x0, y0, t, h);
+        ctx.fillRect(x0 + slide, y0, t, h);
         ctx.fillRect(x1 - t, y0, t, h);
       }
     }
@@ -747,6 +535,9 @@ export class EffectsRenderer {
   private barrelGlow: HTMLCanvasElement | null = null;
 
   /** Бочки с огнём: отсвет на земле, ржавая бочка, мерцающие языки пламени и искры. */
+  /** Кадр считают лучи: пламя рисует видеокарта (world/rays) — у бочек здесь только корпус и угли. */
+  rays = false;
+
   drawBarrels(ctx: CanvasRenderingContext2D, v: View, barrels: readonly Barrel[], now: number): void {
     const s = v.scale;
     const B = RENDER.effects.barrel;
@@ -782,7 +573,7 @@ export class EffectsRenderer {
       ctx.fillStyle = B.rust;
       ctx.fillRect(x - r * 0.6, y + r * 0.2, r * 0.5, r * 0.35);
       // Пламя: три языка разного цвета, пляшут.
-      for (let f = 0; f < 3; f++) {
+      for (let f = 0; f < (this.rays ? 1 : 3); f++) {
         const a = now * (5 + f) + k * 2.1 + f * 2;
         ctx.fillStyle = B.fire[2 - f];
         ctx.beginPath();
@@ -806,24 +597,8 @@ export class EffectsRenderer {
       const x = (p.x - v.left) * s;
       const y = (p.y - v.top) * s;
       if (!onScreen(x, y, 30)) continue;
-      for (let k = 0; k < 5; k++) {
-        const a = ((p.seed >>> (k * 4)) % 628) / 100;
-        const r = 2 + ((p.seed >>> (k * 3)) % 5);
-        const w = 3.2 + ((p.seed >>> (k * 5)) % 3);
-        ctx.fillStyle = E.trash[(p.seed + k) % E.trash.length];
-        ctx.strokeStyle = PAWN.outline;
-        ctx.lineWidth = Math.max(0.8, 0.8 * s);
-        ctx.beginPath();
-        ctx.ellipse(x + Math.cos(a) * r * s, y + Math.sin(a) * r * s, w * s, (w - 1) * s, a, 0, Math.PI * 2);
-        ctx.fill();
-        ctx.stroke();
-      }
-      if (p.searched) {
-        ctx.fillStyle = E.trashSearched;
-        ctx.beginPath();
-        ctx.arc(x, y, 7 * s, 0, Math.PI * 2);
-        ctx.fill();
-      }
+      const heap = heapSprite(p.seed, p.searched);
+      blit(ctx, heap, x - (heap.width / 2) * s, y - (heap.height / 2) * s, s);
       // Идёт уборка — полоска.
       if (p.worker && p.progress > 0) {
         ctx.fillStyle = E.progress;
@@ -855,6 +630,7 @@ export class EffectsRenderer {
 
   /** Пламя пиротехника на земле и горящие персонажи (языки огня мерцают). */
   drawFire(ctx: CanvasRenderingContext2D, v: View, combat: CombatSystem, list: readonly Character[], alpha: number, now: number): void {
+    if (this.rays) return;
     const s = v.scale;
     const E = RENDER.effects;
     const flame = (x: number, y: number, h: number, seed: number) => {
@@ -981,23 +757,107 @@ export class EffectsRenderer {
     }
   }
 
+  /** Следы пуль в воздухе (снайперская, ИВЛ, рикошет): пока пуля летит — тянется за ней, потом тает. */
+  private readonly trails: Trail[] = [];
+  private readonly trailOf = new WeakMap<Bullet, Trail>();
+
+  /** Следы: новые пули с видом следа — завести, летящие — дотянуть до головы, погасшие — убрать. */
+  /** Есть ли что рисовать drawShots: пули, следы, гранаты, вспышки. */
+  shooting(combat: CombatSystem): boolean {
+    return this.trails.length + combat.bullets.length + combat.grenades.length + combat.blasts.length > 0;
+  }
+
+  private updateTrails(combat: CombatSystem, now: number): void {
+    const TT = RENDER.tracers.trail;
+    for (const b of combat.bullets) {
+      if (b.rocket) continue;
+      const look = b.bounce > 0 ? TT.ricochet : b.kind === 'sniper' ? TT.sniper : b.kind === 'pulse' ? TT.pulse : null;
+      if (!look) continue;
+      let tr = this.trailOf.get(b);
+      if (!tr) {
+        tr = { x0: b.ox, y0: b.oy, x1: b.x, y1: b.y, t: now, live: look.live, width: look.width, alpha: look.alpha, style: `rgb(${look.color})`, glow: b.kind !== 'sniper' || b.bounce > 0 };
+        this.trailOf.set(b, tr);
+        this.trails.push(tr);
+      }
+      tr.x1 = b.x;
+      tr.y1 = b.y;
+      tr.t = now;
+    }
+    let w = 0;
+    for (const tr of this.trails) if (now >= tr.t && now - tr.t < tr.live) this.trails[w++] = tr;
+    this.trails.length = w;
+  }
+
+  /** Следы пуль: белёсая полоса снайперской — обычным наложением, энергия и рикошет — светятся (сложением). */
+  private drawTrails(ctx: CanvasRenderingContext2D, v: View, now: number): void {
+    const s = v.scale;
+    ctx.lineCap = 'round';
+    for (const tr of this.trails) {
+      const k = 1 - (now - tr.t) / tr.live;
+      ctx.globalCompositeOperation = tr.glow ? 'lighter' : 'source-over';
+      ctx.globalAlpha = tr.alpha * k;
+      ctx.strokeStyle = tr.style;
+      // Тает и расплывается: шире к концу жизни.
+      ctx.lineWidth = Math.max(0.8, tr.width * (1 + (1 - k) * 0.8) * s);
+      ctx.beginPath();
+      ctx.moveTo((tr.x0 - v.left) * s, (tr.y0 - v.top) * s);
+      ctx.lineTo((tr.x1 - v.left) * s, (tr.y1 - v.top) * s);
+      ctx.stroke();
+    }
+    ctx.globalCompositeOperation = 'source-over';
+    ctx.globalAlpha = 1;
+  }
+
   /**
-   * Пули в полёте (светящийся хвост от прошлого положения к текущему: ядро и ореол; AR2 — голубой
-   * импульс, болт — оранжевый, ракета — корпус с пламенем) и гранаты (осколочная — тёмная,
-   * дымовая — серая, зажигательная — красная; в полёте — выше и с тенью, на земле мигает огонёк).
+   * Пули в полёте: хвост-комета, сужающийся к хвосту, и пятно света на голове — сложением (светятся, ночью особенно);
+   * поверх — светлое ядро у головы. ИВЛ — голубой сгусток с мерцающей белой капсулой, болт — оранжевый, снайперская —
+   * белёсая с длинным хвостом, отскочившая от брони — раскалённая; ракета — корпус с пламенем. Следы в воздухе — до
+   * пуль. Гранаты: осколочная — тёмная, дымовая — серая, зажигательная — красная; в полёте — выше и с тенью, на земле
+   * мигает огонёк.
    */
   drawShots(ctx: CanvasRenderingContext2D, v: View, combat: CombatSystem): void {
     const s = v.scale;
     const E = RENDER.effects;
     const TR = RENDER.tracers;
-    ctx.lineCap = 'round';
+    const now = combat.now;
+    const onScreen = (x: number, y: number, m: number) => x > -m && y > -m && x < v.width + m && y < v.height + m;
+    this.updateTrails(combat, now);
+    if (this.trails.length) this.drawTrails(ctx, v, now);
+    // Ореол: клин от хвоста к голове и пятно света на голове — сложением.
+    ctx.globalCompositeOperation = 'lighter';
     for (const b of combat.bullets) {
-      const len = Math.max(6, b.speed * TR.tail);
-      const t0 = Math.max(0, b.dist - len);
+      if (b.rocket) continue;
+      const w = TR.width[b.kind];
+      const len = Math.min(b.dist, Math.max(6, b.speed * TR.tail * TR.tailMul[b.kind]));
       const hx = (b.x - v.left) * s;
       const hy = (b.y - v.top) * s;
-      const tx = (b.ox + b.dx * t0 - v.left) * s;
-      const ty = (b.oy + b.dy * t0 - v.top) * s;
+      if (!onScreen(hx, hy, len * s + 20)) continue;
+      const tx = hx - b.dx * len * s;
+      const ty = hy - b.dy * len * s;
+      const pulse = b.kind === 'pulse';
+      const rgb = tracerRgb(b);
+      const fl = pulse ? 1 - TR.pulseBolt.flicker * (0.5 + 0.5 * Math.sin(now * 95 + b.t0 * 1300)) : 1;
+      const hw = (w * TR.glowWidth * s * fl) / 2;
+      const nx = -b.dy;
+      const ny = b.dx;
+      ctx.globalAlpha = TR.glowAlpha;
+      ctx.fillStyle = TRACER_STYLE.get(rgb)!;
+      ctx.beginPath();
+      ctx.moveTo(tx, ty);
+      ctx.lineTo(hx + nx * hw, hy + ny * hw);
+      ctx.lineTo(hx + b.dx * hw, hy + b.dy * hw);
+      ctx.lineTo(hx - nx * hw, hy - ny * hw);
+      ctx.closePath();
+      ctx.fill();
+      ctx.globalAlpha = TR.headAlpha * fl;
+      drawGlow(ctx, glowSprite(rgb), hx, hy, w * (pulse ? TR.pulseBolt.glow : TR.headGlow) * s);
+    }
+    ctx.globalCompositeOperation = 'source-over';
+    ctx.globalAlpha = 1;
+    ctx.lineCap = 'round';
+    for (const b of combat.bullets) {
+      const hx = (b.x - v.left) * s;
+      const hy = (b.y - v.top) * s;
       if (b.rocket) {
         // Ракета: корпус и язык пламени сзади.
         ctx.strokeStyle = TR.rocketFlame;
@@ -1014,23 +874,29 @@ export class EffectsRenderer {
         ctx.stroke();
         continue;
       }
+      // Ядро: светлая нить у головы; у ИВЛ — мерцающая капсула сгустка.
       const w = TR.width[b.kind];
-      ctx.strokeStyle = b.kind === 'pulse' ? TR.pulse : b.kind === 'crossbow' ? TR.bolt : b.combine ? TR.combine : TR.rebel;
-      ctx.globalAlpha = 0.55;
-      ctx.lineWidth = Math.max(1, w * 2.2 * s);
+      const tail = Math.max(6, b.speed * TR.tail * TR.tailMul[b.kind]) * s;
+      if (!onScreen(hx, hy, tail + 20)) continue;
+      if (b.kind === 'pulse') {
+        const fl = 1 - TR.pulseBolt.flicker * (0.5 + 0.5 * Math.sin(now * 95 + b.t0 * 1300));
+        const cap = w * TR.pulseBolt.capsule * s;
+        ctx.strokeStyle = TR.pulseCore;
+        ctx.lineWidth = Math.max(1.2, w * 0.95 * s * fl);
+        ctx.beginPath();
+        ctx.moveTo(hx - b.dx * cap, hy - b.dy * cap);
+        ctx.lineTo(hx, hy);
+        ctx.stroke();
+        continue;
+      }
+      const core = Math.min(tail, b.dist * s) * TR.coreLen;
+      ctx.strokeStyle = TR.core;
+      ctx.lineWidth = Math.max(0.8, w * TR.coreWidth * s);
       ctx.beginPath();
-      ctx.moveTo(tx, ty);
-      ctx.lineTo(hx, hy);
-      ctx.stroke();
-      ctx.globalAlpha = 1;
-      ctx.strokeStyle = b.kind === 'pulse' ? TR.pulseCore : TR.core;
-      ctx.lineWidth = Math.max(0.8, w * 0.8 * s);
-      ctx.beginPath();
-      ctx.moveTo((tx + hx) / 2, (ty + hy) / 2);
+      ctx.moveTo(hx - b.dx * core, hy - b.dy * core);
       ctx.lineTo(hx, hy);
       ctx.stroke();
     }
-    const now = combat.now;
     for (const g of combat.grenades) {
       const x = (g.x - v.left) * s;
       const y = (g.y - v.top) * s;
@@ -1055,28 +921,17 @@ export class EffectsRenderer {
         ctx.fill();
       }
     }
-    // Огненный шар в первые мгновения взрыва (дальше — частицы).
+    // Огненный шар, волна и дым взрыва — частицы (world/Particles.ts); здесь — только белый «удар» светошумовой
+    // по всему радиусу в первые мгновения (мягким пятном, сложением).
     for (const b of combat.blasts) {
+      if (b.kind !== 'flash') continue;
       const k = 1 - b.t / b.life;
       if (k > 0.4) continue;
-      const x = (b.x - v.left) * s;
-      const y = (b.y - v.top) * s;
-      // Светошумовая — белая вспышка во весь радиус, без огня.
-      if (b.kind === 'flash') {
-        ctx.fillStyle = `rgba(${E.blastFlash},${(0.85 * (1 - k / 0.4)).toFixed(3)})`;
-        ctx.beginPath();
-        ctx.arc(x, y, b.r * (0.35 + 0.65 * Math.sqrt(k / 0.4)) * s, 0, Math.PI * 2);
-        ctx.fill();
-        continue;
-      }
-      ctx.fillStyle = `rgba(${E.blastFire},${(0.9 * (1 - k / 0.4)).toFixed(3)})`;
-      ctx.beginPath();
-      ctx.arc(x, y, b.r * (0.2 + 0.5 * Math.sqrt(k / 0.4)) * s, 0, Math.PI * 2);
-      ctx.fill();
-      ctx.fillStyle = `rgba(${E.blastCore},${(1 - k / 0.4).toFixed(3)})`;
-      ctx.beginPath();
-      ctx.arc(x, y, b.r * 0.22 * s, 0, Math.PI * 2);
-      ctx.fill();
+      ctx.globalCompositeOperation = 'lighter';
+      ctx.globalAlpha = 0.85 * (1 - k / 0.4);
+      drawGlow(ctx, glowSprite(E.blastFlash, false), (b.x - v.left) * s, (b.y - v.top) * s, b.r * (0.6 + 0.8 * Math.sqrt(k / 0.4)) * s);
+      ctx.globalCompositeOperation = 'source-over';
+      ctx.globalAlpha = 1;
     }
   }
 
@@ -1090,8 +945,6 @@ export class EffectsRenderer {
     const inset = M.inset * dpr;
     const cx = v.width / 2;
     const cy = v.height / 2;
-    ctx.font = M.font.replace(/(\d+)px/, (_, n) => `${Number(n) * dpr}px`);
-    ctx.textBaseline = 'middle';
     for (const f of war.fronts) {
       const sx = (f.innerGate.x - v.left) * s;
       const sy = (f.innerGate.y - v.top) * s;
@@ -1104,7 +957,8 @@ export class EffectsRenderer {
       const y = cy + dy * k;
       const ang = Math.atan2(dy, dx);
       const fight = war.active(f);
-      const color = fight ? `rgba(${M.fight},${(0.65 + 0.35 * Math.sin(now * 8)).toFixed(3)})` : M.calm;
+      const color = fight ? `rgb(${M.fight})` : M.calm;
+      ctx.globalAlpha = fight ? 0.65 + 0.35 * Math.sin(now * 8) : 1;
       ctx.fillStyle = color;
       ctx.beginPath();
       const a = 9 * dpr;
@@ -1116,20 +970,40 @@ export class EffectsRenderer {
       const meters = Math.round((Math.hypot(f.innerGate.x - player.x, f.innerGate.y - player.y) / 16) * M.metersPerTile);
       const pts = f.points.map((p) => p.name).join('–');
       const state = f.capture
-        ? ` · капт ${f.points[f.capture.point]?.name ?? ''} ${f.capture.rebelKills}:${f.capture.cpKills}`
+        ? ` · бой за ${f.points[f.capture.point]?.name ?? 'двор'}`
         : f.owner === 'rebels' ? ' · прорван' : f.held > 0 ? ` · ${f.points[0].name} у повстанцев` : fight ? ' · бой' : '';
       const label = `${pts} ${f.name.replace('Пограничный ', '')} · ${meters} м${state}`;
-      const w = ctx.measureText(label).width;
+      const text = this.frontLabel(ctx, label, color, dpr);
+      const w = text.width - 6 * dpr;
       // Подпись — внутрь экрана от стрелки.
       const tx = Math.max(6 * dpr + w / 2, Math.min(v.width - 6 * dpr - w / 2, x - Math.cos(ang) * (w / 2 + 16 * dpr)));
       const ty = Math.max(10 * dpr, Math.min(v.height - 10 * dpr, y - Math.sin(ang) * 16 * dpr));
-      ctx.textAlign = 'center';
-      ctx.lineWidth = 3 * dpr;
-      ctx.strokeStyle = 'rgba(0,0,0,0.8)';
-      ctx.strokeText(label, tx, ty);
-      ctx.fillText(label, tx, ty);
+      ctx.drawImage(text, Math.round(tx - text.width / 2), Math.round(ty - text.height / 2));
+      ctx.globalAlpha = 1;
     }
-    ctx.textBaseline = 'alphabetic';
+  }
+
+  private readonly frontLabels = new StampCache(40);
+
+  /** Подпись метки КПП с тёмной обводкой — картинкой: меняется, только когда меняются метры или вести с КПП. */
+  private frontLabel(ctx: CanvasRenderingContext2D, label: string, color: string, dpr: number): HTMLCanvasElement {
+    const key = `${dpr}|${color}|${label}`;
+    const ready = this.frontLabels.peek(key);
+    if (ready) return ready;
+    const M = RENDER.frontMarker;
+    const font = M.font.replace(/(\d+)px/, (_, n) => `${Number(n) * dpr}px`);
+    ctx.font = font;
+    const w = ctx.measureText(label).width + 6 * dpr;
+    return this.frontLabels.get(key, w, 20 * dpr, (g) => {
+      g.font = font;
+      g.textBaseline = 'middle';
+      g.textAlign = 'center';
+      g.lineWidth = 3 * dpr;
+      g.strokeStyle = 'rgba(0,0,0,0.8)';
+      g.strokeText(label, w / 2, 10 * dpr);
+      g.fillStyle = color;
+      g.fillText(label, w / 2, 10 * dpr);
+    });
   }
 
   /**
@@ -1254,15 +1128,38 @@ export class EffectsRenderer {
   }
 
   /** Полоска прогресса действия над игроком (люк, саботаж, ремонт). */
-  drawProgress(ctx: CanvasRenderingContext2D, v: View, p: Character, t: number | null): void {
+  drawProgress(ctx: CanvasRenderingContext2D, v: View, p: Character, t: number | null, zone: readonly [number, number] | null = null): void {
     if (t === null) return;
     const s = v.scale;
     const x = (p.x - v.left) * s;
-    const y = (p.y - v.top) * s - (p.radius + 8) * s;
+    // Под ногами: над головой — табличка с именем.
+    const y = (p.y - v.top + RENDER.effects.progressY) * s;
     ctx.fillStyle = 'rgba(0,0,0,0.6)';
     ctx.fillRect(x - 15 * s, y - 2 * s, 30 * s, 4 * s);
+    if (zone) {
+      // Зона точной работы у станка: выше полоски, чтобы её было видно и под заливкой.
+      ctx.fillStyle = RENDER.effects.progressZone;
+      ctx.fillRect(x + (-14 + 28 * zone[0]) * s, y - 3 * s, 28 * (zone[1] - zone[0]) * s, 6 * s);
+    }
     ctx.fillStyle = RENDER.effects.progress;
     ctx.fillRect(x - 14 * s, y - 1 * s, 28 * s * Math.max(0, Math.min(1, t)), 2 * s);
+  }
+
+  /** Полоска сил под ногами игрока (DASH.look.bar): пока не полная; выдохся или не хватило на рывок — мигает красным. */
+  drawStamina(ctx: CanvasRenderingContext2D, v: View, p: Character, alpha: number, now: number, denied: boolean): void {
+    if (!p.fit || p.stamina >= 1) return;
+    const B = DASH.look.bar;
+    const s = v.scale;
+    const x = (p.prevX + (p.x - p.prevX) * alpha - v.left - B.w / 2) * s;
+    const y = (p.prevY + (p.y - p.prevY) * alpha - v.top + B.y) * s;
+    const bad = p.spent || denied;
+    // Почти полная — тает.
+    ctx.globalAlpha = Math.min(1, (1 - p.stamina) / 0.08) * (bad && Math.floor(now * 6) % 2 ? 0.45 : 1);
+    ctx.fillStyle = B.back;
+    ctx.fillRect(x - s * 0.6, y - s * 0.6, (B.w + 1.2) * s, (B.h + 1.2) * s);
+    ctx.fillStyle = bad ? B.spent : p.stamina < DASH.stamina.warn ? B.warn : B.color;
+    ctx.fillRect(x, y, B.w * s * p.stamina, B.h * s);
+    ctx.globalAlpha = 1;
   }
 
   /** Красный код — пульсирующая кромка; ранен — красная виньетка. */

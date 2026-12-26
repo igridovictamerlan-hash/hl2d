@@ -221,6 +221,8 @@ export const ARSENAL_LOOK = {
   },
   crate: 14,
   carried: 11,
+  /** Ящики пункта боепитания: размер, высота стопки; в доме-макете — не дальше near от места в три ряда, иначе до reach в два (px). */
+  pile: { size: 11, h: 22, near: 8, reach: 40 },
   padRing: 58,
   ship: {
     length: 118,

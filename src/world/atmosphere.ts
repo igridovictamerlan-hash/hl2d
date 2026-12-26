@@ -22,23 +22,27 @@ export interface AtmoSettings {
   life: boolean;
   /** Плёнка: зерно и виньетка. */
   film: boolean;
+  /** Погода: дождь, мокрая мостовая, туман, молнии (и их звук). */
+  weather: boolean;
+  /** Трассировка лучей (world/rays): свет, тени, отражения и огонь считает видеокарта. */
+  rays: boolean;
   /** Качество снижено само (слабая машина). */
   auto: boolean;
 }
 
-export type AtmoToggle = 'on' | 'glow' | 'clouds' | 'shadows' | 'life' | 'film';
+export type AtmoToggle = 'on' | 'glow' | 'clouds' | 'shadows' | 'life' | 'film' | 'weather' | 'rays';
 
 const QUALITIES: readonly AtmoQuality[] = ['high', 'medium', 'low'];
 const NIGHTS: readonly NightLevel[] = ['bright', 'normal', 'dark'];
 
 /** Эффекты по пресету качества (выбор качества выставляет их; дальше каждый — свой выключатель). */
-export function preset(q: AtmoQuality): Pick<AtmoSettings, 'glow' | 'clouds' | 'shadows' | 'life' | 'film'> {
+export function preset(q: AtmoQuality): Pick<AtmoSettings, 'glow' | 'clouds' | 'shadows' | 'life' | 'film' | 'weather'> {
   const P = ATMOSPHERE.presets[q];
-  return { glow: P.glow, clouds: P.clouds, shadows: P.shadows, life: P.life, film: P.film };
+  return { glow: P.glow, clouds: P.clouds, shadows: P.shadows, life: P.life, film: P.film, weather: P.weather };
 }
 
 export function defaultAtmo(): AtmoSettings {
-  return { on: true, quality: ATMOSPHERE.defaultQuality, night: 'normal', ...preset(ATMOSPHERE.defaultQuality), auto: false };
+  return { on: true, quality: ATMOSPHERE.defaultQuality, night: 'normal', ...preset(ATMOSPHERE.defaultQuality), rays: true, auto: false };
 }
 
 /** Из строки хранилища (JSON); legacy — прежний ключ «вкл/выкл» ('0' — выключено). Битое — по умолчанию. */
@@ -49,7 +53,7 @@ export function parseAtmo(raw: string | null, legacy: string | null = null): Atm
     return d;
   }
   try {
-    const o = JSON.parse(raw) as Partial<AtmoSettings>;
+    const o = JSON.parse(raw) as Partial<AtmoSettings> & { rev?: number };
     const bool = (v: unknown, def: boolean) => (typeof v === 'boolean' ? v : def);
     return {
       on: bool(o.on, d.on),
@@ -60,6 +64,8 @@ export function parseAtmo(raw: string | null, legacy: string | null = null): Atm
       shadows: bool(o.shadows, d.shadows),
       life: bool(o.life, d.life),
       film: bool(o.film, d.film),
+      weather: bool(o.weather, d.weather),
+      rays: o.rev === ATMOSPHERE.rev ? bool(o.rays, d.rays) : d.rays,
       auto: bool(o.auto, false),
     };
   } catch {
@@ -68,7 +74,17 @@ export function parseAtmo(raw: string | null, legacy: string | null = null): Atm
 }
 
 export function serializeAtmo(s: AtmoSettings): string {
-  return JSON.stringify(s);
+  return JSON.stringify({ ...s, rev: ATMOSPHERE.rev });
+}
+
+/** Лучи были выключены до нынешней их версии (ATMOSPHERE.rev) — теперь включатся сами: об этом сказать игроку. */
+export function raysRevived(raw: string | null): boolean {
+  try {
+    const o = JSON.parse(raw ?? 'null') as { rays?: unknown; rev?: unknown } | null;
+    return !!o && o.rays === false && o.rev !== ATMOSPHERE.rev;
+  } catch {
+    return false;
+  }
 }
 
 /** Следующее качество по кругу (высокое → среднее → низкое → высокое) — с пресетом эффектов. */
@@ -85,8 +101,9 @@ export function toggle(s: AtmoSettings, key: AtmoToggle): AtmoSettings {
   return { ...s, [key]: !s[key], auto: key === 'on' ? false : s.auto };
 }
 
-/** Слабая машина: на ступень проще (качество ниже, его пресет); на низком — null (дальше некуда). */
+/** Слабая машина: сперва — без трассировки, потом на ступень проще (качество ниже, его пресет); на низком — null. */
 export function simplify(s: AtmoSettings): AtmoSettings | null {
+  if (s.on && s.rays && s.quality === 'high') return { ...s, rays: false, auto: true };
   const i = QUALITIES.indexOf(s.quality);
   if (!s.on || i >= QUALITIES.length - 1) return null;
   const q = QUALITIES[i + 1];
@@ -108,8 +125,16 @@ export interface AtmoEffective {
   fireflies: boolean;
   grain: boolean;
   vignette: boolean;
+  /** Цветокоррекция дня (тёплое наложение) — на высоком и среднем качестве. */
+  grade: boolean;
   /** Подъём ночи: доля до белого (+) или затемнение (−). */
   nightLift: number;
+  /** Погода: дождь, мокрота, туман, молнии. */
+  weather: boolean;
+  /** Трассировка лучей — на высоком качестве. */
+  rays: boolean;
+  /** Подробности погоды: брызги и рябь, отражения огней, клочья тумана (на низком качестве — нет). */
+  weatherDetail: boolean;
 }
 
 export function effective(s: AtmoSettings): AtmoEffective {
@@ -129,6 +154,10 @@ export function effective(s: AtmoSettings): AtmoEffective {
     fireflies: on && s.life && P.fireflies,
     grain: on && s.film && P.grain,
     vignette: on && s.film,
+    grade: on && P.grade,
     nightLift: A.night[s.night],
+    weather: on && s.weather,
+    rays: on && s.rays && P.rays,
+    weatherDetail: on && s.weather && P.weatherDetail,
   };
 }

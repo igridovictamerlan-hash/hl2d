@@ -21,6 +21,19 @@ export const GENERATOR = {
   checkpoints: {
     types: ['trenches', 'suburb', 'pass', 'classic'] as readonly CheckpointType[],
     forceTypes: null as readonly CheckpointType[] | null,
+    /**
+     * Вход в город за проходной. forecourt — площадка перед её фасадом на проспекте (тайлов вглубь; ряды rows от оси):
+     * обе двери выходят на неё, даже если проспект здесь уже или смещён. Боковой выход — проход до переулка не длиннее
+     * flankMax; переулка рядом нет — поворот к проспекту в flankTurn[0]…[1] тайлах от стены. blocks — бетонные блоки 1×2
+     * на проспекте [тайлов от стены, ряд от оси]: укрытие для выходящих (проход между ними — не уже 2 тайлов).
+     */
+    exit: {
+      forecourt: 4,
+      rows: [-5, 4] as const,
+      flankMax: 26,
+      flankTurn: [10, 12] as const,
+      blocks: [[4, -3], [4, 1], [8, -1], [12, -3], [12, 1], [16, -1]] as readonly (readonly [number, number])[],
+    },
   },
 
   /** Канализация: люки, сеть тоннелей (решётка + петли), убежище и чёрный рынок. */
@@ -104,12 +117,18 @@ export const GENERATOR = {
     crates: 6,
   },
 
-  /** Решётка узлов, по рёбрам которой «вырезаются» переулки. */
+  /**
+   * Дома: roomy — просторные квартиры, коммуналки и доходные дома с подъездом (generator/flats.ts) с настоящей мебелью
+   * (generator/furnishing.ts); compact — прежние маленькие (generator/interiors.ts), мебель — только картинка.
+   */
+  homes: 'roomy' as 'roomy' | 'compact',
+
+  /** Решётка узлов, по рёбрам которой «вырезаются» переулки: между ними встаёт дом с дворовым запасом. */
   lattice: {
     /** Отступ первой линии решётки от границы. */
     margin: 4,
-    spacingMin: 13,
-    spacingMax: 16,
+    spacingMin: 22,
+    spacingMax: 27,
     /** Смещение узла поперёк линии: даёт изломы переулков под 90°. */
     jitter: 3,
     /** Минимальная разница смещений соседних узлов (≥ ширины переулка — излом перекрывает обзор). */
@@ -122,15 +141,15 @@ export const GENERATOR = {
   alley: {
     narrowWidth: 2,
     mainWidth: 3,
-    /** Максимальная длина прямого участка переулка (400 px). */
-    maxStraight: 25,
+    /** Максимальная длина прямого участка переулка (полтора квартала). */
+    maxStraight: 40,
   },
 
   /** Лабиринт «растущее дерево»: 1 = случайное блуждание с возвратом, 0 = алгоритм Прима. */
   maze: { newestBias: 0.55 },
 
   districts: {
-    residential: { narrowChance: 0.42, loopChance: 0.18 },
+    residential: { narrowChance: 0.34, loopChance: 0.24 },
     industrial: { narrowChance: 0.12, loopChance: 0.14 },
     restricted: { narrowChance: 0.2, loopChance: 0.16 },
   },
@@ -163,8 +182,8 @@ export const GENERATOR = {
     /** Зазор между рядом домов вдоль проспекта и угловой зоной (запретная, промзона). */
     eastClear: 3,
     width: [10, 10] as const,
-    segmentLength: [6, 11] as const,
-    maxStep: 1,
+    segmentLength: [17, 25] as const,
+    maxStep: 2,
     amp: [3, 4] as const,
     bends: [3, 4] as const,
     ease: 30,
@@ -184,16 +203,21 @@ export const GENERATOR = {
    * клумбы 2×2 через every тайлов, не ближе clear к устью переулка и endClear к КПП.
    */
   facades: {
-    width: [6, 11] as const,
-    depth: [7, 10] as const,
-    minWidth: 5,
-    minDepth: 5,
+    width: [17, 25] as const,
+    depth: [14, 18] as const,
+    minWidth: 11,
+    minDepth: 10,
     backGap: 0,
-    canteen: { width: [16, 22] as const, depth: [10, 11] as const, tableLen: [4, 6] as const },
+    /**
+     * Лавочный ряд: дома поуже для лавок и кафе — через один с жилыми на главном проспекте и площади, не дальше near тайлов
+     * от площади, и у блок-поста в Верхнем городе (не дальше upperNear от стены). null — лавки в обычных домах ряда.
+     */
+    shopRow: { width: [11, 13], depth: [11, 13], near: 95, upperNear: 60 } as { width: readonly [number, number]; depth: readonly [number, number]; near: number; upperNear: number } | null,
+    canteen: { width: [19, 24] as const, depth: [11, 13] as const, tableLen: [4, 6] as const },
     /** Лавка: ряд прилавка на такой глубине от фасада (ряды покупателей перед ним). */
     counterRow: 2,
     cafes: 2,
-    artery: { width: [5, 9] as const, depth: [6, 8] as const },
+    artery: { width: [15, 23] as const, depth: [13, 17] as const },
     decor: { every: [9, 13] as const, clear: 1, endClear: 24, kioskShare: 0.5 },
   },
 
@@ -203,7 +227,7 @@ export const GENERATOR = {
    * будка раздачи (очередь уходит к проспекту), посередине ближе к проспекту — фонтан (fountain × fountain, на доле
    * fountainAt глубины от дальнего края), у углов со стороны проспекта — клумбы (planter × planter, отступ inset).
    */
-  plaza: { size: [30, 34] as const, tribune: { w: 8, h: 3 }, fountain: 6, fountainAt: 0.66, planter: 2, inset: 3 },
+  plaza: { size: [34, 38] as const, tribune: { w: 8, h: 3 }, fountain: 6, fountainAt: 0.66, planter: 2, inset: 3 },
 
   /**
    * Улицы-артерии от проспекта: ствол — по вертикальной линии решётки от узла проспекта на
@@ -240,7 +264,7 @@ export const GENERATOR = {
    * если до такой улицы не дальше reach; за каждый тайл проезда место «ближе» к проспекту на penalty.
    * Место в Верхнем городе (за стеной) — лучше на upperBonus (ближе к ГЭС и порту).
    */
-  arsenal: { tries: 2500, upperBonus: 60, road: { width: 4, apron: 3, maxLen: 80, reach: 60, penalty: 0.6 } },
+  arsenal: { tries: 2500, upperBonus: 60, road: { width: 4, apron: 3, maxLen: 110, reach: 80, penalty: 0.6 } },
   /**
    * Тюрьма Протектората (PRISON_TEMPLATE) — на своём генераторе после склада: из tries свободных мест у улицы от
    * проспекта (не дальше road.reach) — где до Управы ближе всего к nexusIdeal тайлов (далеко от ГЭС —
@@ -249,14 +273,14 @@ export const GENERATOR = {
    * второй проход: склад ближе в relax раз, проезд длиннее в relax раз. Место за стеной Верхнего города — хуже на
    * upperPenalty (тюрьма — у фронта; у академии так же).
    */
-  prison: { tries: 2500, upperPenalty: 80, nexusIdeal: 85, arsenalMin: 70, relax: 2, road: { width: 4, apron: 3, maxLen: 80, reach: 60, penalty: 0.6 } },
+  prison: { tries: 2500, upperPenalty: 80, nexusIdeal: 100, arsenalMin: 85, relax: 2, road: { width: 4, apron: 3, maxLen: 110, reach: 80, penalty: 0.6 } },
   /**
    * Академия ВС (ACADEMY_TEMPLATE) — на своём генераторе после тюрьмы: из tries мест у улицы от проспекта (не
    * дальше road.reach) — где до Управы ближе всего к nexusIdeal тайлов (выпускники идут служить в Управу), а
    * до склада и тюрьмы не ближе apart; не нашлось — проходы с ослабленными условиями (relax: по очереди
    * множители — склад и тюрьма ближе, проезд длиннее).
    */
-  academy: { tries: 2500, upperPenalty: 60, nexusIdeal: 70, apart: 50, relax: [1, 2, 3.5] as const, road: { width: 4, apron: 3, maxLen: 90, reach: 60, penalty: 0.6 } },
+  academy: { tries: 2500, upperPenalty: 60, nexusIdeal: 85, apart: 58, relax: [1, 2, 3.5] as const, road: { width: 4, apron: 3, maxLen: 120, reach: 80, penalty: 0.6 } },
   /**
    * Городская больница (HOSPITAL_TEMPLATE) — на своём генераторе после академии (места остальных зданий не
    * сдвигаются): из tries мест у улицы от проспекта (не дальше road.reach) — в Старом городе (между западной
@@ -266,17 +290,23 @@ export const GENERATOR = {
    * угодно западнее стены. build — строить ли (false — город без больницы: тестовые города по сиду, как классические
    * КПП, совпадают с прежними побитово; setHospitalBuilding).
    */
-  hospital: { build: true, tries: 2500, nexusIdeal: 45, apart: 40, relax: [1, 2, 3.5] as const, anyWest: 3.5, road: { width: 4, apron: 3, maxLen: 90, reach: 60, penalty: 0.6 } },
+  hospital: { build: true, tries: 2500, nexusIdeal: 56, apart: 46, relax: [1, 2, 3.5] as const, anyWest: 3.5, road: { width: 4, apron: 3, maxLen: 120, reach: 80, penalty: 0.6 } },
+
+  /** Бар «Перекат» (config/tavern.ts, generator/tavern.ts). build: false — город без бара (тестовые города, setTavernBuilding). */
+  tavern: { build: true },
+
+  /** Въездной КПП на северном конце поперечной магистрали (config/entry.ts, generator/entry.ts). Тесный город старых тестов — без него. */
+  entry: { build: true },
 
   restricted: {
-    size: [38, 44] as const,
+    size: [54, 60] as const,
     wallThickness: 2,
     gates: [1, 2] as const,
     gateWidth: 4,
   },
 
   industrial: {
-    size: [54, 62] as const,
+    size: [64, 72] as const,
     yards: [2, 3] as const,
     yardSize: [7, 11] as const,
   },
@@ -285,7 +315,7 @@ export const GENERATOR = {
    * Площадь города (тайлов), на которую заданы количества деталей застройки (дворы, арки, тупики, общежития,
    * особняки): город больше — деталей больше в той же доле (features.areaMul).
    */
-  areaBase: 340 * 230,
+  areaBase: 440 * 310,
 
   residential: { quarters: 7 },
 
@@ -299,7 +329,7 @@ export const GENERATOR = {
    * каждой полосе — quarters (названия — QUARTER_NAMES по полосе, DISTRICT_NAMES — имена полос).
    */
   wealth: {
-    gap: 6, minX: 0.6, maxX: 0.78, wall: 2, side: 8, oldWest: 60,
+    gap: 6, minX: 0.6, maxX: 0.78, wall: 2, side: 8, oldWest: 78,
     /**
      * Блок-пост на стене (generator/border.ts): полосы по lane рядов, островок между ними не уже island; подход с запада
      * west тайлов (змейка из chicane блоков), площадка досмотра на east тайлов за стеной, бетонный нос nose тайлов перед
@@ -312,21 +342,23 @@ export const GENERATOR = {
     gateClear: 5,
   },
 
-  courtyards: { count: 18, size: [5, 8] as const, margin: 2, maxLink: 8, secondLinkChance: 0.35 },
+  courtyards: { count: 9, size: [6, 9] as const, margin: 2, maxLink: 9, secondLinkChance: 0.35 },
   /** Срезки сквозь застройку — только арки (подъезды-коридоры с дверями путали: «непонятные комнаты»). */
-  passages: { count: 34, archChance: 1, maxLength: 9, minDetour: 45 },
-  deadEnds: { count: 36, length: [4, 9] as const },
+  passages: { count: 22, archChance: 1, maxLength: 12, minDetour: 60 },
+  deadEnds: { count: 16, length: [4, 9] as const },
   /** Выходы из штампов (Управа, КПП) прокапываются наружу не дальше этого. */
-  connectorMax: 16,
+  connectorMax: 26,
 
   connectivity: {
     /** Фрагменты меньше этого (в якорях 2×2) засыпаются, крупнее — соединяются тоннелем. */
     minFragment: 10,
     maxIterations: 80,
+    /** Тоннель сквозь помещение дороже стены на столько за клетку: обходит дома, а не рубит квартиру. */
+    indoor: 6,
   },
 
   validation: {
-    buildingRatio: [0.5, 0.78] as const,
+    buildingRatio: [0.36, 0.7] as const,
     attempts: 32,
     /** Мест отдыха в передовом блиндаже повстанцев у каждого пограничного КПП — не меньше. */
     dugoutBunks: 2,
@@ -340,7 +372,10 @@ export const GENERATOR = {
  * 2 тайла на переулок; внутри мебель (POI home).
  */
 export const HOUSES = {
-  lot: { min: 4, max: 11, split: 8 },
-  /** Меньшая сторона ≥ minSide, площадь ≥ minArea (комната хотя бы 3×2), не больше max. */
-  homes: { share: 0.6, minSide: 4, minArea: 20, max: [12, 11] as const },
+  lot: { min: 5, max: 14, split: 10 },
+  /**
+   * Дома кварталов: в просторном городе — самые большие прямоугольники глухой застройки у переулка (generator/homes.ts →
+   * addRoomyHomes) со стороной от minSide до max и площадью от minArea, остаток — глухие пристройки. share — доля домов.
+   */
+  homes: { share: 0.94, minSide: 11, minArea: 130, max: [25, 19] as const },
 } as const;

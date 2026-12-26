@@ -88,6 +88,8 @@ export class HiredGunBrain implements Brain {
     if (fighting && this.gunner.target) {
       // Операции ВС включены — из укрытий и на ходу (RESPONSE.bandit), иначе — стоя.
       if (!(ctx.response?.enabled && banditFight(self, ctx, this.gunner, this.mover, this.bandit, dt))) this.mover.stop();
+    } else if (self.hostile && ctx.scavenge.step(self, this.gunner, this.mover, dt)) {
+      // У тела рядом ствол лучше — взять.
     } else {
       if (this.bandit.home) endBanditFight(self, this.bandit);
       if (this.repath <= 0 || this.mover.status === 'idle' || this.mover.status === 'failed') {

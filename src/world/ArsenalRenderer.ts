@@ -1,9 +1,15 @@
 import type { View } from '../core/Camera';
-import type { ArsenalSystem, Crate, Slot } from '../systems/Arsenal';
+import type { ArsenalSystem, Crate, KppPoint, Slot } from '../systems/Arsenal';
 import { ARSENAL, ARSENAL_LOOK as L } from '../config/arsenal';
+import { BakeCache } from './bake';
 
 const DASH = [6, 4];
 const NO_DASH: number[] = [];
+
+interface Pile { x: number; y: number; cols: number }
+
+/** Виды груза — для stockSign. */
+const KINDS: readonly Crate['kind'][] = ['ammo', 'grenades', 'weapons', 'gun'];
 
 /**
  * Склад Протектората на экране (только отрисовка; что видно — то и лежит в ячейках): стеллажи зала с
@@ -11,6 +17,8 @@ const NO_DASH: number[] = [];
  * мастерская (верстак: ствол в работе, искры; ящики стволов в консервации), бытовка, контора,
  * караулка; крыльцо — жёлто-чёрная кромка, круг посадки, места сброса, мачты прожекторов, шлагбаум в
  * проёме, маяк; ящики на крыльце и в руках; пункты боепитания в проходных КПП; корабль с тенью.
+ * Неподвижное — двор и помещения порознь — запечено в холсты (BakeCache): каждый кадр это были сотни фигур, а круг
+ * посадки — большой вогнутый контур, который видеопроцесс считает сам. Помещения под крышей не рисуются вовсе.
  * Без save/restore и сборки строк на кадр.
  */
 export class ArsenalRenderer {
@@ -18,6 +26,27 @@ export class ArsenalRenderer {
   /** Шрифт надписей на полу — пересобирается только при смене масштаба. */
   private font = '';
   private fontScale = -1;
+
+  /** Столы, койки и верстак рисует макет дома (world/interior) — здесь то, что меняется: ящики, стволы, работа оружейника. */
+  bare = false;
+  /** Место без мебели рядом с (x, y) в доме-макете (Game — InteriorLayer.gap); null — ставить, где стоит. */
+  gap: (x: number, y: number, w: number, h: number, reach: number) => { x: number; y: number } | null = () => null;
+  /** Точку мира целиком закрывает крыша (Game — RoofLayer.roofAlpha). */
+  hidden: (x: number, y: number) => boolean = () => false;
+  private readonly bake = new BakeCache<'yard' | 'rooms'>();
+  private readonly piles = new WeakMap<KppPoint, Pile>();
+
+  /** Где и во сколько рядов нарисовать ящики пункта: в казарме Управы — в проходе между койками, а не на койке. */
+  private pileOf(p: KppPoint): Pile {
+    let q = this.piles.get(p);
+    if (!q) {
+      const P = L.pile;
+      const wide = this.gap(p.x, p.y, P.size * 3.3, P.h, P.near);
+      const narrow = wide ? null : this.gap(p.x, p.y, P.size * 2.2, P.h, P.reach);
+      this.piles.set(p, (q = wide ? { ...wide, cols: 3 } : narrow ? { ...narrow, cols: 2 } : { x: p.x, y: p.y, cols: 3 }));
+    }
+    return q;
+  }
 
   /** Пол склада и всё, что на нём (до персонажей); пункты КПП; тень корабля. */
   drawGround(ctx: CanvasRenderingContext2D, v: View, A: ArsenalSystem, ts: number, now: number): void {
@@ -29,15 +58,27 @@ export class ArsenalRenderer {
     for (const p of A.points) {
       const px = X(p.x);
       const py = Y(p.y);
-      if (px > -60 && py > -60 && px < v.width + 60 && py < v.height + 60) this.point(ctx, px, py, s, p.kits, p.grenades);
+      if (px < -60 || py < -60 || px > v.width + 60 || py > v.height + 60) continue;
+      const q = this.bare ? this.pileOf(p) : null;
+      this.point(ctx, q ? X(q.x) : px, q ? Y(q.y) : py, s, p.kits, p.grenades, q?.cols);
     }
     const on = X(r.x + r.w) >= 0 && Y(r.y + r.h) >= 0 && X(r.x) <= v.width && Y(r.y) <= v.height;
     if (on) {
-      this.floorMarks(ctx, v, A);
-      this.porch(ctx, v, A, ts, now);
-      this.furniture(ctx, v, A, ts, now);
-      for (const sl of A.slots) this.slot(ctx, X(sl.x), Y(sl.y), s, ts, sl);
-      this.vaultBars(ctx, v, A, ts);
+      const p = A.padRect;
+      if (p) this.bake.draw(ctx, v, 'yard', { x0: p.x - 6, y0: p.y - 6, x1: p.x + p.w + 6, y1: p.y + p.h + 6 }, p, (g, w) => {
+        this.yardMarks(g, w, A);
+        this.porch(g, w, A, ts);
+      });
+      this.beaconLamp(ctx, v, A, now);
+      if (A.rooms.some((q) => q.kind !== 'pad' && !this.hidden(q.x + q.w / 2, q.y + q.h / 2))) {
+        this.bake.draw(ctx, v, 'rooms', { x0: r.x, y0: r.y, x1: r.x + r.w, y1: r.y + r.h }, this.stockSign(A), (g, w) => {
+          this.floorMarks(g, w, A);
+          this.furniture(g, w, A, ts);
+          for (const sl of A.slots) this.slot(g, (sl.x - w.left) * w.scale, (sl.y - w.top) * w.scale, w.scale, ts, sl);
+          this.vaultBars(g, w, A, ts);
+        });
+        this.repairs(ctx, v, A, ts, now);
+      }
       for (const c of A.crates) this.crate(ctx, X(c.x), Y(c.y), L.crate * s, c);
       if (A.bomb && Math.floor(now * 3) % 2 === 0) {
         ctx.fillStyle = L.bomb;
@@ -189,15 +230,23 @@ export class ArsenalRenderer {
     return sh.phase === 'leave' ? Math.atan2(sh.to.y - p.y, sh.to.x - p.x) : Math.atan2(p.y - sh.from.y, p.x - sh.from.x);
   }
 
+  /** Что лежит в ячейках, открыт ли отсек, макет ли дом — одним числом: сменилось — помещения запечь заново. */
+  private stockSign(A: ArsenalSystem): number {
+    let h = Math.imul(A.rect!.x, 31) + A.rect!.y;
+    h = Math.imul(h, 31) + (A.vaultOpen ? 1 : 0) + (this.bare ? 2 : 0);
+    for (const sl of A.slots) {
+      const c = sl.crate;
+      h = Math.imul(h, 31) + (c ? KINDS.indexOf(c.kind) + 1 + (c.broken ? 8 : 0) + (sl.area === 'repair' ? c.left * 16 : 0) : 0);
+    }
+    return h;
+  }
+
   private blink(now: number): boolean {
     const B = ARSENAL.beacon.blink;
     return now % B < B * 0.5;
   }
 
-  /**
-   * Разметка пола: жёлтая рамка проходов в зале, красная — в отсеке гранат, место приёмки на крыльце,
-   * надписи по трафарету у нижней стены каждого помещения.
-   */
+  /** Разметка пола: жёлтая рамка проходов в зале, красная — в отсеке гранат, надписи по трафарету у нижней стены каждого помещения. */
   private floorMarks(ctx: CanvasRenderingContext2D, v: View, A: ArsenalSystem): void {
     const s = v.scale;
     const F = L.floor;
@@ -209,12 +258,29 @@ export class ArsenalRenderer {
       ctx.strokeStyle = r.kind === 'hall' ? F.lane : F.vault;
       ctx.strokeRect((r.x - v.left) * s + e, (r.y - v.top) * s + e, r.w * s - 2 * e, r.h * s - 2 * e);
     }
-    const rs = A.receiveSpot;
-    if (rs) {
-      ctx.strokeStyle = F.receive;
-      ctx.strokeRect((rs.x - 40 - v.left) * s, (rs.y - 18 - v.top) * s, 80 * s, 36 * s);
-    }
     ctx.setLineDash(NO_DASH);
+    this.stencil(ctx, s);
+    for (const r of A.rooms) if (r.kind !== 'pad') ctx.fillText(F.labels[r.kind], (r.x + r.w / 2 - v.left) * s, (r.y + r.h - 9 - v.top) * s);
+  }
+
+  /** Место приёмки на крыльце и надпись под ним. */
+  private yardMarks(ctx: CanvasRenderingContext2D, v: View, A: ArsenalSystem): void {
+    const rs = A.receiveSpot;
+    if (!rs) return;
+    const s = v.scale;
+    const F = L.floor;
+    ctx.lineWidth = 1.5 * s;
+    ctx.setLineDash(DASH.map((d) => d * s));
+    ctx.strokeStyle = F.receive;
+    ctx.strokeRect((rs.x - 40 - v.left) * s, (rs.y - 18 - v.top) * s, 80 * s, 36 * s);
+    ctx.setLineDash(NO_DASH);
+    this.stencil(ctx, s);
+    ctx.fillText(F.labels.pad, (rs.x - v.left) * s, (rs.y + 26 - v.top) * s);
+  }
+
+  /** Шрифт и цвет надписей по трафарету. */
+  private stencil(ctx: CanvasRenderingContext2D, s: number): void {
+    const F = L.floor;
     const q = Math.round(s * 8) / 8;
     if (q !== this.fontScale) {
       this.fontScale = q;
@@ -224,17 +290,10 @@ export class ArsenalRenderer {
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
     ctx.fillStyle = F.label;
-    for (const r of A.rooms) {
-      if (r.kind === 'pad') {
-        if (rs) ctx.fillText(F.labels.pad, (rs.x - v.left) * s, (rs.y + 26 - v.top) * s);
-        continue;
-      }
-      ctx.fillText(F.labels[r.kind], (r.x + r.w / 2 - v.left) * s, (r.y + r.h - 9 - v.top) * s);
-    }
   }
 
-  /** Крыльцо: жёлто-чёрная кромка вдоль ограды, круг посадки, места сброса, мачты, шлагбаум, маяк. */
-  private porch(ctx: CanvasRenderingContext2D, v: View, A: ArsenalSystem, ts: number, now: number): void {
+  /** Крыльцо: жёлто-чёрная кромка вдоль ограды, круг посадки, места сброса, мачты, шлагбаум, основание маяка. */
+  private porch(ctx: CanvasRenderingContext2D, v: View, A: ArsenalSystem, ts: number): void {
     const r = A.padRect;
     if (!r || !A.pad) return;
     const s = v.scale;
@@ -330,29 +389,37 @@ export class ArsenalRenderer {
       ctx.fillRect(ax - 3 * s, ay - 3 * s, 6 * s, 6 * s);
       ctx.fillRect(bx - 3 * s, by - 3 * s, 6 * s, 6 * s);
     }
-    // Маяк: мигает красным; сломан — тёмный и искрит.
     const b = A.beacon;
     if (b) {
-      const bx = (b.x - v.left) * s;
-      const by = (b.y - v.top) * s;
       ctx.fillStyle = L.beaconBase;
       ctx.beginPath();
-      ctx.arc(bx, by, 5 * s, 0, Math.PI * 2);
+      ctx.arc((b.x - v.left) * s, (b.y - v.top) * s, 5 * s, 0, Math.PI * 2);
       ctx.fill();
-      ctx.fillStyle = A.beaconBroken ? L.beaconOff : this.blink(now) ? L.beaconOn : L.beaconOff;
-      ctx.beginPath();
-      ctx.arc(bx, by, 2.8 * s, 0, Math.PI * 2);
-      ctx.fill();
-      if (A.beaconBroken && (now * 5) % 1 < 0.2) {
-        ctx.fillStyle = L.spark;
-        ctx.fillRect(bx + 3 * s, by - 4 * s, 1.5 * s, 1.5 * s);
-      }
+    }
+  }
+
+  /** Лампа маяка: мигает красным; сломан — тёмный и искрит. */
+  private beaconLamp(ctx: CanvasRenderingContext2D, v: View, A: ArsenalSystem, now: number): void {
+    const b = A.beacon;
+    if (!b) return;
+    const s = v.scale;
+    const bx = (b.x - v.left) * s;
+    const by = (b.y - v.top) * s;
+    ctx.fillStyle = A.beaconBroken ? L.beaconOff : this.blink(now) ? L.beaconOn : L.beaconOff;
+    ctx.beginPath();
+    ctx.arc(bx, by, 2.8 * s, 0, Math.PI * 2);
+    ctx.fill();
+    if (A.beaconBroken && (now * 5) % 1 < 0.2) {
+      ctx.fillStyle = L.spark;
+      ctx.fillRect(bx + 3 * s, by - 4 * s, 1.5 * s, 1.5 * s);
     }
   }
 
   /** Ячейка: стеллаж (зал, отсек), стойка у стены, расходный стеллаж, ящик на ремонт — и что в ней. */
   private slot(ctx: CanvasRenderingContext2D, x: number, y: number, s: number, ts: number, sl: Slot): void {
     const h = (ts / 2) * s;
+    // Крупный масштаб рисует помещения напрямую (RENDER.bake.maxPixels): что за краем — мимо.
+    if (x < -2 * h || y < -2 * h || x > ctx.canvas.width + 2 * h || y > ctx.canvas.height + 2 * h) return;
     const c = sl.crate;
     if (sl.area === 'rack') {
       // Стойка у стены: планка вдоль стены и крюки; ствол — вдоль стены.
@@ -410,21 +477,21 @@ export class ArsenalRenderer {
     ctx.stroke();
   }
 
-  /** Мебель: окно выдачи, стол кладовщика, стол описи, стол бытовки, койки, верстак (ствол, искры). */
-  private furniture(ctx: CanvasRenderingContext2D, v: View, A: ArsenalSystem, ts: number, now: number): void {
+  /** Мебель: окно выдачи, стол кладовщика, стол описи, стол бытовки, койки, верстак. */
+  private furniture(ctx: CanvasRenderingContext2D, v: View, A: ArsenalSystem, ts: number): void {
     const s = v.scale;
     const X = (x: number) => (x - v.left) * s;
     const Y = (y: number) => (y - v.top) * s;
     const h = ts / 2;
     ctx.strokeStyle = L.outline;
     ctx.lineWidth = s;
-    for (const w of A.windowTiles) {
+    if (!this.bare) for (const w of A.windowTiles) {
       ctx.fillStyle = L.counter;
       ctx.fillRect(X(w.x - h), Y(w.y - h), ts * s, ts * s);
       ctx.fillStyle = L.glass;
       ctx.fillRect(X(w.x - 2), Y(w.y - h), 4 * s, ts * s);
     }
-    if (A.desk) {
+    if (A.desk && !this.bare) {
       const d = A.desk;
       ctx.fillStyle = L.desk;
       ctx.fillRect(X(d.x - 7), Y(d.y - 14), 14 * s, 28 * s);
@@ -436,7 +503,7 @@ export class ArsenalRenderer {
       ctx.fillStyle = L.ammoMark;
       ctx.fillRect(X(d.x - 2), Y(d.y + 6), 4 * s, 2 * s);
     }
-    if (A.ledgerDesk) {
+    if (A.ledgerDesk && !this.bare) {
       const d = A.ledgerDesk;
       ctx.fillStyle = L.deskTop;
       ctx.fillRect(X(d.x - 14), Y(d.y - 6), 28 * s, 13 * s);
@@ -448,7 +515,7 @@ export class ArsenalRenderer {
       ctx.fillRect(X(d.x + 6), Y(d.y - 4), 6 * s, 9 * s);
     }
     // Стол бытовки: столешница, кружки, термос.
-    if (A.tables.length) {
+    if (A.tables.length && !this.bare) {
       let x0 = Infinity;
       let x1 = -Infinity;
       for (const t of A.tables) {
@@ -468,7 +535,7 @@ export class ArsenalRenderer {
         ctx.fill();
       }
     }
-    for (const c of A.cots) {
+    if (!this.bare) for (const c of A.cots) {
       ctx.fillStyle = L.cot;
       ctx.fillRect(X(c.x - 6), Y(c.y - 7), 12 * s, 22 * s);
       ctx.fillStyle = L.blanket;
@@ -476,14 +543,9 @@ export class ArsenalRenderer {
       ctx.fillStyle = L.pillow;
       ctx.fillRect(X(c.x - 4), Y(c.y - 6), 8 * s, 4 * s);
     }
-    // Верстак: доски, тиски; ствол в работе — на верстаке, летят искры.
-    if (A.benchTiles.length) {
-      let x0 = Infinity;
-      let x1 = -Infinity;
-      for (const b of A.benchTiles) {
-        x0 = Math.min(x0, b.x);
-        x1 = Math.max(x1, b.x);
-      }
+    // Верстак: доски, тиски.
+    if (A.benchTiles.length && !this.bare) {
+      const [x0, x1] = this.benchSpan(A);
       const by = A.benchTiles[0].y;
       ctx.fillStyle = L.bench;
       ctx.fillRect(X(x0 - h), Y(by - 6), (x1 - x0 + ts) * s, 12 * s);
@@ -492,32 +554,51 @@ export class ArsenalRenderer {
       ctx.fillRect(X(x0 - h), Y(by - 6), (x1 - x0 + ts) * s, 3 * s);
       ctx.fillStyle = L.vise;
       ctx.fillRect(X(x0 - 4), Y(by - 4), 8 * s, 6 * s);
-      if (A.workbench.gun) {
-        const mx = (x0 + x1) / 2;
-        this.gun(ctx, X(mx), Y(by), s, 0, A.workbench.progress < 0.5);
-        if ((now * 7) % 1 < 0.35) {
-          ctx.fillStyle = L.spark;
-          const k = (now * 13) % 1;
-          ctx.fillRect(X(mx + 6 + k * 4), Y(by - 3 - k * 5), 1.5 * s, 1.5 * s);
-          ctx.fillRect(X(mx + 3 - k * 3), Y(by - 5 - k * 3), 1.2 * s, 1.2 * s);
-        }
-        // Полоска готовности.
-        ctx.fillStyle = L.padMark;
-        ctx.fillRect(X(x0 - h), Y(by + 7), (x1 - x0 + ts) * s * A.workbench.progress, 2 * s);
-      }
     }
   }
 
+  /** Крайние тайлы верстака по x. */
+  private benchSpan(A: ArsenalSystem): [number, number] {
+    let x0 = Infinity;
+    let x1 = -Infinity;
+    for (const b of A.benchTiles) {
+      x0 = Math.min(x0, b.x);
+      x1 = Math.max(x1, b.x);
+    }
+    return [x0, x1];
+  }
+
+  /** Работа на верстаке: ствол, искры, полоска готовности. */
+  private repairs(ctx: CanvasRenderingContext2D, v: View, A: ArsenalSystem, ts: number, now: number): void {
+    if (!A.workbench.gun || !A.benchTiles.length) return;
+    const s = v.scale;
+    const X = (x: number) => (x - v.left) * s;
+    const Y = (y: number) => (y - v.top) * s;
+    const [x0, x1] = this.benchSpan(A);
+    // Верстак макета — с высотой: ствол лежит на его крышке.
+    const by = A.benchTiles[0].y - (this.bare ? 8 : 0);
+    const mx = (x0 + x1) / 2;
+    this.gun(ctx, X(mx), Y(by), s, 0, A.workbench.progress < 0.5);
+    if ((now * 7) % 1 < 0.35) {
+      ctx.fillStyle = L.spark;
+      const k = (now * 13) % 1;
+      ctx.fillRect(X(mx + 6 + k * 4), Y(by - 3 - k * 5), 1.5 * s, 1.5 * s);
+      ctx.fillRect(X(mx + 3 - k * 3), Y(by - 5 - k * 3), 1.2 * s, 1.2 * s);
+    }
+    ctx.fillStyle = L.padMark;
+    ctx.fillRect(X(x0 - ts / 2), Y(by + 7), (x1 - x0 + ts) * s * A.workbench.progress, 2 * s);
+  }
+
   /** Пункт боепитания КПП: стопка ящиков по числу комплектов, гранаты — оливковые. */
-  private point(ctx: CanvasRenderingContext2D, x: number, y: number, s: number, kits: number, grenades: number): void {
+  private point(ctx: CanvasRenderingContext2D, x: number, y: number, s: number, kits: number, grenades: number, cols = 3): void {
     const ammo = Math.ceil(kits / ARSENAL.perCrate.ammo);
     const g = Math.ceil(grenades / ARSENAL.perCrate.grenades);
-    const size = 11 * s;
+    const size = L.pile.size * s;
     let k = 0;
     const put = (body: string, lid: string, mark: string) => {
-      const col = k % 3;
-      const row = Math.floor(k / 3);
-      this.box(ctx, x + (col - 1) * size * 1.05, y - row * size * 0.55, size, body, lid, mark);
+      const col = k % cols;
+      const row = Math.floor(k / cols);
+      this.box(ctx, x + (col - (cols - 1) / 2) * size * 1.05, y - row * size * 0.55, size, body, lid, mark);
       k++;
     };
     for (let i = 0; i < ammo; i++) put(L.ammoBox, L.ammoLid, L.ammoMark);

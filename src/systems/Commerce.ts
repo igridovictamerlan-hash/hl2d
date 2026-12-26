@@ -199,7 +199,8 @@ export class Commerce {
 
   /** Оптовая цена штуки (ток., дробная). */
   unit(id: ItemId): number {
-    return (ITEMS[id].price ?? LEDGER.import.perUnit) * COMMERCE.wholesale;
+    // Прейскурант ТС (systems/Earnings): опт идёт за розничной ценой Протектората.
+    return (ITEMS[id].price ?? LEDGER.import.perUnit) * this.ctx.economy.priceIndex(id) * COMMERCE.wholesale;
   }
 
   /** Сколько лавка может потратить на опт сейчас: касса плюс свободный кредит. */

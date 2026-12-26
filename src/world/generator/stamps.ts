@@ -2,7 +2,7 @@ import type { Rect } from '../../core/math';
 import type { Rng } from '../../core/rng';
 import { GENERATOR } from '../../config/generator';
 import { T, SOLID, type TileId } from '../tiles';
-import type { Poi } from '../GameMap';
+import type { Poi, PoiType } from '../GameMap';
 import type { GenGrid } from './GenGrid';
 import type { GateSpec } from './layout';
 
@@ -51,6 +51,8 @@ const TEMPLATE_TILES: Record<string, TileId> = {
   q: T.INTERIOR,
   r: T.INTERIOR,
   m: T.INTERIOR,
+  к: T.INTERIOR,
+  с: T.INTERIOR,
   x: T.INTERIOR,
   v: T.GARDEN,
   h: T.HEDGE,
@@ -68,6 +70,7 @@ const TEMPLATE_TILES: Record<string, TileId> = {
   // Склад Протектората: стеллажи, стойки, верстак, столы и койки — мебель, за которой можно укрыться
   // (BARRIER: не пройти, видно поверх); полы — INTERIOR, крыльцо — бетон.
   S: T.BARRIER,
+  '€': T.BARRIER,
   A: T.BARRIER,
   G: T.BARRIER,
   O: T.BARRIER,
@@ -253,14 +256,14 @@ export interface StampResult {
    * s зал, j гранатный отсек, N мастерская, f выдача, e контора, 1 бытовка, z караулка, Y крыльцо;
    * тюрьма — 6 камеры, 0 караулка, 9 кабинет, & изъятое, 8 двор, < шлюз, ( оружейная, $ допросная, @ приёмная;
    * академия — и тир, э кабинет, л класс, п плац, г кубрик, ы столовая, В вахта, в вестибюль;
-   * больница — ю палаты, й ординаторская, Ф приёмный покой, ё тамбур.
+   * больница — ю палаты, й ординаторская, Ф приёмный покой, ё тамбур; общежитие — к кухня, с душевая.
    */
   areas: Record<string, Rect[]>;
 }
 
 /**
  * Переносит ASCII-шаблон в сетку (с блокировкой), ставит зоны и точки интереса.
- * zoneOf(ch) возвращает id зоны для символа шаблона.
+ * zoneOf(ch) возвращает id зоны для символа шаблона. own — свои места службы вместо общих по символам (Управа).
  */
 export function stampTemplate(
   g: GenGrid,
@@ -269,6 +272,7 @@ export function stampTemplate(
   y0: number,
   zoneOf: (ch: string, x: number, y: number) => number,
   pois: Poi[],
+  own?: Readonly<Record<string, PoiType>>,
 ): StampResult {
   const h = rows.length;
   const w = rows[0].length;
@@ -294,7 +298,7 @@ export function stampTemplate(
       if (ch === 'u') pois.push({ type: 'cwu_store', x: x0 + x, y: y0 + y });
       if (ch === 'H') pois.push({ type: 'cwu_head_desk', x: x0 + x, y: y0 + y });
       if (ch === 'J') pois.push({ type: 'cwu_hire', x: x0 + x, y: y0 + y });
-      const ap = ARSENAL_POIS[ch] ?? PRISON_POIS[ch] ?? ACADEMY_POIS[ch] ?? HOSPITAL_POIS[ch];
+      const ap = own ? own[ch] : ARSENAL_POIS[ch] ?? PRISON_POIS[ch] ?? ACADEMY_POIS[ch] ?? HOSPITAL_POIS[ch];
       if (ap) pois.push({ type: ap, x: x0 + x, y: y0 + y });
     }
   }
@@ -330,7 +334,7 @@ export function stampTemplate(
   const rooms = regions('r');
   const commons = regions('m');
   const areas: Record<string, Rect[]> = {};
-  for (const mark of 'lneapsfzNYj1609&8<($@иэлпгыВвюйФё') if (rows.some((r) => r.includes(mark))) areas[mark] = regions(mark);
+  for (const mark of 'lneapsfzNYj1609&8<($@иэлпгыВвюйФёкс') if (rows.some((r) => r.includes(mark))) areas[mark] = regions(mark);
 
   // Выходы: группы проходимых клеток на краях шаблона.
   const exits: Exit[] = [];
@@ -472,6 +476,70 @@ export function carveConnectorChecked(g: GenGrid, exit: Exit, maxLen: number): b
   if (carveConnector(g, exit, maxLen) && g.maxRunIn(area) <= GENERATOR.alley.maxStraight) return true;
   g.restore(snap);
   return false;
+}
+
+/**
+ * Вход в город за проходной КПП (GENERATOR.checkpoints.exit). exits — выходы проходной в сторону города, axisY — ряд её
+ * оси. Двери у проспекта выходят на площадку перед фасадом; дальше на проспекте — бетонные блоки. Боковые выходы идут
+ * в переулок, а где его рядом нет — коротким коленом на проспект: ни один не остаётся тупиком. zoneAt — зона проспекта
+ * в тайле (-1 — не проспект): площадка — часть проспекта. Где каждый выход открывается в город — POI city_exit (по ним
+ * расходятся звенья штурма и встаёт заслон, WarSystem).
+ */
+export function carveCityEntrance(g: GenGrid, exits: readonly Exit[], axisY: number, zoneAt: (x: number, y: number) => number, pois: Poi[]): void {
+  const C = GENERATOR.checkpoints.exit;
+  if (!exits.length) return;
+  const dx = exits[0].dx;
+  const wall = exits[0].tiles[0].x;
+  // Зона проспекта у проходной — для площадки (проспект может начаться на тайл-другой дальше).
+  let avenue = -1;
+  for (let s = 1; s <= C.forecourt + 4 && avenue < 0; s++) avenue = zoneAt(wall + dx * s, axisY);
+  const open = (x: number, y: number, street: boolean) => {
+    if (!g.inside(x, y) || g.isLocked(x, y) || g.passable(x, y)) return;
+    g.set(x, y, street ? T.STREET : T.FLOOR);
+    if (street && avenue >= 0) g.zones[y * g.w + x] = avenue;
+  };
+  for (let s = 1; s <= C.forecourt; s++) for (let r = C.rows[0]; r <= C.rows[1]; r++) open(wall + dx * s, axisY + r, true);
+  for (const e of exits) {
+    const y0 = e.tiles[0].y;
+    const y1 = e.tiles[e.tiles.length - 1].y;
+    const ym = (y0 + y1) >> 1;
+    if (y1 >= axisY + C.rows[0] && y0 <= axisY + C.rows[1]) {
+      pois.push({ type: 'city_exit', x: wall + dx * 2, y: ym });
+      continue;
+    }
+    if (carveConnectorChecked(g, e, C.flankMax)) {
+      // Устье — где проход расступается: переулок сверху или снизу.
+      let s = 1;
+      while (s < C.flankMax && !g.passable(wall + dx * s, y0 - 1) && !g.passable(wall + dx * s, y1 + 1)) s++;
+      pois.push({ type: 'city_exit', x: wall + dx * s, y: ym });
+      continue;
+    }
+    // Колено: от двери до поворота и вдоль фасада к проспекту.
+    const up = y0 < axisY;
+    for (let s = 1; s <= C.flankTurn[1]; s++) for (const t of e.tiles) open(wall + dx * s, t.y, false);
+    for (let s = C.flankTurn[0]; s <= C.flankTurn[1]; s++) {
+      for (let y = up ? y1 : y0; y !== axisY; y += up ? 1 : -1) {
+        if (zoneAt(wall + dx * s, y) >= 0) break;
+        open(wall + dx * s, y, false);
+      }
+    }
+    let y = ym;
+    const xm = wall + dx * ((C.flankTurn[0] + C.flankTurn[1]) >> 1);
+    while (y !== axisY && zoneAt(xm, y) < 0) y += up ? 1 : -1;
+    pois.push({ type: 'city_exit', x: xm, y });
+  }
+  // Блоки: только на свободном асфальте, не ближе 2 тайлов к другой преграде сверху и снизу (или вплотную к ней).
+  for (const [s, r] of C.blocks) {
+    const x = wall + dx * s;
+    const y = axisY + r;
+    let ok = true;
+    for (let ox = -2; ok && ox <= 2; ox++) for (let oy = -2; oy <= 3; oy++) if (!g.passable(x + ox, y + oy) || g.isLocked(x + ox, y + oy)) ok = false;
+    if (!ok) continue;
+    for (const oy of [0, 1]) {
+      g.set(x, y + oy, T.BARRIER);
+      g.locked[(y + oy) * g.w + x] = 1;
+    }
+  }
 }
 
 /**

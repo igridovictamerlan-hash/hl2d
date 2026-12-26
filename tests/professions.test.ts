@@ -41,7 +41,7 @@ function calm(sim: Sim): void {
 
 describe('профессии ТС: цепочка снабжения', () => {
   test('докер везёт ящики с пирса на склад штаба ТС, курьер несёт рационы на склад будки', { timeout: 240_000 }, () => {
-    const sim = makeSim(12345);
+    const sim = makeSim(12347);
     calm(sim);
     const labor = sim.labor;
     const S = sim.ctx.supply;
@@ -67,7 +67,7 @@ describe('профессии ТС: цепочка снабжения', () => {
   });
 
   test('без рационов на складе будки раздатчик не выдаёт', () => {
-    const sim = makeSim(12345);
+    const sim = makeSim(12347);
     const eco = sim.economy;
     eco.open = true;
     eco.rationStock = 0;
@@ -83,7 +83,7 @@ describe('профессии ТС: цепочка снабжения', () => {
   });
 
   test('будка раздачи берёт только коробку с рационами: за товар лавки курьеру не платят', () => {
-    const sim = makeSim(12345);
+    const sim = makeSim(12347);
     const labor = sim.labor;
     const eco = sim.economy;
     const courier = createCharacter(sim.entities, sim.ctx.rng, 'cwu', labor.boothDrop.x, labor.boothDrop.y);
@@ -110,7 +110,7 @@ describe('профессии ТС: цепочка снабжения', () => {
   });
 
   test('уборщик убирает мусор за плату, поднадзорный тоже; отброс находит в мусоре чаще', { timeout: 120_000 }, () => {
-    const sim = makeSim(12345);
+    const sim = makeSim(12347);
     calm(sim);
     const labor = sim.labor;
     const pile = labor.trash[0];
@@ -142,7 +142,7 @@ describe('профессии ТС: цепочка снабжения', () => {
   });
 
   test('медик ТС лечит гражданина за плату, сотрудника ВС — бесплатно', () => {
-    const sim = makeSim(12345);
+    const sim = makeSim(12347);
     const m = createCharacter(sim.entities, sim.ctx.rng, 'cwu', 100, 100);
     equipKit(m, 'cwu_medic', sim.ctx);
     m.profession = 'cwu_medic';
@@ -164,7 +164,7 @@ describe('профессии ТС: цепочка снабжения', () => {
   });
 
   test('в городе ТС работают сами: завод, доставка, уборка, раздача', { timeout: 120_000 }, () => {
-    const sim = makeSim(12345);
+    const sim = makeSim(12347);
     calm(sim);
     spawnPopulation(sim.ctx, 20);
     // Выданных за раздачу (список сбрасывается к следующей) — максимум за всё время.
@@ -187,7 +187,7 @@ describe('профессии ТС: цепочка снабжения', () => {
 
 describe('лоялисты', () => {
   test('лоялист встаёт в очередь перед гражданином и бегает без нарушения', () => {
-    const sim = makeSim(12345);
+    const sim = makeSim(12347);
     const eco = sim.economy;
     eco.open = true;
     const p = poiWorld(sim.ctx, 'plaza_center')!;
@@ -216,7 +216,7 @@ describe('лоялисты', () => {
   });
 
   test('/охрана: доверенному лоялисту двое патрульных ВС идут в сопровождение', { timeout: 60_000 }, () => {
-    const sim = makeSim(12345);
+    const sim = makeSim(12347);
     calm(sim);
     const p = poiWorld(sim.ctx, 'plaza_center')!;
     const player = createCharacter(sim.entities, sim.ctx.rng, 'citizen', p.x, p.y, true);
@@ -246,7 +246,7 @@ describe('лоялисты', () => {
 
 describe('граждане: вор, поднадзорные', () => {
   test('карманная кража — только со спины; ВС, увидевший вора после кражи, задерживает за кражу', () => {
-    const sim = makeSim(12345);
+    const sim = makeSim(12347);
     const p = poiWorld(sim.ctx, 'plaza_center')!;
     const victim = createCharacter(sim.entities, sim.ctx.rng, 'citizen', p.x, p.y);
     victim.money = 30;
@@ -271,7 +271,7 @@ describe('граждане: вор, поднадзорные', () => {
   });
 
   test('взлом раздатчика: только когда окно закрыто и есть отмычка', () => {
-    const sim = makeSim(12345);
+    const sim = makeSim(12347);
     const eco = sim.economy;
     const thief = createCharacter(sim.entities, sim.ctx.rng, 'citizen', eco.window.x, eco.window.y);
     thief.profession = 'thief';
@@ -287,7 +287,7 @@ describe('граждане: вор, поднадзорные', () => {
   });
 
   test('NPC-воры сами обворовывают прохожих в городе', { timeout: 240_000 }, () => {
-    const sim = makeSim(12345);
+    const sim = makeSim(12347);
     calm(sim);
     // На большой карте 25 жителей редко встречаются — воров и прохожих побольше.
     spawnPopulation(sim.ctx, 60);
@@ -297,7 +297,7 @@ describe('граждане: вор, поднадзорные', () => {
   });
 
   test('поднадзорных ВС не проверяет', () => {
-    const sim = makeSim(12345);
+    const sim = makeSim(12347);
     const p = poiWorld(sim.ctx, 'plaza_center')!;
     const v = createCharacter(sim.entities, sim.ctx.rng, 'vort', p.x + 60, p.y);
     const cp = createCharacter(sim.entities, sim.ctx.rng, 'cp', p.x, p.y);

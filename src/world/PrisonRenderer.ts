@@ -9,6 +9,7 @@ import { ARSENAL, ARSENAL_LOOK as AL } from '../config/arsenal';
 import { WEAPONS, type WeaponId } from '../config/items';
 import { RENDER } from '../config/render';
 import { T } from './tiles';
+import { BakeCache } from './bake';
 
 const DASH = [6, 4];
 const NO_DASH: number[] = [];
@@ -19,13 +20,21 @@ const NO_DASH: number[] = [];
  * койки, стол и шкафчики караулки; стол начальника с лампой, ковёр, шкаф, знамя; стол допросной с
  * лампой и стульями; стеллажи изъятого; оружейная — стойки со стволами (сколько в запасе) и стеллажи с
  * ящиками патронов и гранат, огонёк замка на двери; решётки шлюза и разметка; двор — посадочная площадка
- * (кромка, круг, места сброса, мачты, мигающие маяки); надписи по трафарету. Без save/restore: повороты
- * через setTransform, в конце — единичная матрица.
+ * (кромка, круг, места сброса, мачты, мигающие маяки); надписи по трафарету. Неподвижное запечено в два холста — двор и
+ * помещения (BakeCache, как у склада), под крышей помещения не рисуются. Без save/restore: повороты через setTransform,
+ * в конце — единичная матрица.
  */
 export class PrisonRenderer {
   private glow: HTMLCanvasElement | null = null;
   private font = '';
   private fontScale = -1;
+
+  /** Стены, двери и неподвижную мебель рисует макет дома (world/interior) — здесь только разметка, надписи и запасы. */
+  bare = false;
+
+  /** Точку мира целиком закрывает крыша (Game — RoofLayer.roofAlpha). */
+  hidden: (x: number, y: number) => boolean = () => false;
+  private readonly bake = new BakeCache<'yard' | 'rooms'>();
 
   /** Пол тюрьмы и всё, что на нём (до персонажей). */
   drawGround(ctx: CanvasRenderingContext2D, v: View, P: PrisonSystem, cells: readonly Cell[], map: GameMap, evidence: number, now: number): void {
@@ -34,18 +43,37 @@ export class PrisonRenderer {
     const s = v.scale;
     if ((r.x + r.w - v.left) * s < 0 || (r.y + r.h - v.top) * s < 0 || (r.x - v.left) * s > v.width || (r.y - v.top) * s > v.height) return;
     const ts = map.tileSize;
-    this.floorMarks(ctx, v, P);
-    this.pad(ctx, v, P, ts, now);
-    for (const c of cells) if (c.prison) this.cell(ctx, v, c, ts);
-    this.reception(ctx, v, P, map);
-    this.guardroom(ctx, v, P, map);
-    this.office(ctx, v, P, map);
-    this.interrogation(ctx, v, P);
-    this.evidence(ctx, v, P, map, evidence);
-    this.armory(ctx, v, P, map, now);
-    for (const d of P.sallyDoors) this.grate(ctx, v, d, ts);
-    ctx.setTransform(1, 0, 0, 1, 0, 0);
-    this.labels(ctx, v, P);
+    const y = P.padRect;
+    if (y) this.bake.draw(ctx, v, 'yard', { x0: y.x - 6, y0: y.y - 6, x1: y.x + y.w + 6, y1: y.y + y.h + 6 }, y, (g, w) => {
+      this.pad(g, w, P, ts);
+      this.labels(g, w, P, true);
+    });
+    this.beaconLamps(ctx, v, P, now);
+    if (!P.rooms.some((q) => q.kind !== 'yard' && !this.hidden(q.x + q.w / 2, q.y + q.h / 2))) return;
+    this.bake.draw(ctx, v, 'rooms', { x0: r.x, y0: r.y, x1: r.x + r.w, y1: r.y + r.h }, this.stockSign(P, evidence), (g, w) => {
+      this.floorMarks(g, w, P);
+      if (!this.bare) {
+        for (const c of cells) if (c.prison) this.cell(g, w, c, ts);
+        this.guardroom(g, w, P, map);
+        this.interrogation(g, w, P);
+      }
+      this.reception(g, w, P, map);
+      this.office(g, w, P, map);
+      this.evidence(g, w, P, map, evidence);
+      this.armory(g, w, P, map);
+      g.setTransform(1, 0, 0, 1, 0, 0);
+      this.labels(g, w, P, false);
+    });
+    this.armoryLock(ctx, v, P, now);
+    if (!this.bare) for (const d of P.sallyDoors) this.grate(ctx, v, d, ts);
+  }
+
+  /** Запасы оружейной, мешки изъятого, макет ли дом — одним числом: сменилось — помещения запечь заново. */
+  private stockSign(P: PrisonSystem, evidence: number): number {
+    const r = P.rect!;
+    let h = this.bare ? 1 : 0;
+    for (const n of [r.x, r.y, evidence, P.stock.guns, Math.ceil(P.stock.kits / ARSENAL.perCrate.ammo), Math.ceil(P.stock.grenades / ARSENAL.perCrate.grenades)]) h = Math.imul(h, 131) + n;
+    return h;
   }
 
   /** Мигающие посадочные маяки двора (после света суток). */
@@ -135,8 +163,8 @@ export class PrisonRenderer {
     }
   }
 
-  /** Надписи по трафарету — поверх мебели, у стены помещения. */
-  private labels(ctx: CanvasRenderingContext2D, v: View, P: PrisonSystem): void {
+  /** Надписи по трафарету — поверх мебели, у стены помещения: двора (yard) или остальных. */
+  private labels(ctx: CanvasRenderingContext2D, v: View, P: PrisonSystem, yard: boolean): void {
     const s = v.scale;
     const q = Math.round(s * 8) / 8;
     if (q !== this.fontScale) {
@@ -148,6 +176,7 @@ export class PrisonRenderer {
     ctx.textBaseline = 'middle';
     ctx.fillStyle = L.label;
     for (const r of P.rooms) {
+      if ((r.kind === 'yard') !== yard) continue;
       const label = L.labels[r.kind as PrisonRoomKind];
       if (r.kind === 'yard') {
         if (P.pad) ctx.fillText(label, (P.pad.x - v.left) * s, (P.pad.y + L.padRing + 9 - v.top) * s);
@@ -162,7 +191,7 @@ export class PrisonRenderer {
 
   // ————— Двор-площадка —————
 
-  private pad(ctx: CanvasRenderingContext2D, v: View, P: PrisonSystem, ts: number, now: number): void {
+  private pad(ctx: CanvasRenderingContext2D, v: View, P: PrisonSystem, ts: number): void {
     const r = P.padRect;
     const s = v.scale;
     if (r) {
@@ -231,15 +260,17 @@ export class PrisonRenderer {
       ctx.arc(mx, my, 2.6 * s, 0, Math.PI * 2);
       ctx.fill();
     }
-    // Посадочные маяки — мигают поочерёдно.
+    ctx.fillStyle = AL.beaconBase;
+    for (const b of P.beacons) ctx.fillRect((b.x - 5 - v.left) * s, (b.y - 5 - v.top) * s, 10 * s, 10 * s);
+  }
+
+  /** Лампы посадочных маяков — мигают поочерёдно. */
+  private beaconLamps(ctx: CanvasRenderingContext2D, v: View, P: PrisonSystem, now: number): void {
+    const s = v.scale;
     P.beacons.forEach((b, i) => {
-      const bx = (b.x - v.left) * s;
-      const by = (b.y - v.top) * s;
-      ctx.fillStyle = AL.beaconBase;
-      ctx.fillRect(bx - 5 * s, by - 5 * s, 10 * s, 10 * s);
       ctx.fillStyle = this.blink(now, i) ? AL.beaconOn : AL.beaconOff;
       ctx.beginPath();
-      ctx.arc(bx, by, 3 * s, 0, Math.PI * 2);
+      ctx.arc((b.x - v.left) * s, (b.y - v.top) * s, 3 * s, 0, Math.PI * 2);
       ctx.fill();
     });
   }
@@ -315,7 +346,7 @@ export class PrisonRenderer {
     const Y = (y: number) => (y - v.top) * s;
     // Стойка оформления: корпус, столешница, монитор и бумаги у дежурного, стекло — к задержанному.
     const c = this.bbox(P.counter, ts);
-    if (c) {
+    if (c && !this.bare) {
       this.rect(ctx, X(c.x + 1), Y(c.y + 1), (c.w - 2) * s, (c.h - 2) * s, L.counter);
       ctx.fillStyle = L.counterTop;
       ctx.fillRect(X(c.x + 3), Y(c.y + 3), (c.w - 6) * s, (c.h - 6) * s);
@@ -340,7 +371,7 @@ export class PrisonRenderer {
     }
     // Скамья для ожидающих: сиденье на ножках.
     const b = this.bbox(P.benches, ts);
-    if (b) {
+    if (b && !this.bare) {
       const vertical = b.h > b.w;
       if (vertical) {
         this.rect(ctx, X(b.x + 3), Y(b.y + 1), (b.w - 6) * s, (b.h - 2) * s, L.bench);
@@ -444,7 +475,7 @@ export class PrisonRenderer {
     const Y = (y: number) => (y - v.top) * s;
     ctx.strokeStyle = L.outline;
     ctx.lineWidth = s;
-    if (room) {
+    if (room && !this.bare) {
       // Ковёр посередине, шкаф с делами в углу.
       const rw = room.w * 0.5;
       const rh = room.h * 0.5;
@@ -457,15 +488,17 @@ export class PrisonRenderer {
     }
     const d = this.bbox(P.deskTiles, ts);
     if (d) {
-      this.rect(ctx, X(d.x + 1), Y(d.y + 2), (d.w - 2) * s, (d.h - 4) * s, L.desk);
-      ctx.fillStyle = L.deskTop;
-      ctx.fillRect(X(d.x + 2), Y(d.y + 3), (d.w - 4) * s, 2 * s);
-      ctx.fillStyle = L.paper;
-      ctx.fillRect(X(d.x + d.w * 0.3), Y(d.y + d.h / 2 - 3), 7 * s, 6 * s);
-      ctx.fillStyle = L.lamp;
-      ctx.beginPath();
-      ctx.arc(X(d.x + d.w * 0.78), Y(d.y + d.h / 2), 2.5 * s, 0, Math.PI * 2);
-      ctx.fill();
+      if (!this.bare) {
+        this.rect(ctx, X(d.x + 1), Y(d.y + 2), (d.w - 2) * s, (d.h - 4) * s, L.desk);
+        ctx.fillStyle = L.deskTop;
+        ctx.fillRect(X(d.x + 2), Y(d.y + 3), (d.w - 4) * s, 2 * s);
+        ctx.fillStyle = L.paper;
+        ctx.fillRect(X(d.x + d.w * 0.3), Y(d.y + d.h / 2 - 3), 7 * s, 6 * s);
+        ctx.fillStyle = L.lamp;
+        ctx.beginPath();
+        ctx.arc(X(d.x + d.w * 0.78), Y(d.y + d.h / 2), 2.5 * s, 0, Math.PI * 2);
+        ctx.fill();
+      }
       // Знамя Протектората на стене за столом.
       if (room) {
         const cx = room.x + room.w / 2;
@@ -550,7 +583,7 @@ export class PrisonRenderer {
 
   // ————— Оружейная —————
 
-  private armory(ctx: CanvasRenderingContext2D, v: View, P: PrisonSystem, map: GameMap, now: number): void {
+  private armory(ctx: CanvasRenderingContext2D, v: View, P: PrisonSystem, map: GameMap): void {
     const s = v.scale;
     const X = (x: number) => (x - v.left) * s;
     const Y = (y: number) => (y - v.top) * s;
@@ -597,7 +630,13 @@ export class PrisonRenderer {
         }
       }
     }
-    // Огонёк замка у двери: красный — заперто, зелёный — открыто, выбита — искрит.
+  }
+
+  /** Огонёк замка у двери оружейной: красный — заперто, зелёный — открыто, выбита — искрит. */
+  private armoryLock(ctx: CanvasRenderingContext2D, v: View, P: PrisonSystem, now: number): void {
+    const s = v.scale;
+    const X = (x: number) => (x - v.left) * s;
+    const Y = (y: number) => (y - v.top) * s;
     const d = P.armoryDoor;
     const f = P.armoryFront;
     if (d && f) {

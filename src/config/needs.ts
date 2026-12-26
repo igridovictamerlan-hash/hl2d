@@ -19,7 +19,7 @@ export const NEEDS = {
    */
   tobacco: {
     share: 0.45, cpShare: 0.55, decay: 0.15, want: 45, refill: 55, craving: 15, smokeTime: 12,
-    states: ['walk', 'idle', 'barrel', 'bench', 'chat', 'queue', 'listen', 'notice', 'cards', 'post', 'patrol', 'follow', 'guard'] as readonly string[],
+    states: ['walk', 'idle', 'barrel', 'bench', 'lounge', 'chat', 'queue', 'listen', 'notice', 'cards', 'post', 'patrol', 'follow', 'guard'] as readonly string[],
   },
   /** Гигиена: у всех; дома с мылом — моется (+refill, кусок мыла уходит). Ниже want — пора купить мыло. */
   hygiene: { decay: 0.025, want: 35, refill: 100 },

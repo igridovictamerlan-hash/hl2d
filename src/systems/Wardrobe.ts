@@ -27,6 +27,11 @@ export class Wardrobe {
   /** Достаток жителя: полоса его дома (особняк — богатый), без дома — где стоит. */
   tierOf(c: Character): ClothTier {
     const d = c.home !== undefined && c.home !== null ? this.ctx.housing?.dwellings[c.home] : undefined;
+    // Домохозяйства: по достатку семьи, а не по району; бездомный — в обносках.
+    const hh = this.ctx.households?.enabled ? this.ctx.households : null;
+    if (hh?.homeless(c)) return 'poor';
+    const own = d && hh?.of(d.id);
+    if (own && own.wealth !== 'common') return own.wealth;
     if (d?.kind === 'villa') return 'rich';
     const at = d?.spots[0] ?? c;
     const band = this.ctx.map.districtAtWorld(at.x, at.y);

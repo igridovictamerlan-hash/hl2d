@@ -93,7 +93,8 @@ describe('попадания: зоны, броня, кровотечение', (
     const v = createCharacter(sim.entities, sim.ctx.rng, 'citizen', p.x + 30, p.y, true);
     v.inventory.add('medkit', 1);
     sim.combat.applyHit(v, 'usp', 'leg', shooter);
-    sim.combat.update(1 / 60);
+    // Секунда: с попаданиями телом (HL2D_IMPACT=1) шаткость от пули успевает пройти — остаётся хромота.
+    for (let k = 0; k < 60; k++) sim.combat.update(1 / 60);
     expect(v.speedMul).toBeCloseTo(HITS.limp, 5);
     expect(sim.combat.startBandage(v)).toBe(true);
     expect(sim.combat.canFire(v)).toBe(false);

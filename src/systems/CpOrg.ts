@@ -271,7 +271,7 @@ export function orgStaff(ctx: AiContext, viewer: Character): OrgMember[] {
     if (!c.alive || c.faction !== 'cp') continue;
     const u = cpUnit(c.rank);
     const slot = S.slotOf(c);
-    const post = slot ? postName(slot.spec) : c.cadet ? 'академия' : S.reserve.includes(c) ? 'резерв академии' : 'без должности';
+    const post = slot ? postName(slot.spec) : c.cadet ? 'академия' : S.reserve.includes(c) ? (ctx.deployment?.enabled ? 'резерв, наряд в городе' : 'резерв академии') : 'без должности';
     const up = promoteSlot(ctx, viewer, c);
     const down = demotePlan(ctx, viewer, c);
     out.push({

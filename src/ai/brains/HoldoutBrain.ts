@@ -7,9 +7,11 @@ import type { Rng } from '../../core/rng';
 import type { BuildingPlan, Exit, Response } from '../../systems/Response';
 import { Mover } from '../Mover';
 import { Gunner } from '../Gunner';
+import { Tactician } from '../Tactics';
 import { faceMovement, turnTowards } from '../facing';
 import { CHARACTER } from '../../config/entities';
 import { RESPONSE } from '../../config/response';
+import { GANGS } from '../../config/gangs';
 
 type Phase = 'enter' | 'hold' | 'escape' | 'surrender';
 
@@ -30,10 +32,21 @@ export class HoldoutBrain implements Brain {
   out = false;
   private spot: Vec2;
   private face = 0;
+  /** Его комната (номер в плане); когда и после какого ранения снова сменить место (GANGS.life.shift). */
+  private room: number;
+  private shiftAt = 0;
+  private shiftHurt = 0;
   private started = -1;
   private escapeAt = 0;
+  /** Перевес ВС (RESPONSE.bolt): когда проверить снова; прорывается ли и куда бежит. */
+  private boltAt = 0;
+  private bolting = false;
+  private flee: Vec2 | null = null;
   private exit: Exit | null = null;
   private repath = 0;
+  /** Свой засевший тяжело ранен в этом же доме — оттащить и поднять (Tactician.rescue); потом — назад на место. */
+  private readonly aid = new Tactician();
+  private aiding = false;
 
   constructor(private readonly response: Response, readonly plan: BuildingPlan, readonly entry: Exit, readonly saved: Brain | null, rng: Rng, slot = 0) {
     this.gunner = new Gunner(rng);
@@ -60,7 +73,32 @@ export class HoldoutBrain implements Brain {
       }
     }
     this.spot = best;
+    this.room = plan.rooms.indexOf(far);
     this.face = Math.atan2(far.cy - best.y, far.cx - best.x);
+  }
+
+  /**
+   * Не сидит мишенью в одном углу (GANGS.life): ранили или бой затянулся — на другую точку комнаты, не ближе move px от
+   * прежней, с шансом other — в соседнюю комнату. Врага, который ждёт его в том же углу, встречает с другой стороны.
+   */
+  private relocate(self: Character, ctx: AiContext, fighting: boolean): void {
+    const L = GANGS.life;
+    const now = ctx.combat.now;
+    const hit = self.lastHurt > this.shiftHurt && now - self.lastHurt < 1;
+    if (!hit && (!fighting || now < this.shiftAt)) return;
+    this.shiftHurt = self.lastHurt;
+    this.shiftAt = now + ctx.rng.range(L.shift[0], L.shift[1]);
+    const here = this.plan.rooms[this.room];
+    const links = [...here.links.keys()];
+    const id = links.length && ctx.rng.chance(L.other) ? ctx.rng.pick(links) : this.room;
+    const r = this.plan.rooms[id];
+    const spots = r.spots.filter((p) => Math.hypot(p.x - self.x, p.y - self.y) >= L.move);
+    if (!spots.length) return;
+    this.spot = ctx.rng.pick(spots);
+    this.room = id;
+    this.face = Math.atan2(r.cy - this.spot.y, r.cx - this.spot.x);
+    this.aiding = true;
+    this.repath = 0;
   }
 
   get stateName(): string {
@@ -113,6 +151,7 @@ export class HoldoutBrain implements Brain {
     if (this.started < 0) {
       this.started = now;
       this.escapeAt = now + H.escapeEvery;
+      this.boltAt = now + RESPONSE.bolt.every;
     }
     if (self.law.phase !== 'none') return;
     if (this.phase === 'surrender') {
@@ -139,24 +178,70 @@ export class HoldoutBrain implements Brain {
         this.mover.stop();
       }
     } else if (this.phase === 'hold') {
-      this.mover.stop();
+      // Свой (засевший в этом же доме) упал — к нему; поднял — назад на своё место.
+      if (this.aid.rescue(self, ctx, this.gunner, this.mover, dt, Infinity, (o) => o.brain instanceof HoldoutBrain && o.brain.plan === this.plan)) {
+        this.aiding = true;
+        this.mover.update(self, ctx, dt);
+        if (!this.gunner.look(self, ctx, dt)) faceMovement(self, ctx, dt);
+        return;
+      }
+      if (self.gang >= 0 && ctx.gangs?.life) this.relocate(self, ctx, fighting);
+      if (this.aiding) {
+        if (Math.hypot(this.spot.x - self.x, this.spot.y - self.y) < 12 || this.mover.status === 'failed') this.aiding = false;
+        else this.goTo(self, ctx, this.spot, dt);
+      }
+      if (!this.aiding) this.mover.stop();
+      // Перевес ВС — прорыв через выход, где их меньше, и бегом прочь (даже под огнём).
+      if (now >= this.boltAt) {
+        this.boltAt = now + RESPONSE.bolt.every;
+        const bp = this.response.boltPlan(this.plan, self);
+        const brave = ctx.relations?.enabled ? ctx.relations.persona(self).brave : 0.5;
+        if (bp && ctx.rng.chance(RESPONSE.bolt.chance * (1.4 - brave))) {
+          this.exit = bp.exit;
+          this.flee = bp.to;
+          this.bolting = true;
+          this.phase = 'escape';
+          this.mover.speed = CHARACTER.runSpeed;
+          this.repath = 0;
+          self.say(ctx.rng.pick(RESPONSE.lines.bolt), ctx.law.now, 2);
+          this.response.bolt(self, this.plan);
+        }
+      }
       // Выход без поста — уйти через него.
       if (now >= this.escapeAt) {
         this.escapeAt = now + H.escapeEvery;
         const e = this.response.openExit(this.plan, self);
-        if (e && !fighting && ctx.rng.chance(H.escape)) {
+        if (e && !fighting && this.phase === 'hold' && ctx.rng.chance(H.escape)) {
           this.exit = e;
           this.phase = 'escape';
           this.mover.speed = CHARACTER.runSpeed;
         }
       }
     } else if (this.phase === 'escape') {
+      // Пути к точке бегства нет: сперва — просто прочь от двери; уже на улице — бежать своим ходом (Response.runOff).
+      if (this.mover.status === 'failed') {
+        const outside = this.response.buildingAt(self.x, self.y) !== this.plan.id;
+        if (this.flee) {
+          this.flee = null;
+          this.repath = 0;
+        } else if (outside) {
+          this.response.escaped(self);
+          this.finish(self);
+          if (this.bolting) this.response.runOff(self);
+          return;
+        } else {
+          this.phase = 'hold';
+          this.repath = 0;
+        }
+      }
       const e = this.exit!;
-      const far = { x: e.out.x + e.nx * 220, y: e.out.y + e.ny * 220 };
+      const far = this.flee ?? { x: e.out.x + e.nx * 220, y: e.out.y + e.ny * 220 };
       this.goTo(self, ctx, Math.hypot(e.out.x - self.x, e.out.y - self.y) > 30 && this.response.buildingAt(self.x, self.y) === this.plan.id ? e.out : far, dt);
       if (this.response.buildingAt(self.x, self.y) !== this.plan.id && Math.hypot(far.x - self.x, far.y - self.y) < 60) {
         this.response.escaped(self);
         this.finish(self);
+        // Прорвался — бегом ещё дальше от ВС, а не назад к своему дому.
+        if (this.bolting) this.response.runOff(self);
         return;
       }
       if (this.mover.status === 'failed') {

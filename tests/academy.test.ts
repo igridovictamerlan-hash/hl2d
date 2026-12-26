@@ -48,7 +48,7 @@ describe('академия ВС: здание', () => {
       expect(map.poisOf('academy_target').length).toBe(3);
       expect(map.poisOf('academy_lane').length).toBe(3);
       expect(map.poisOf('academy_post').length).toBe(2);
-      expect(map.poisOf('academy_bunk').length).toBeGreaterThanOrEqual(7);
+      expect(map.poisOf('academy_bunk').length).toBe(15);
     }
   });
 
@@ -176,10 +176,61 @@ describe('академия ВС: учёба', () => {
 });
 
 describe('штатное расписание ВС', () => {
+  test('переброска из Центра: штат ниже нормы — прибывают рекруты на вакансии RCT, не больше лимита', { timeout: 180_000 }, () => {
+    const sim = makeSim(12345);
+    spawnPopulation(sim.ctx, 20);
+    sim.war.command.paused = true;
+    // Проверяем переброску, а не бои: без вылазок подполья (иначе исход «вернулся ли штат» — дело случая).
+    sim.insurgency.paused = true;
+    const S = sim.staffing;
+    const R = STAFFING.reinforce;
+    // Нормальный штат — переброски нет.
+    S.reinforce = true;
+    run(sim, R.firstAfter + 2);
+    expect(S.stats.drafted).toBe(0);
+    // Погибли все рекруты — штат ниже нормы.
+    const rct = S.slots.filter((s) => s.holder && cpUnit(s.spec.rank).unit === 'rct').map((s) => s.holder!);
+    for (const c of rct) sim.combat.damage(c, 9999, null);
+    expect(S.staffed).toBeLessThan(R.below);
+    const before = new Set(sim.entities.list.filter((c) => c.faction === 'cp'));
+    run(sim, STAFFING.every + 1, () => S.stats.drafted > 0);
+    expect(S.stats.drafted).toBeGreaterThanOrEqual(R.group[0]);
+    expect(S.stats.drafted).toBeLessThanOrEqual(R.group[1]);
+    // Новые люди — RCT на должностях из штатного расписания, со своим мозгом по роли.
+    const fresh = sim.entities.list.filter((c) => c.faction === 'cp' && c.alive && !before.has(c));
+    expect(fresh.length).toBe(S.stats.drafted);
+    for (const c of fresh) {
+      expect(cpUnit(c.rank).unit).toBe('rct');
+      expect(S.slotOf(c)).not.toBeNull();
+      expect(c.role?.kind).not.toBe('reserve');
+    }
+    expect(sim.log.some((l) => l.includes('переброска из Центра'))).toBe(true);
+    // Следующая группа — не раньше every с; до нормы — пока есть вакансии RCT и лимит суток.
+    const first = S.stats.drafted;
+    run(sim, R.every - STAFFING.every * 2);
+    expect(S.stats.drafted).toBe(first);
+    run(sim, R.every * 6);
+    expect(S.stats.drafted).toBeLessThanOrEqual(R.perDay);
+    // Штат вернулся к норме (с точностью до одной группы: за время прогона могли и погибнуть).
+    expect(S.staffed).toBeGreaterThanOrEqual(R.below - R.group[1] / S.slots.length - 0.01);
+  });
+
+  test('без переброски (выключена) ВС пополняет только академия', { timeout: 60_000 }, () => {
+    const sim = makeSim(12345);
+    spawnPopulation(sim.ctx, 20);
+    sim.war.command.paused = true;
+    const S = sim.staffing;
+    for (const s of S.slots.filter((x) => x.holder && cpUnit(x.spec.rank).unit === 'rct')) sim.combat.damage(s.holder!, 9999, null);
+    run(sim, STAFFING.reinforce.firstAfter + STAFFING.reinforce.every);
+    expect(S.stats.drafted).toBe(0);
+  });
+
   test('погибший ВС не возрождается — должность занимает младший по званию, цепочка вниз', { timeout: 120_000 }, () => {
     const sim = makeSim(12345);
     spawnPopulation(sim.ctx, 20);
     sim.war.command.paused = true;
+    // Цепочку повышений проверяем без вылазок подполья: в бою кандидаты заняты, приказ ждёт — исход дело случая.
+    sim.insurgency.paused = true;
     const S = sim.staffing;
     const ofc = sim.entities.list.find((c) => c.alive && c.faction === 'cp' && cpUnit(c.rank).unit === 'ofc')!;
     const name = ofc.name;
@@ -199,8 +250,9 @@ describe('штатное расписание ВС', () => {
     expect(sgt.role?.kind).toBe('officer');
     expect((sgt.brain as CpBrain).duty).toBe('officer');
     expect(S.vacancies('ofc').length).toBe(0);
-    // Освободилась должность сержанта — дальше по цепочке (через «врио», если баллов мало).
-    run(sim, STAFFING.actingAfter + STAFFING.wait + STAFFING.every * 4);
+    // Освободилась должность сержанта — дальше по цепочке (через «врио», если баллов мало); приказ, как и выше, ждёт,
+    // пока кандидат освободится от дела (на сиде 12345 — 144 с при отведённых 126).
+    run(sim, STAFFING.actingAfter + STAFFING.wait + STAFFING.every * 4 + 180, () => S.vacancies('pcu1').length === 0);
     expect(S.vacancies('pcu1').length).toBe(0);
     // Никто из ВС не возродился (могли погибнуть ещё — но не прибавиться).
     expect(sim.entities.list.filter((c) => c.faction === 'cp' && c.alive).length).toBeLessThanOrEqual(before - 1);

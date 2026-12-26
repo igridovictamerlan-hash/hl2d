@@ -1,6 +1,7 @@
 import type { Character } from '../entities/Character';
 import type { PawnDir } from '../entities/PawnRenderer';
-import { drawPixelFrame, gunHold, newFrame } from '../entities/pixel/pixelPawn';
+import { drawPixelFrame, newFrame } from '../entities/pixel/pixelPawn';
+import { gunStance } from '../entities/pixel/gunStance';
 import { PIXEL } from '../config/pixelPawns';
 import { lookCatalog } from './pixelLooks';
 
@@ -53,7 +54,7 @@ for (const e of lookCatalog()) {
       const f = newFrame();
       f.dir = d;
       const dummy = { x: 0, y: 0, weapon: e.weapon, recoil: 0, kick: 0, facing: a } as unknown as Character;
-      f.gun = gunHold(dummy, false, a);
+      f.gun = gunStance(dummy, a, f.dir, 0);
       const x = cw * i++ + cw / 2;
       shadow(x);
       drawPixelFrame(ctx, e.look, f, x, cy, s);

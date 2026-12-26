@@ -398,7 +398,8 @@ describe('Город реагирует 2.0', () => {
     killer.y = killer.prevY = away.y;
     killer.brain = still();
     sim.entities.rebuildHash();
-    expect(run(sim, 90, () => cs.known)).toBe(true);
+    // Свидетели сперва прячутся, потом идут доносить: сколько это займёт — дело случая, важно, что донесут.
+    expect(run(sim, 200, () => cs.known)).toBe(true);
     expect(witnesses.some((w) => cs.witnesses.has(w.pid))).toBe(true);
     expect(run(sim, 30, () => S.canvasses.length > 0)).toBe(true);
     const cv = S.canvasses[0];

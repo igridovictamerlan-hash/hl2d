@@ -73,6 +73,11 @@ export class CwuHqSystem {
 
   /** Есть ли вакансия (и кем возьмут). */
   vacancy(): ProfessionId | null {
+    return this.vacancies()[0]?.prof ?? null;
+  }
+
+  /** Все вакансии — по убыванию нехватки (пусто — штат укомплектован или горожан мало). */
+  vacancies(): { prof: ProfessionId; gap: number }[] {
     const H = CWU_HQ.hire;
     let workers = 0;
     let citizens = 0;
@@ -85,20 +90,16 @@ export class CwuHqSystem {
       if (c.profession !== 'vendor' && c.profession !== 'canteen_cook') workers++;
       count[c.profession] = (count[c.profession] ?? 0) + 1;
     }
-    if (workers >= this.maxWorkers || citizens <= this.citizensAtStart * H.minCitizenShare) return null;
-    let best: ProfessionId | null = null;
-    let bestGap = 0;
+    if (workers >= this.maxWorkers || citizens <= this.citizensAtStart * H.minCitizenShare) return [];
+    const out: { prof: ProfessionId; gap: number }[] = [];
     for (const [prof, need0] of Object.entries(H.needs) as [ProfessionId, number][]) {
       // Торговля (systems/Commerce): курьеров нужно по числу точек снабжения.
       const com = this.ctx.commerce?.enabled ? this.ctx.commerce : null;
       const need = !com ? need0 : prof === 'courier' ? Math.max(need0, com.couriers) : prof === 'packer' ? Math.max(need0, COMMERCE.packers) : need0;
       const gap = need - (count[prof] ?? 0);
-      if (gap > bestGap) {
-        bestGap = gap;
-        best = prof;
-      }
+      if (gap > 0) out.push({ prof, gap });
     }
-    return best;
+    return out.sort((a, b) => b.gap - a.gap);
   }
 
   /** Встать в очередь к стойке найма. false — очередь полна или штаба нет. */

@@ -16,6 +16,8 @@ export class Input {
   aimDown = false;
   /** Прокрутка колеса мыши за тик (+ вниз, − вверх; колесо оружия). */
   wheel = 0;
+  /** То же в пикселях прокрутки: тачпад шлёт много мелких событий (масштаб камеры, Camera.wheelZoom). */
+  wheelPx = 0;
   /** Мышь над холстом (для курсора-прицела). */
   mouseInside = false;
   /**
@@ -51,6 +53,12 @@ export class Input {
         this.aimDown = true;
         return;
       }
+      // Средняя кнопка — прикладом.
+      if (e.button === 1) {
+        e.preventDefault();
+        this.tap('butt');
+        return;
+      }
       if (e.button !== 0) return;
       this.mouseDown = true;
       this.mousePressed = true;
@@ -66,6 +74,8 @@ export class Input {
       'wheel',
       (e) => {
         this.wheel += Math.sign(e.deltaY);
+        // deltaMode: 0 — пиксели, 1 — строки, 2 — страницы (Firefox с мышью шлёт строки).
+        this.wheelPx += e.deltaY * (e.deltaMode === 0 ? 1 : e.deltaMode === 1 ? 33 : 400);
         e.preventDefault();
       },
       { passive: false },
@@ -148,6 +158,6 @@ export class Input {
     this.pressed.clear();
     this.vpressed.clear();
     this.mousePressed = false;
-    this.wheel = 0;
+    this.wheel = this.wheelPx = 0;
   }
 }

@@ -6,12 +6,36 @@
     <meta name="theme-color" content="#0b0806" />
     <meta name="mobile-web-app-capable" content="yes" />
     <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 16 16%22%3E%3Ccircle cx=%228%22 cy=%228%22 r=%227%22 fill=%22%23ffd36b%22/%3E%3C/svg%3E" />
-    <title>Верхнеречье</title>
+    <title>Project Occupation</title>
+    <!-- Кадры считает сама игра (?hz, src/main.ts): стили должны знать об этом ещё до загрузки игры. -->
+    <script>
+      if (/[?&]hz=/.test(location.search)) document.documentElement.classList.add('paced');
+    </script>
   </head>
   <body>
     <canvas id="game" tabindex="0"></canvas>
     <div id="ui"></div>
-    <div id="loading">Генерация города…</div>
+    <div id="loading">
+      <div class="ld-scan"></div>
+      <div class="ld-box">
+        <div class="ld-radar"><div class="ld-sweep"></div><i style="--x: 30%; --y: 38%"></i><i style="--x: 64%; --y: 26%; --d: 0.9s"></i><i style="--x: 58%; --y: 70%; --d: 1.6s"></i></div>
+        <div class="ld-head">ПРОТЕКТОРАТ · СЛУЖБА УЧЁТА НАСЕЛЕНИЯ</div>
+        <h1 class="ld-title">PROJECT OCCUPATION</h1>
+        <div class="ld-status">
+          <div class="ld-lines">
+            <span>прокладка улиц и кварталов…</span>
+            <span>возведение домов и дворов…</span>
+            <span>расстановка постов ГО…</span>
+            <span>перепись жителей…</span>
+            <span>выдача пайков и удостоверений…</span>
+            <span>проверка комендантского часа…</span>
+          </div>
+        </div>
+        <div class="ld-bar"><b></b></div>
+        <div class="ld-tip" id="loading-tip"></div>
+        <div class="ld-err" id="loading-err"></div>
+      </div>
+    </div>
     <script type="module" src="/src/main.ts"></script>
   </body>
 </html>

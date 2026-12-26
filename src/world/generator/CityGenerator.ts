@@ -13,10 +13,15 @@ import { planLayout, avenueOffsetAt, avenueRects, facadeReach, districtOfX, type
 import { buildBorderWall } from './border';
 import { avenueFrontages, arteryFrontages, buildFacades, constrainAvenueLanes, fillForecourt, placeAvenueDecor, rectFrontages } from './arbat';
 import { Lattice, assignRegions, growMaze, addLoops, finalizeEdges, carveLattice } from './lattice';
-import { stampPlaza, stampTemplate, stampRestricted, stampShop, carveConnector, carveConnectorChecked, carveAccessRoad } from './stamps';
-import { addHomes } from './homes';
+import { stampPlaza, stampTemplate, stampRestricted, stampShop, carveCityEntrance, carveConnector, carveConnectorChecked, carveAccessRoad } from './stamps';
+import { addHomes, addRoomyHomes } from './homes';
+import { houseFrame, planVilla } from './flats';
+import { CELL } from './interiors';
+import { furnishHomes } from './furnishing';
 import { planStreets, carveArteries } from './streets';
-import { NEXUS_TEMPLATE, CWU_HQ_TEMPLATE, ARSENAL_TEMPLATE, PRISON_TEMPLATE, ACADEMY_TEMPLATE, HOSPITAL_TEMPLATE, DORM_TEMPLATE, VILLA_TEMPLATE, faceTemplate, rotateTemplate } from './templates';
+import { NEXUS_TEMPLATE, CWU_HQ_TEMPLATE, ARSENAL_TEMPLATE, PRISON_TEMPLATE, ACADEMY_TEMPLATE, HOSPITAL_TEMPLATE, DORM_TEMPLATE, DORM_ROOMY, VILLA_TEMPLATE, VILLA_ROOMY, faceTemplate, rotateTemplate } from './templates';
+import { addEntry, reserveEntry } from './entry';
+import { PRECINCT_FRONT, PRECINCT_ITEMS, PRECINCT_TEMPLATE, precinctPois } from './precinct';
 import { CHECKPOINTS, checkpointRows, dugoutsOf, isOutlandsGround, pickCheckpointTypes, type SectionChar } from './checkpoints';
 import { addFeatures, removeWallSpikes } from './features';
 import { addSewers } from './sewers';
@@ -42,11 +47,16 @@ export function setHospitalBuilding(on: boolean): void {
   (GENERATOR.hospital as { build: boolean }).build = on;
 }
 
+/** Для тестов: строить ли бар «Перекат» (тестовые города — без него, карта совпадает с прежней побитово). */
+export function setTavernBuilding(on: boolean): void {
+  (GENERATOR.tavern as { build: boolean }).build = on;
+}
+
 /** Печать причин неудачных попыток (для тестов): globalThis.__HL2D_DEBUG_GEN = true. */
 const DEBUG_GEN = (globalThis as { __HL2D_DEBUG_GEN?: boolean }).__HL2D_DEBUG_GEN === true;
 
 export function generateCity(seed: number): GameMap {
-  return addSewers(addDam(addWastes(generateSurface(seed), seed), seed), seed);
+  return addSewers(addDam(addEntry(addWastes(generateSurface(seed), seed)), seed), seed);
 }
 
 /** Город без канализации (несколько попыток, лучшая по требованиям). */
@@ -61,7 +71,7 @@ function generateSurface(seed: number): GameMap {
       const map = generateAttempt(seed, attempt);
       const problems = validateMap(map);
       const excess = Math.max(0, map.stats!.longestAlleyRun - maxRun);
-      if (problems.length === 0 && excess === 0) return map;
+      if (problems.length === 0 && excess === 0) return furnished(map);
       if (DEBUG_GEN) console.warn(`seed ${seed} попытка ${attempt}:`, [...problems, `прямая ${map.stats!.longestAlleyRun}`].join('; '));
       // Лучшая из неидеальных: сначала жёсткие требования, потом длина прямой.
       const score = problems.length * 1000 + excess;
@@ -74,8 +84,19 @@ function generateSurface(seed: number): GameMap {
       if (DEBUG_GEN) console.warn(`seed ${seed} попытка ${attempt}:`, (e as Error).message);
     }
   }
-  if (best) return best;
+  if (best) return furnished(best);
   throw lastError ?? new Error('Не удалось сгенерировать карту');
+}
+
+/** Мебель — один раз, на принятой карте (просторный город; в тесном она только нарисована — world/furnish.ts). */
+function furnished(m: GameMap): GameMap {
+  if (GENERATOR.homes !== 'roomy') return m;
+  // Мебель бара (generator/tavern.ts) — после мебели всех домов: номера вещей в сохранениях (Furnishings.save) не сдвигаются.
+  const bar = m.pois.filter((p) => p.type === 'furn');
+  for (let i = m.pois.length - 1; i >= 0 && bar.length; i--) if (m.pois[i].type === 'furn') m.pois.splice(i, 1);
+  furnishHomes(m.tiles, m.width, m.pois, m.seed, (x, y) => m.districtAt(x, y));
+  m.pois.push(...bar);
+  return new GameMap(m.width, m.height, m.tileSize, m.tiles, m.zoneGrid, m.zones, m.pois, m.seed, m.name, m.stats);
 }
 
 /** Список нарушений требований к карте (пустой — всё хорошо). */
@@ -87,7 +108,7 @@ export function validateMap(map: GameMap): string[] {
   const [lo, hi] = GENERATOR.validation.buildingRatio;
   if (s.buildingRatio < lo || s.buildingRatio > hi) out.push(`доля зданий ${(s.buildingRatio * 100).toFixed(1)}%`);
   const need: [Poi['type'], number][] = [
-    ['ration_window', 1], ['plaza_center', 1], ['nexus_gate', 1], ['nexus_desk', 1], ['cell', 7], ['common_cell', 1], ['bunk', 10], ['clerk_desk', 6], ['ota_spot', 6], ['restricted_gate', 1],
+    ['ration_window', 1], ['plaza_center', 1], ['nexus_gate', 1], ['nexus_desk', 1], ['cell', 7], ['common_cell', 1], ['bunk', 10], ['ota_spot', 6], ['restricted_gate', 1],
     ['checkpoint_post', 10], ['gate_post', 4], ['dorm', 2], ['villa', 2], ['outlands_exit', 2], ['shop_counter', 1],
     ['cwu_hq', 1], ['cwu_hire', 1], ['cwu_head_desk', 1], ['ration_line', 3], ['cwu_store', 1],
     ['arsenal', 1], ['arsenal_desk', 1], ['arsenal_window', 2], ['arsenal_ledger', 1], ['arsenal_drop', 8], ['arsenal_beacon', 1],
@@ -102,6 +123,12 @@ export function validateMap(map: GameMap): string[] {
     ['academy_office', 1], ['academy_vakhta', 1], ['academy_lobby', 1],
     ['canteen', 1], ['canteen_table', 2], ['kiosk', 2], ['facade', 40], ['vendor_spot', 4],
   ];
+  // Управа просторного города — участок (generator/precinct.ts): без канцелярии, но с плацем, тиром и приёмной; тесного — прежняя.
+  if (map.poisOf('nexus').length) {
+    need.push(['nexus_plac', 1], ['nexus_lobby', 1], ['nexus_counter', 10], ['nexus_clerk', 2], ['nexus_lane', 3], ['nexus_target', 3], ['nexus_school', 16], ['nexus_bag', 3], ['nexus_beam', 16], ['nexus_intake', 5], ['nexus_sandbag', 20]);
+  } else need.push(['clerk_desk', 6]);
+  // Въездной КПП — только в просторном городе (как и участок Управы).
+  if (GENERATOR.entry.build && map.poisOf('nexus').length) need.push(['entry', 1]);
   // Больница — если строилась (тестовые города без неё).
   if (s.hospital !== false) {
     need.push(['hospital', 1], ['hospital_bed', 16], ['hospital_post', 2], ['hospital_hub_spot', 4], ['hospital_intake', 3], ['hospital_counter', 3],
@@ -177,7 +204,7 @@ export function generateAttempt(seed: number, attempt: number): GameMap {
   assignRegions(lat, {
     restricted: layout.restricted,
     restrictedInner,
-    voids: [layout.nexus, ...(layout.cwuHq ? [layout.cwuHq.rect] : []), ...layout.checkpoints.map((c) => c.rect)],
+    voids: [layout.nexus, ...(layout.entry ? [layout.entry] : []), ...(layout.cwuHq ? [layout.cwuHq.rect] : []), ...layout.checkpoints.map((c) => c.rect)],
     industrial: layout.industrial,
     // Граница Верхнего города: на её линии решётки узлов нет — переулки и улицы стену не пересекают.
     voidCols: [layout.upperLine],
@@ -187,7 +214,7 @@ export function generateAttempt(seed: number, attempt: number): GameMap {
   const R = facadeReach();
   const hb = layout.hAvenue.band;
   const hb2 = layout.hAvenue2.band;
-  const streetBlocked = [layout.restricted, layout.industrial, layout.plaza, layout.nexus, ...(layout.cwuHq ? [layout.cwuHq.rect] : []), { x: hb.x, y: hb.y - R, w: hb.w, h: hb.h + 2 * R }, { x: hb2.x, y: hb2.y - R, w: hb2.w, h: hb2.h + 2 * R }, ...layout.checkpoints.map((c) => c.rect)];
+  const streetBlocked = [layout.restricted, layout.industrial, layout.plaza, layout.nexus, ...(layout.entry ? [layout.entry] : []), ...(layout.cwuHq ? [layout.cwuHq.rect] : []), { x: hb.x, y: hb.y - R, w: hb.w, h: hb.h + 2 * R }, { x: hb2.x, y: hb2.y - R, w: hb2.w, h: hb2.h + 2 * R }, ...layout.checkpoints.map((c) => c.rect)];
   if (layout.vAvenue) {
     const vb = layout.vAvenue.band;
     streetBlocked.push({ x: vb.x - R, y: vb.y, w: vb.w + 2 * R, h: vb.h });
@@ -319,23 +346,31 @@ export function generateAttempt(seed: number, attempt: number): GameMap {
   // Штампы.
   stampPlaza(g, layout.plaza, layout.plazaSide, zPlaza, pois);
 
-  const nexusRows = rotateTemplate(NEXUS_TEMPLATE, layout.nexusRot);
-  const nexus = stampTemplate(g, nexusRows, layout.nexus.x, layout.nexus.y, (ch) => (ch === 'c' || ch === 'C' || ch === 'D' ? zCells : zNexus), pois);
+  // Управа: в просторном городе — участок с плацем и баррикадами (generator/precinct.ts), площадка перед ним — часть проспекта.
+  const precinct = G.homes === 'roomy';
+  const nexusRows = rotateTemplate(precinct ? PRECINCT_TEMPLATE : NEXUS_TEMPLATE, layout.nexusRot);
+  const nexusZone = (ch: string, _x: number, y: number) => {
+    if (precinct && (layout.nexusRot === 0 ? y : nexusRows.length - 1 - y) >= PRECINCT_FRONT) return zHAv;
+    return ch === 'c' || ch === 'C' || ch === 'D' ? zCells : zNexus;
+  };
+  const nexus = stampTemplate(g, nexusRows, layout.nexus.x, layout.nexus.y, nexusZone, pois, precinct ? PRECINCT_ITEMS : undefined);
   // Проспект изгибается — между фасадом Управы и асфальтом площадка, а не обрезки застройки.
   fillForecourt(g, layout.hAvenue, layout.nexus, zHAv);
   for (const exit of nexus.exits) {
     const isGate = exit.tiles.some((t) => g.get(t.x, t.y) === T.GATE);
     if (carveConnectorChecked(g, exit, G.connectorMax)) {
-      if (isGate) {
+      if (isGate && !precinct) {
         const mid = exit.tiles[Math.floor(exit.tiles.length / 2)];
         pois.push({ type: 'nexus_gate', x: mid.x, y: mid.y });
       }
     } else {
-      for (const t of exit.tiles) g.set(t.x, t.y, T.METAL, true);
+      // Край площадки перед Управой упёрся в соседний дом — просто край; лишняя дверь — стена.
+      for (const t of exit.tiles) if (g.get(t.x, t.y) !== T.BUNKER) g.set(t.x, t.y, T.METAL, true);
     }
   }
   for (const c of nexus.cells) pois.push({ type: 'cell', x: c.x + (c.w >> 1), y: c.y + (c.h >> 1) });
   for (const c of nexus.commonCells) pois.push({ type: 'common_cell', x: c.x + (c.w >> 1), y: c.y + (c.h >> 1), w: c.w, h: c.h });
+  if (precinct) pois.push(...precinctPois(layout.nexus.x, layout.nexus.y, layout.nexusRot));
   let yx0 = Infinity, yy0 = Infinity, yx1 = -Infinity, yy1 = -Infinity;
   for (let y = 0; y < nexusRows.length; y++) {
     for (let x = 0; x < nexusRows[0].length; x++) {
@@ -343,23 +378,57 @@ export function generateAttempt(seed: number, attempt: number): GameMap {
       yx0 = Math.min(yx0, x); yy0 = Math.min(yy0, y); yx1 = Math.max(yx1, x); yy1 = Math.max(yy1, y);
     }
   }
-  pois.push({ type: 'nexus_yard', x: layout.nexus.x + ((yx0 + yx1) >> 1), y: layout.nexus.y + ((yy0 + yy1) >> 1) });
+  if (!precinct) pois.push({ type: 'nexus_yard', x: layout.nexus.x + ((yx0 + yx1) >> 1), y: layout.nexus.y + ((yy0 + yy1) >> 1) });
 
+  // Въездной КПП: место на северном конце магистрали (сам он встаёт на карту вместе с хребтом — generateCity).
+  if (layout.entry && layout.vAvenue) reserveEntry(g, layout.vAvenue, zVAv, pois);
+
+  // Перегородки и мебель по планировке ставятся после связности (ниже — districtAt).
+  const later: (() => void)[] = [];
+  const roomy = G.homes === 'roomy';
   // Общежития и особняки лоялистов — вдоль артерий, входом на улицу.
   const stampBuilding = (rows: string[], rect: Rect, zone: number, kind: 'dorm' | 'villa', id: number) => {
     const res = stampTemplate(g, rows, rect.x, rect.y, () => zone, pois);
     for (const exit of res.exits) if (!carveConnectorChecked(g, exit, G.connectorMax)) carveConnector(g, exit, G.connectorMax);
     for (const r of res.rooms) pois.push({ type: 'home', x: r.x, y: r.y, w: r.w, h: r.h, kind, id });
     for (const r of res.commons) pois.push({ type: kind === 'dorm' ? 'dorm_common' : 'villa_living', x: r.x, y: r.y, w: r.w, h: r.h, kind, id });
+    for (const [mark, sub] of [['к', 'kitchen'], ['с', 'bath']] as const) for (const r of res.areas[mark] ?? []) pois.push({ type: 'room', x: r.x, y: r.y, w: r.w, h: r.h, sub });
     pois.push({ type: kind, x: rect.x, y: rect.y, w: rect.w, h: rect.h, id });
+    return res;
+  };
+  /** Комнаты просторного особняка: дверь — где лучше плану, посередине фасада (напротив калитки). */
+  const planMansion = (inner: Rect, face: 'N' | 'S' | 'E' | 'W', id: number) => {
+    const f = houseFrame(inner, face);
+    const mid = (f.W >> 1) - 1;
+    const plan = planVilla(f.W, f.D, Array.from({ length: 7 }, (_, k) => mid - 3 + k), hash2(seed + attempt, inner.x, inner.y));
+    for (const c of [plan.door, plan.door + 1]) {
+      const p = f.cell(c, -1);
+      g.set(p.x, p.y, T.DOOR, true);
+    }
+    later.push(() => {
+      for (let r = 0; r < f.D; r++) {
+        for (let c = 0; c < f.W; c++) {
+          const v = plan.cells[r * f.W + c];
+          const p = f.cell(c, r);
+          g.set(p.x, p.y, v === CELL.WALL ? T.WALL : v === CELL.DOOR ? T.DOOR : T.INTERIOR, true);
+        }
+      }
+    });
+    for (const rm of plan.rooms) {
+      pois.push({ type: 'room', ...f.rectOf(rm), sub: rm.kind });
+      if (rm.kind === 'living') pois.push({ type: 'villa_living', ...f.rectOf(rm), kind: 'villa', id });
+    }
   };
   streets.dorms.forEach((p, k) => {
     const z = addZone('residential', `${ZONE_NAMES.dorm} №${k + 1}`, null);
-    stampBuilding(faceTemplate(DORM_TEMPLATE, p.face), p.rect, z, 'dorm', k);
+    stampBuilding(faceTemplate(roomy ? DORM_ROOMY : DORM_TEMPLATE, p.face), p.rect, z, 'dorm', k);
   });
   if (streets.villas.length) {
     const z = addZone('residential', ZONE_NAMES.villas, null);
-    streets.villas.forEach((p, k) => stampBuilding(faceTemplate(VILLA_TEMPLATE, p.face), p.rect, z, 'villa', k));
+    streets.villas.forEach((p, k) => {
+      const res = stampBuilding(faceTemplate(roomy ? VILLA_ROOMY : VILLA_TEMPLATE, p.face), p.rect, z, 'villa', k);
+      if (roomy) planMansion(res.rooms[0], p.face, k);
+    });
   }
 
   // Штаб ТС на главном проспекте: цех фасовки, отдых, столовая, кабинет главы, приёмная найма.
@@ -492,6 +561,7 @@ export function generateAttempt(seed: number, attempt: number): GameMap {
 
   // Пограничные КПП. Выход только один — в сторону города (к проспекту). Тип КПП — свой шаблон и своя карта
   // частей (checkpoints.ts); POI checkpoint_type запоминает тип для боевого ИИ и интерфейса.
+  const zoneOfAvenue = (x: number, y: number) => (inRects(hRects, x, y) ? zHAv : inRects(hRects2, x, y) ? zHAv2 : -1);
   layout.checkpoints.forEach((cp, k) => {
     const def = CHECKPOINTS[cp.type];
     const { rows, sections } = checkpointRows(def, cp.mirror);
@@ -502,11 +572,9 @@ export function generateAttempt(seed: number, attempt: number): GameMap {
       return part === '-' ? zOut : zCheckpoints[k][zoneKey[part]];
     };
     const res = stampTemplate(g, rows, cp.rect.x, cp.rect.y, zoneOf, pois);
+    // Вход в город: площадка с блоками перед дверьми на проспект и боковые выходы в переулки.
     const cityDx = cp.mirror ? -1 : 1;
-    for (const exit of res.exits) {
-      if (exit.dx !== cityDx) continue;
-      if (!carveConnectorChecked(g, exit, G.connectorMax)) carveConnector(g, exit, G.connectorMax);
-    }
+    carveCityEntrance(g, res.exits.filter((e) => e.dx === cityDx), cp.rect.y + def.axisRow, zoneOfAvenue, pois);
     let sx = 0, sy = 0, n = 0;
     for (let y = 0; y < rows.length; y++) for (let x = 0; x < rows[0].length; x++) if (isOutlandsGround(rows[y][x])) { sx += x; sy += y; n++; }
     pois.push({ type: 'outlands_exit', x: cp.rect.x + Math.round(sx / n), y: cp.rect.y + Math.round(sy / n) });
@@ -529,7 +597,6 @@ export function generateAttempt(seed: number, attempt: number): GameMap {
   // ставятся после связности (later): детали застройки, городок и тоннели читают тайлы, и перегородка внутри дома
   // меняла бы город вокруг.
   const districtAt = (x: number) => districtOfX(layout, x);
-  const later: (() => void)[] = [];
   buildFacades(g, rng.fork(12), {
     frontages,
     plazaCenter: pc,
@@ -557,11 +624,15 @@ export function generateAttempt(seed: number, attempt: number): GameMap {
     pois,
   });
 
+  // Просторный город: сперва связать улицы переулками сквозь глухую застройку и только потом ставить дома — иначе ход к запретной
+  // зоне или посёлку особняков прорубило бы сквозь чью-нибудь квартиру, а её дверь на замке.
+  const center = pois.find((p) => p.type === 'plaza_center')!;
+  const early = roomy ? ensureConnectivity(g, center.x, center.y, G.connectivity) : null;
+
   // 5б. Городок: часть участков застройки у переулков — жилые дома с комнатой и дверью.
-  addHomes(g, rng.fork(10), seed + attempt, (x, y) => zoneKindAt(x, y) === 'residential', pois, districtAt, later);
+  (roomy ? addRoomyHomes : addHomes)(g, rng.fork(10), seed + attempt, (x, y) => zoneKindAt(x, y) === 'residential', pois, districtAt, later);
 
   // 6. Связность.
-  const center = pois.find((p) => p.type === 'plaza_center')!;
   const conn = ensureConnectivity(g, center.x, center.y, G.connectivity);
   // 6б. Планировка помещений: перегородки, двери между комнатами, прилавки и стеллажи (план проходим сам по себе).
   for (const f of later) f();
@@ -583,10 +654,10 @@ export function generateAttempt(seed: number, attempt: number): GameMap {
     arches: feat.arches,
     stubs: feat.stubs,
     industrialYards: feat.yards,
-    initialComponents: conn.initialComponents,
-    tunnels: conn.tunnels,
-    fragmentsFilled: conn.fragmentsFilled,
-    unreachableRemoved: conn.unreachableRemoved,
+    initialComponents: (early ?? conn).initialComponents,
+    tunnels: conn.tunnels + (early?.tunnels ?? 0),
+    fragmentsFilled: conn.fragmentsFilled + (early?.fragmentsFilled ?? 0),
+    unreachableRemoved: conn.unreachableRemoved + (early?.unreachableRemoved ?? 0),
     components: conn.finalComponents,
     hospital: G.hospital.build,
   };

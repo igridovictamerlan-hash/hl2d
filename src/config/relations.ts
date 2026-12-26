@@ -37,7 +37,9 @@ export type ThoughtKind =
   | 'chatFriend' | 'chat' | 'greeted' | 'argued' | 'insulted' | 'beaten' | 'robbed' | 'shotAt'
   | 'sawFight' | 'sawDeath' | 'friendDied' | 'kinDied' | 'friendHurt' | 'friendArrested'
   | 'arrested' | 'fined' | 'helped' | 'gift' | 'shared' | 'comforted' | 'reconciled' | 'ration' | 'rested' | 'rebuffed'
-  | 'craving' | 'rentDebt';
+  | 'craving' | 'rentDebt' | 'haunt' | 'stoodUp' | 'jobless' | 'vented'
+  | 'burgled' | 'supper' | 'homeless'
+  | 'newThing' | 'newHome' | 'kinSent' | 'cozy' | 'messy' | 'returned' | 'radio' | 'book';
 
 export interface EventDef {
   /** Как меняется мнение пострадавшего/адресата о виновнике (отрицательное — хуже). */
@@ -224,6 +226,24 @@ export const RELATIONS = {
     // Нужды (systems/Needs): курильщик без курева, долг за жильё.
     craving: { v: -6, time: 180, stack: 1, text: 'без курева' },
     rentDebt: { v: -12, time: 1080, stack: 1, text: 'долг за жильё' },
+    // План дня (systems/DayPlan) и протесты (systems/Protests).
+    haunt: { v: 5, time: 420, stack: 1, text: 'посидел на своём месте' },
+    stoodUp: { v: -5, time: 300, stack: 1, text: 'не застал дома, а договаривались' },
+    jobless: { v: -6, time: 600, stack: 1, text: 'работы опять нет' },
+    vented: { v: 6, time: 420, stack: 1, text: 'выговорился на митинге' },
+    // Дом (systems/Households).
+    burgled: { v: -14, time: 1080, stack: 1, text: 'обокрали квартиру' },
+    supper: { v: 6, time: 700, stack: 1, text: 'ужин всей семьёй' },
+    homeless: { v: -16, time: 1440, stack: 1, text: 'остался без крыши' },
+    // Жильё, мебель и дела дома (systems/HomeMarket, systems/HomeCare), найденное краденое (systems/HotGoods).
+    newThing: { v: 7, time: 1080, stack: 2, text: 'обновка в доме' },
+    newHome: { v: 14, time: 2160, stack: 1, text: 'новоселье' },
+    kinSent: { v: 6, time: 1080, stack: 1, text: 'помогли родным' },
+    cozy: { v: 5, time: 900, stack: 1, text: 'дома уютно' },
+    messy: { v: -5, time: 900, stack: 1, text: 'дома разруха' },
+    returned: { v: 10, time: 1080, stack: 1, text: 'нашлось украденное' },
+    radio: { v: 3, time: 420, stack: 1, text: 'вечер у приёмника' },
+    book: { v: 3, time: 420, stack: 1, text: 'хорошая книга' },
   } as Record<ThoughtKind, { v: number; time: number; stack: number; text: string }>,
 
   /** Настроение −100..100: база от характера + потребности + мысли. Подписи — по порогам (от худшего). */
@@ -348,7 +368,7 @@ export const RELATIONS = {
   contacts: { max: 40, refresh: 1.5 },
 
   /** Сохранение связей: не меньше fam или с воспоминаниями; не больше max связей. */
-  save: { minFam: 4, max: 7000, memories: 2 },
+  save: { minFam: 4, max: 7000, memories: 2, portion: 700 },
 
   /** Первичное заселение связей (Relations.seed). */
   seed: {

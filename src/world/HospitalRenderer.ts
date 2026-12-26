@@ -31,6 +31,9 @@ export class HospitalRenderer {
     return this.f;
   }
 
+  /** Мебель рисует макет дома (world/interior) — здесь только знак у входа и надписи. */
+  bare = false;
+
   drawGround(ctx: CanvasRenderingContext2D, v: View, H: HospitalSystem | undefined, map: GameMap): void {
     const r = H?.rect;
     if (!H?.present || !r) return;
@@ -46,7 +49,7 @@ export class HospitalRenderer {
     ctx.strokeStyle = L.outline;
 
     // ——— Койки: рама, простыня, подушка у изголовья, одеяло ———
-    H.beds.forEach((b, i) => {
+    if (!this.bare) H.beds.forEach((b, i) => {
       const box = b.box;
       if (!box) return;
       const x = X(box.x - box.w / 2);
@@ -81,7 +84,7 @@ export class HospitalRenderer {
     });
 
     // ——— Носилки в приёмном покое ———
-    for (const b of H.stretchers) {
+    if (!this.bare) for (const b of H.stretchers) {
       const x = X(b.spot.x) - t * 0.45;
       const y = Y(b.spot.y) - t * 0.75;
       ctx.fillStyle = L.stretcher;
@@ -92,7 +95,7 @@ export class HospitalRenderer {
     }
 
     // ——— Шкафы с аптечками: белые, красный крест ———
-    for (const p of F.cabinets) {
+    if (!this.bare) for (const p of F.cabinets) {
       const x = X(p.x);
       const y = Y(p.y);
       ctx.fillStyle = L.cabinetEdge;
@@ -105,12 +108,12 @@ export class HospitalRenderer {
     }
 
     // ——— Стол ординаторской и стойка регистратуры ———
-    for (const p of F.tables) {
+    if (!this.bare) for (const p of F.tables) {
       ctx.fillStyle = L.table;
       ctx.fillRect(X(p.x) + 1 * s, Y(p.y) + 2 * s, t - 2 * s, t - 4 * s);
       ctx.strokeRect(X(p.x) + 1 * s, Y(p.y) + 2 * s, t - 2 * s, t - 4 * s);
     }
-    for (const p of F.counter) {
+    if (!this.bare) for (const p of F.counter) {
       ctx.fillStyle = L.counter;
       ctx.fillRect(X(p.x), Y(p.y) + 2 * s, t, t - 4 * s);
       ctx.fillStyle = L.counterTop;
@@ -143,7 +146,7 @@ export class HospitalRenderer {
       ctx.fillStyle = L.text;
       for (const a of H.areas) {
         const label = a.kind === 'ward' ? L.labels.ward : a.kind === 'hub' ? L.labels.hub : a.kind === 'reception' ? L.labels.reception : '';
-        if (label) ctx.fillText(label, X(a.x + a.w / 2), Y(a.y + a.h / 2) - 4 * s);
+        if (label) ctx.fillText(label, X(a.x + a.w / 2), Y(a.y + a.h) - 12 * s);
       }
     }
   }

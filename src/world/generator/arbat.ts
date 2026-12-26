@@ -7,7 +7,9 @@ import type { District, FacadeUse, Poi, ZoneKind } from '../GameMap';
 import type { GenGrid } from './GenGrid';
 import { hash2 } from '../../core/rng';
 import { CELL, planHome, planShop, sideStep, type Plan, type Side } from './interiors';
+import { planHouse } from './flats';
 import { avenueSegAt, type Avenue } from './layout';
+import { buildTavern } from './tavern';
 import type { Lattice } from './lattice';
 
 /**
@@ -45,6 +47,8 @@ export interface FacadeBuilding {
   ub: number;
   fIn: number;
   back: number;
+  /** Дом лавочного ряда (GENERATOR.facades.shopRow): лавки и кафе — сперва сюда. */
+  shopRow?: boolean;
 }
 
 /** Глубина полосы домов от края проспекта (самый глубокий дом). */
@@ -300,25 +304,38 @@ export function buildFacades(g: GenGrid, rng: Rng, o: FacadeOptions): FacadeBuil
 
   // 2. Ряды домов: куски шириной width, по участкам фасада (где фасад сдвигается — новый дом);
   // обрезки уже minWidth отходят соседу (фасад со ступенькой).
+  const SR = F.shopRow;
+  /** Место лавочного ряда: главный проспект и площадь — у площади раздачи и за стеной Верхнего города. */
+  const shopSpot = (fr: Frontage, u: number): boolean => {
+    if (!SR || !fr.main) return false;
+    const p = at(fr, u, fr.front(u)!);
+    if (o.upperX !== undefined && p.x >= o.upperX && p.x - o.upperX <= SR.upperNear) return true;
+    return !!pc && Math.hypot(p.x - pc.x, p.y - pc.y) <= SR.near;
+  };
   for (const fr of o.frontages) {
     const A = fr.street === 'artery' ? F.artery : F;
     for (const [a, b] of runs(fr, F.minDepth)) {
       if (b - a + 1 < F.minWidth) continue;
-      const pieces: [number, number][] = [];
+      const pieces: [number, number, boolean][] = [];
       let s = a;
       while (s <= b) {
         let e = s;
         while (e < b && fr.front(e + 1) === fr.front(s)) e++;
-        const want = rng.int(A.width[0], A.width[1]);
-        if (e - s + 1 > A.width[1]) e = s + want - 1;
+        // Лавочный ряд — через дом: лавка, жилой дом, лавка.
+        const shop = !!SR && shopSpot(fr, s) && !pieces[pieces.length - 1]?.[2];
+        const width = shop ? SR.width : A.width;
+        const want = rng.int(width[0], width[1]);
+        if (e - s + 1 > width[1]) e = s + want - 1;
         if (e - s + 1 < F.minWidth) e = Math.min(b, s + F.minWidth - 1);
         if (b - e < F.minWidth) e = b;
-        pieces.push([s, e]);
+        pieces.push([s, e, shop && e - s + 1 <= width[1] + 3]);
         s = e + 1;
       }
-      for (const [pa, pb] of pieces) {
-        const bld = place(fr, pa, pb, A.depth, F.minDepth);
-        if (bld) out.push(bld);
+      for (const [pa, pb, shop] of pieces) {
+        const bld = place(fr, pa, pb, shop ? SR!.depth : A.depth, F.minDepth);
+        if (!bld) continue;
+        if (shop) bld.shopRow = true;
+        out.push(bld);
       }
     }
   }
@@ -332,7 +349,8 @@ export function buildFacades(g: GenGrid, rng: Rng, o: FacadeOptions): FacadeBuil
   const taken: FacadeBuilding[] = out.filter((b) => b.use !== 'house');
   const neighbour = (b: FacadeBuilding) => taken.some((t) => t.fr === b.fr && (t.ub + 2 >= b.ua && t.ua - 2 <= b.ub));
   const pick = (ok: (b: FacadeBuilding) => boolean): FacadeBuilding | null => {
-    const b = cands.find((c) => c.use === 'house' && ok(c) && !neighbour(c)) ?? cands.find((c) => c.use === 'house' && ok(c));
+    const free = (c: FacadeBuilding) => c.use === 'house' && ok(c);
+    const b = (SR ? cands.find((c) => c.shopRow && free(c)) : undefined) ?? cands.find((c) => free(c) && !neighbour(c)) ?? cands.find(free);
     if (b) taken.push(b);
     return b ?? null;
   };
@@ -362,7 +380,7 @@ export function buildFacades(g: GenGrid, rng: Rng, o: FacadeOptions): FacadeBuil
     const rank = (b: FacadeBuilding) => (b.fr.main ? 0 : b.fr.street === 'avenue' ? 1e5 : 2e5) + (b.rect.x - ux);
     const up = out.filter((b) => b.use === 'house' && b.rect.x >= ux && inDepth(b) >= shopDepth && inWidth(b) >= 4 && hasDoor(b)).sort((p, q) => rank(p) - rank(q));
     for (const def of ARBAT.upperShops) {
-      const b = up.find((c) => c.use === 'house' && !neighbour(c));
+      const b = (SR ? up.find((c) => c.use === 'house' && c.shopRow) : undefined) ?? up.find((c) => c.use === 'house' && !neighbour(c));
       if (!b) break;
       b.use = 'shop';
       b.sub = def.id;
@@ -372,6 +390,8 @@ export function buildFacades(g: GenGrid, rng: Rng, o: FacadeOptions): FacadeBuil
 
   // 4. Двери, прилавки, столы, зоны и точки интереса.
   for (const b of out) finish(g, rng, b, o);
+  // 5. Бар «Перекат» — из соседних жилых домов, уже построенных: город вокруг остаётся прежним (docs/tavern.md).
+  if (GENERATOR.tavern.build) buildTavern(g, out, o);
   return out;
 }
 
@@ -404,7 +424,15 @@ function finish(g: GenGrid, rng: Rng, b: FacadeBuilding, o: FacadeOptions): void
     }
   };
   const doors: number[] = [];
-  if (spots.length === 0) {
+  const hp = hash2(o.seed ?? 0, b.rect.x, b.rect.y);
+  // Просторный дом: дверь — там, где лучше ложится планировка (generator/flats.ts).
+  const mc = cell(iw >> 1, id >> 1);
+  const house = b.use === 'house' && GENERATOR.homes === 'roomy' && o.seed !== undefined
+    ? planHouse(iw, id, (spots.length ? spots : [Math.max(b.ua + 1, Math.min(b.ub - 2, Math.round(mid)))]).map((u) => u - b.ua - 1), o.district?.(mc.x, mc.y) ?? null, hp)
+    : null;
+  if (house) {
+    doors.push(house.door + b.ua + 1);
+  } else if (spots.length === 0) {
     // Фасад весь со ступенькой — дверь посередине сквозь толстую стену.
     doors.push(Math.max(b.ua + 1, Math.min(b.ub - 2, Math.round(mid))));
   } else if (b.use === 'house') {
@@ -445,7 +473,6 @@ function finish(g: GenGrid, rng: Rng, b: FacadeBuilding, o: FacadeOptions): void
   const cm = iw >> 1;
   // Планировка (generator/interiors.ts): план — в тайлы дома, комнаты — POI room, оборудование — POI shop_fixture.
   const door0 = doors[0] - b.ua - 1;
-  const hp = hash2(o.seed ?? 0, b.rect.x, b.rect.y);
   const rectOf = (q: { c0: number; r0: number; c1: number; r1: number }) => tileRect(q.c0, q.r0, q.c1, q.r1);
   /** Сторона плана → сторона света на карте. */
   const faceOf = (sd: Side): Face => {
@@ -494,6 +521,11 @@ function finish(g: GenGrid, rng: Rng, b: FacadeBuilding, o: FacadeOptions): void
     case 'house': {
       if (o.seed === undefined) {
         o.pois.push({ type: 'home', ...b.interior });
+        break;
+      }
+      if (house) {
+        stamp(house);
+        for (const q of house.homes ?? []) o.pois.push({ type: 'home', ...rectOf(q) });
         break;
       }
       const mid = cell(iw >> 1, id >> 1);

@@ -18,12 +18,15 @@ export type OuterId = 'quilted' | 'ragcoat' | 'sack' | 'cardigan' | 'zip' | 'bla
 /** Головной убор: ушанка, вязаная шапка, платок, восьмиклинка, берет, федора, котелок, шляпка-таблетка, цилиндр, капюшон. */
 export type HatId = 'ushanka' | 'beanie' | 'kerchief' | 'flatcap' | 'beret' | 'fedora' | 'bowler' | 'pillbox' | 'tophat' | 'hood';
 /** На шее: шарф, галстук, бабочка, жемчуг, шаль на плечах, платок, натянутый на лицо (mask — рисуется поверх лица). */
+export type ShoeId = 'felt' | 'laced' | 'low';
 export type NeckId = 'scarf' | 'tie' | 'bow' | 'pearls' | 'shawl' | 'mask';
 
 export interface ClothesLook {
   tier: ClothTier;
   /** Ни низа, ни верха — только убор, шея, обувь (поверх формы: рубаху даёт форма). */
   bare?: boolean;
+  /** Верх без своего низа: под курткой — рубаха формы, если надета (иначе футболка `defaultTop`). */
+  noTop?: boolean;
   top: TopId;
   topColor: string;
   pattern?: PatternId;
@@ -45,6 +48,8 @@ export interface ClothesLook {
   neckColor?: string;
   /** Обувь (ступни): валенки, ботинки, лакированные туфли. */
   boots?: string;
+  /** Вид обуви: валенок с галошей, шнурованный ботинок, туфля. */
+  shoe?: ShoeId;
   /** Поношенность: заплаты (их цвета), дыры, пятна, рваный подол. */
   patches?: string[];
   holes?: number;
@@ -89,6 +94,9 @@ export const CLOTHES = {
     veil: 'rgba(20,20,24,0.55)',
     medal: ['#b8322a', '#2c5aa0', '#d9b24a'],
   },
+  /** Исподнее — на том, кто снял рубаху формы, и на теле, с которого сняли одежду (тело ещё и босое). */
+  underwear: { tier: 'poor', top: 'undershirt', topColor: '#d8d2c2', pants: '#b9b2a0' } as ClothesLook,
+  barefoot: '#c99a78',
   /** Брюки по умолчанию по достатку. */
   pants: { poor: '#4a4440', middle: '#3a3d44', rich: '#1e1f24' } as Record<ClothTier, string>,
   /** Палитры по достатку — из них собраны комплекты; пригодятся ателье и раздаче одежды NPC. */
@@ -242,11 +250,11 @@ export const CLOTHES = {
     { id: 'pearls', slot: 'neck', name: 'Жемчужное ожерелье', worn: 'жемчуге', tier: 'rich', price: 75, who: 'f', piece: { neck: 'pearls' }, paint: [],
       colors: [['zhemchug', 'жемчуг', '#efeae0']] },
     // ——— Обувь ———
-    { id: 'valenki', slot: 'feet', name: 'Валенки', worn: 'валенках', tier: 'poor', price: 6, piece: {}, paint: ['boots'],
+    { id: 'valenki', slot: 'feet', name: 'Валенки', worn: 'валенках', tier: 'poor', price: 6, piece: { shoe: 'felt' }, paint: ['boots'],
       colors: [['seryj', 'серые', '#6a6662'], ['chern', 'чёрные', '#3a3634']] },
-    { id: 'boots', slot: 'feet', name: 'Ботинки', worn: 'ботинках', tier: 'middle', price: 12, piece: {}, paint: ['boots'],
+    { id: 'boots', slot: 'feet', name: 'Ботинки', worn: 'ботинках', tier: 'middle', price: 12, piece: { shoe: 'laced' }, paint: ['boots'],
       colors: [['bur', 'бурые', '#4a3a2c'], ['chern', 'чёрные', '#24211e']] },
-    { id: 'shoes', slot: 'feet', name: 'Лакированные туфли', worn: 'лакированных туфлях', tier: 'rich', price: 40, piece: {}, paint: ['boots'],
+    { id: 'shoes', slot: 'feet', name: 'Лакированные туфли', worn: 'лакированных туфлях', tier: 'rich', price: 40, piece: { shoe: 'low' }, paint: ['boots'],
       colors: [['chern', 'чёрные', '#111214'], ['vishnya', 'вишнёвые', '#3a1418']] },
   ] as readonly ClothFashion[],
   /** Достаток → слово для подсказок («для бедных», …). */
@@ -327,22 +335,4 @@ export function atelierStock(sub: string): `cl_${string}`[] {
   const want = CLOTHES.shops[sub];
   if (!want) return [];
   return CLOTH_ITEMS.filter((it) => it.fashion.colors.indexOf(it.color) < (want[it.fashion.tier] ?? 0)).map((it) => it.id);
-}
-
-
-/**
- * Оперативник в штатском (SU.01, следователь): не броня спецназа, а гражданское — кожанка, плащ или пиджак, рубашка
- * с галстуком или водолазка, кепка или шляпа. Комплект — по внешности (seed), ключ кэша спрайтов — `op<номер>`.
- */
-export const PLAINCLOTHES: readonly ClothesLook[] = [
-  { tier: 'middle', top: 'shirt', topColor: '#6f7a86', outer: 'zip', outerColor: '#3a2a20', neck: 'tie', neckColor: '#2a2c33', hat: 'flatcap', hatColor: '#24262b', pants: '#2c2e33', boots: '#1e1a17' },
-  { tier: 'middle', top: 'shirt', topColor: '#d8d4c8', outer: 'trench', outerColor: '#8a7a5e', neck: 'tie', neckColor: '#4a2a2a', hat: 'fedora', hatColor: '#3a3b40', hatTrim: '#1e1f22', pants: '#3a3a3e', boots: '#221d19' },
-  { tier: 'middle', top: 'turtleneck', topColor: '#1f2024', outer: 'blazer', outerColor: '#4a4d52', pants: '#2f3136', boots: '#1c1a18' },
-  { tier: 'middle', top: 'sweater', topColor: '#5a5248', pattern: 'knit', pattern2: '#4a4339', outer: 'peacoat', outerColor: '#262b36', hat: 'beanie', hatColor: '#2a2d33', pants: '#2b2d31', boots: '#1d1a17' },
-];
-
-/** Гражданское оперативника по внешности. */
-export function plainclothesOf(seed: number): { clothes: ClothesLook; key: string } {
-  const i = Math.abs(seed | 0) % PLAINCLOTHES.length;
-  return { clothes: PLAINCLOTHES[i], key: `op${i}` };
 }

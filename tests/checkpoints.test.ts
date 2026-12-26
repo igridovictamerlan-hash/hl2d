@@ -252,7 +252,8 @@ for (const type of TYPES) {
           const startX = mirror ? rect.x + rect.w - 3 : rect.x;
           const endX = mirror ? rect.x : rect.x + rect.w - 3;
           const all = floodIn(map, rect, [startX, axisY - 1], null);
-          expect(all[(axisY - 1) * w + endX], 'от пустоши до проспекта').toBe(1);
+          // Четыре выхода в город: боковой, две двери на проспект, боковой (сам фасад на оси глухой).
+          for (const dy of [-11, -4, 3, 9]) expect(all[(axisY + dy) * w + endX], `от пустоши до выхода в город (ряд ${dy})`).toBe(1);
           const zone = (c: string) => byPart.get(c)!;
           for (const [lane, other] of [['s', 'l'], ['l', 's']] as const) {
             // У классического шаблона вход лонга во внутренний двор перекрыт блоком B (x 45, ряд 7) — не меняем.
@@ -300,6 +301,7 @@ for (const type of TYPES) {
           // Проходная.
           expect(f.gatehouse).toBeGreaterThanOrEqual(0);
           expect(f.gatePosts).toHaveLength(2);
+          expect(f.cityExits).toHaveLength(4);
           expect([f.shortZone, f.longZone, d3.zone, d4.zone]).not.toContain(f.gatehouse);
           expect(f.outlands.length).toBeGreaterThan(20);
           expect(f.bunker.length).toBeGreaterThan(0);
@@ -310,6 +312,11 @@ for (const type of TYPES) {
           expect(astar.find(f.outlands[0], mid(d3.floor)), 'пустошь → D3').not.toBeNull();
           expect(astar.find(mid(d3.floor), mid(d4.floor)), 'D3 → D4').not.toBeNull();
           expect(astar.find(mid(d4.floor), nav.nearestWalkable(f.apron.x, f.apron.y, 6)), 'D4 → проспект').not.toBeNull();
+          // Из двора — к каждому выходу в город; ни одного из двора не видно.
+          for (const e of f.cityExits) {
+            expect(astar.find(mid(d4.floor), nav.nearestWalkable(e.x, e.y, 4)), 'D4 → выход в город').not.toBeNull();
+            for (const a of d4.floor) expect(lineOfSight(map, nav.worldX(a), nav.worldY(a), e.x, e.y)).toBe(false);
+          }
           // Проспект за дверью не виден ни из одной точки внутреннего двора.
           const city = nav.walkable.filter((a) => {
             const x = nav.worldX(a);

@@ -35,10 +35,13 @@ export class ShadowRenderer {
     this.reach = Math.ceil(((top / HEIGHT_UNIT) * S.storey * S.lenMax * S.penumbra) / map.tileSize) + 1;
   }
 
-  /** Солнце в долю суток f (ближайший шаг, прозрачность — ступенями alphaLevels); ночью — null. */
-  sunAt(f: number): SunState | null {
+  /**
+   * Солнце в долю суток f (ближайший шаг, прозрачность — ступенями alphaLevels); ночью — null. dim — доля, на которую
+   * тени бледнее (облачность погоды): ступенями, кусок перерисовывается на смене ступени.
+   */
+  sunAt(f: number, dim = 0): SunState | null {
     const S = LIGHTING.sun;
-    const a = sunAlpha(f);
+    const a = sunAlpha(f) * (1 - Math.max(0, Math.min(1, dim)));
     if (a <= 0.01) return null;
     const step = Math.round(((f - S.rise) / (S.set - S.rise)) * S.steps);
     const level = Math.max(1, Math.round((a / S.alpha) * S.alphaLevels));

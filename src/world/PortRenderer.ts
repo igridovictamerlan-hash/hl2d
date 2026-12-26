@@ -1,5 +1,5 @@
 import type { View } from '../core/Camera';
-import type { PortSystem } from '../systems/Port';
+import { BARGE_BOW, bargeHull, type PortSystem } from '../systems/Port';
 import type { SupplySystem } from '../systems/Supply';
 import type { StreetShop } from '../systems/StreetShops';
 import { ITEMS, type ItemId } from '../config/items';
@@ -25,7 +25,7 @@ export class PortRenderer {
       // Направление носа (единичный вектор) и толщина «носовой» части.
       const fx = b.heading === 'E' ? 1 : b.heading === 'W' ? -1 : 0;
       const fy = b.heading === 'S' ? 1 : b.heading === 'N' ? -1 : 0;
-      const bow = Math.min(w, h) * 0.6;
+      const bow = Math.min(w, h) * BARGE_BOW;
       if (b.moving) {
         ctx.fillStyle = L.wake;
         const wl = Math.min(w, h) * 1.4;
@@ -33,10 +33,11 @@ export class PortRenderer {
         else ctx.fillRect(fx > 0 ? x - wl : x + w, cy - h * 0.35, wl, h * 0.7);
       }
       // Корпус: прямоугольник без носа + треугольник носа.
-      const hx = fx > 0 ? x : fx < 0 ? x + bow : x;
-      const hy = fy > 0 ? y : fy < 0 ? y + bow : y;
-      const hw = vertical ? w : w - bow;
-      const hh = vertical ? h - bow : h;
+      const hull = bargeHull(b, ts);
+      const hx = (hull[0] - v.left) * s;
+      const hy = (hull[1] - v.top) * s;
+      const hw = (hull[2] - hull[0]) * s;
+      const hh = (hull[3] - hull[1]) * s;
       ctx.fillStyle = L.rim;
       ctx.fillRect(hx - 1, hy - 1, hw + 2, hh + 2);
       ctx.beginPath();
@@ -121,8 +122,9 @@ export class PortRenderer {
   /**
    * Товар лавок (поверх мебели): полки у задней стены за продавцом и окошки ларьков — поштучно по запасу; стеллажи,
    * витрины, холодильники, вешалки и стойки зала — по заполненности полок лавки (SHOP_GOODS: сколько мест на клетку).
+   * skip — лавки, которые рисует белый макет (world/interior/shopGoods.ts).
    */
-  drawShopGoods(ctx: CanvasRenderingContext2D, v: View, shops: readonly StreetShop[]): void {
+  drawShopGoods(ctx: CanvasRenderingContext2D, v: View, shops: readonly StreetShop[], skip: (sh: StreetShop) => boolean = () => false): void {
     const s = v.scale;
     const on = (x: number, y: number, m: number) => x > -m && y > -m && x < v.width + m && y < v.height + m;
     const sx = (x: number) => (x - v.left) * s;
@@ -130,7 +132,7 @@ export class PortRenderer {
     ctx.lineWidth = Math.max(1, 1.1 * s);
     ctx.strokeStyle = G.outline;
     for (const sh of shops) {
-      if (!sh.stock.length) continue;
+      if (!sh.stock.length || skip(sh)) continue;
       if (sh.displays.length && on(sx(sh.front.x), sy(sh.front.y), 260 * s)) displayGoods(ctx, sh, sx, sy, s);
       if (sh.rack.length) {
         const t0 = sh.rack[0];
@@ -245,8 +247,11 @@ function clothGood(id: ItemId): [string, 'cloth'] | null {
   return g;
 }
 
+/** Цвет вещи на вешалке и полке. */
+export const goodColor = (id: ItemId): string => G.goods[id]?.[0] ?? clothGood(id)?.[0] ?? G.crate;
+
 /** Одна штука товара на полке (мелко, по форме и цвету товара). */
-function good(ctx: CanvasRenderingContext2D, x: number, y: number, s0: number, id: ItemId): void {
+export function good(ctx: CanvasRenderingContext2D, x: number, y: number, s0: number, id: ItemId): void {
   const s = s0 * G.glyph;
   const g = G.goods[id] ?? clothGood(id);
   if (!g) return;

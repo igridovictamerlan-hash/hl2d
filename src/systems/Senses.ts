@@ -205,7 +205,7 @@ export class Senses {
       const s = shots[i];
       if (this.heard.has(s)) break;
       this.heard.add(s);
-      if (s.shooter?.cadet) continue;
+      if (s.shooter?.cadet || s.shooter?.atRange) continue;
       if (s.weapon === 'smoke') continue;
       const blast = s.weapon === 'blast';
       const def = SENSES.kinds[blast ? 'blast' : 'shot'];
@@ -302,6 +302,9 @@ export class Senses {
   private aimedAt(a: Character, o: Character, d: number): boolean {
     const A = SENSES.armed.aim;
     if (d > A.range) return false;
+    // В бою с другим (цель стрелка — не он) — на прохожего не целится, даже если тот в створе.
+    const t = (a.brain as { gunner?: { target: Character | null } } | null)?.gunner?.target;
+    if (t && t !== o) return false;
     const diff = Math.abs(((Math.atan2(o.y - a.y, o.x - a.x) - a.facing + Math.PI * 3) % (Math.PI * 2)) - Math.PI);
     return diff < (A.cone * Math.PI) / 180;
   }
@@ -341,7 +344,8 @@ export class Senses {
     const { ctx } = this;
     const I = LAW.wanted.inform;
     const rel = ctx.relations;
-    for (const o of ctx.entities.near(c.x, c.y, I.r, informBuf)) {
+    // Переоделся не так, как в ориентировке, — прохожие узнают только ближе (как и ВС).
+    for (const o of ctx.entities.near(c.x, c.y, I.r * ctx.law.faceMul(c), informBuf)) {
       if (o === c || !o.alive || o.isPlayer || o.downed || o.gang >= 0 || o.law.phase !== 'none' || o.loyalty < I.loyalty) continue;
       if (!(o.brain instanceof CitizenBrain) || !civilian(o)) continue;
       if (rel?.enabled && rel.loved(o, c)) continue;

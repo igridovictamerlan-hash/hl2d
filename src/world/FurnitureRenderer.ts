@@ -166,6 +166,15 @@ function drawLocal(g: Ctx, kind: FurnitureKind, a: number, b: number, v: number)
       if (kind === 'sofa') g.fillRect(a / 2 - 0.3, 6, 0.6, b - 7);
       break;
     }
+    case 'workbench': {
+      // Верстак цеха: доска, тиски, коробки под упаковку.
+      box(g, 0, 0, a, b, wood, 1);
+      grain(g, 0, 0, a, b, true, v);
+      g.fillStyle = '#6d747a';
+      g.fillRect(2.5, 3, 5, 6);
+      for (let k = 0; k < 3; k++) box(g, 13 + k * 13, 3.5, 9, b - 7, k & 1 ? '#c49a5e' : '#b08a52', 0.6);
+      break;
+    }
     case 'desk': {
       box(g, 0, 0, a, b, wood, 1);
       grain(g, 0, 0, a, b, true, v);

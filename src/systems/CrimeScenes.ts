@@ -6,22 +6,19 @@ import type { Corpse } from './CombatSystem';
 import { CRIME } from '../config/crime';
 import { FACTIONS, CP_UNIT } from '../config/factions';
 import { WEAPONS } from '../config/items';
-import { T } from '../world/tiles';
+import { buildCordon, type CordonCfg, type CordonLine } from './cordon';
+import { CORDON } from '../config/cordon';
 import { CpBrain } from '../ai/brains/CpBrain';
 import { CitizenBrain } from '../ai/brains/CitizenBrain';
 import { ExamineBrain } from '../ai/brains/ExamineBrain';
 
+/** Где встать границе: проёмы — как в CRIME.scene, сдвиг сторон — CORDON.layout. */
+const CORDON_CFG: CordonCfg = { minGap: CRIME.scene.minGap, tapeMax: CRIME.scene.tapeMax, snap: CORDON.layout.snap, far: CORDON.layout.far };
+
 /** Вид места преступления: убит сотрудник ВС или гражданский. */
 export type SceneKind = 'cp' | 'civil';
 
-/**
- * Линия оцепления поперёк одного прохода: ломаная от стены до стены. Узкий проход — лента между
- * стенами; широкий (улица, проспект) — ряд переносных барьеров (barrier).
- */
-export interface CordonLine {
-  pts: Vec2[];
-  barrier: boolean;
-}
+export type { CordonLine } from './cordon';
 
 /** Место преступления: тело в городе, проходы к нему перекрыты лентой или барьерами. */
 export interface CrimeScene {
@@ -31,7 +28,7 @@ export interface CrimeScene {
   bodies: Corpse[];
   x: number;
   y: number;
-  /** Радиус оцепления, px (граница — по клеткам, `inside`). */
+  /** Полуширина оцепления вокруг тел, px (граница — прямоугольник по клеткам, systems/cordon.ts). */
   r: number;
   /** Клетки внутри оцепления (индексы тайлов) и места за лентой, куда выталкивает посторонних. */
   cells: Set<number>;
@@ -48,6 +45,8 @@ export interface CrimeScene {
   investigator: Character | null;
   officer: Character | null;
   medic: Character | null;
+  /** Помощники следователя и патрульные у ленты (systems/SceneWork.ts). */
+  team: Character[];
   closed: boolean;
 }
 
@@ -135,10 +134,11 @@ export class CrimeScenes {
       kind, corpse, bodies: [corpse], x: corpse.x, y: corpse.y, r: kind === 'cp' ? S.radius : S.civilRadius,
       cells: new Set(), outside: [], edge: [], lines: [], block: false,
       since: this.time, investigatedAt: -1, examinedAt: -1,
-      investigator: null, officer: null, medic: null, closed: false,
+      investigator: null, officer: null, medic: null, team: [], closed: false,
     };
-    this.reshape(s);
     this.list.push(s);
+    this.reshape(s);
+    this.ctx.sceneWork?.survey(s);
     this.stats.opened++;
     if (kind === 'civil') this.stats.civil++;
     this.dispatch(s);
@@ -159,6 +159,7 @@ export class CrimeScenes {
     if (!corpse.scanned) s.investigatedAt = -1;
     if (!corpse.covered) s.examinedAt = -1;
     this.reshape(s);
+    this.ctx.sceneWork?.survey(s);
     if (!this.onScene(s.investigator, s)) this.sendInvestigator(s);
     if (!this.onScene(s.medic, s)) this.sendMedic(s);
     if (s.kind === 'cp' && !this.onScene(s.officer, s)) this.sendOfficer(s);
@@ -172,6 +173,8 @@ export class CrimeScenes {
     s.r = Math.max(s.r, o.r);
     s.since = Math.min(s.since, o.since);
     o.closed = true;
+    this.ctx.cordons?.strike(o, o.team);
+    this.relink(o);
     this.release(o);
   }
 
@@ -186,6 +189,7 @@ export class CrimeScenes {
     s.edge.length = 0;
     s.lines.length = 0;
     this.cordon(s);
+    this.relink(s);
     this.updateBlock(s);
   }
 
@@ -213,165 +217,27 @@ export class CrimeScenes {
   }
 
   /**
-   * Граница оцепления: клетки пола в радиусе r от тела, связные с ним (стены и двери не
-   * пересекает). Клетки у края, за которыми ещё пол, — проходы; их группы — отдельные линии
-   * оцепления поперёк прохода, от стены до стены (по углу вокруг тела).
+   * Граница оцепления вокруг тел зоны (systems/cordon.ts): клетки, куда выталкивать, линии поперёк проходов. Между
+   * задевающими друг друга зонами линий нет — ограждение общее.
    */
   private cordon(s: CrimeScene): void {
-    const S = CRIME.scene;
-    const { map, nav } = this.ctx;
-    const ts = map.tileSize;
-    const W = map.width;
-    const open = (tx: number, ty: number): boolean => !map.isSolid(tx, ty) && map.tileAt(tx, ty) !== T.DOOR;
-    const core = this.core(s);
-    const inR = (tx: number, ty: number): boolean => core.some((k) => Math.hypot((tx + 0.5) * ts - k.x, (ty + 0.5) * ts - k.y) <= s.r);
-    const stack: number[] = [];
-    for (const k of core) {
-      const i = Math.floor(k.y / ts) * W + Math.floor(k.x / ts);
-      if (s.cells.has(i)) continue;
-      s.cells.add(i);
-      stack.push(i);
-    }
-    while (stack.length) {
-      const i = stack.pop()!;
-      const tx = i % W;
-      const ty = (i - tx) / W;
-      for (const [dx, dy] of DIRS) {
-        const nx = tx + dx;
-        const ny = ty + dy;
-        const j = ny * W + nx;
-        if (s.cells.has(j) || !open(nx, ny) || !inR(nx, ny)) continue;
-        s.cells.add(j);
-        stack.push(j);
-      }
-    }
-    // Клетки края: рядом пол вне оцепления.
-    const border: number[] = [];
-    const out = new Set<number>();
-    for (const i of s.cells) {
-      const tx = i % W;
-      const ty = (i - tx) / W;
-      let edge = false;
-      for (const [dx, dy] of DIRS) {
-        const j = (ty + dy) * W + tx + dx;
-        if (s.cells.has(j) || !open(tx + dx, ty + dy)) continue;
-        edge = true;
-        out.add(j);
-      }
-      if (edge) border.push(i);
-    }
-    // Куда выталкивать: проходимые якоря за краем.
-    const seen = new Set<number>();
-    for (const j of out) {
-      const jx = j % W;
-      const a = nav.nearestWalkable((jx + 0.5) * ts, ((j - jx) / W + 0.5) * ts, 2);
-      if (a < 0 || seen.has(a)) continue;
-      const x = nav.worldX(a);
-      const y = nav.worldY(a);
-      if (s.cells.has(Math.floor(y / ts) * W + Math.floor(x / ts))) continue;
-      seen.add(a);
-      s.outside.push({ x, y });
-    }
-    // Группы клеток края (8-связность) — проходы.
-    const left = new Set(border);
-    for (const i of border) {
-      const tx = i % W;
-      s.edge.push({ x: (tx + 0.5) * ts, y: ((i - tx) / W + 0.5) * ts });
-    }
-    while (left.size) {
-      const first = left.values().next().value as number;
-      left.delete(first);
-      const group = [first];
-      for (let g = 0; g < group.length; g++) {
-        const gx = group[g] % W;
-        const gy = (group[g] - gx) / W;
-        for (let dy = -1; dy <= 1; dy++) {
-          for (let dx = -1; dx <= 1; dx++) {
-            const j = (gy + dy) * W + gx + dx;
-            if (!left.has(j)) continue;
-            left.delete(j);
-            group.push(j);
-          }
-        }
-      }
-      if (group.length < S.minGap) continue;
-      s.lines.push(...this.line(s, group));
-    }
+    const others = this.list.filter((o) => o !== s && !o.closed);
+    buildCordon(this.ctx, this.core(s), s.r, CORDON_CFG, s, others.length ? (t) => others.some((o) => o.cells.has(t)) : undefined);
+    // Что из этого ставить и кто поставит — наряд (CordonCrew).
+    this.ctx.cordons?.scene(s);
   }
 
-  /** Линия поперёк прохода: клетки края по углу вокруг тела (разрыв — в самом большом промежутке), концы — до стен. */
-  private line(s: CrimeScene, group: number[]): CordonLine[] {
-    const S = CRIME.scene;
-    const { map } = this.ctx;
-    const ts = map.tileSize;
-    const W = map.width;
-    const pts = group.map((i) => {
-      const tx = i % W;
-      const ty = (i - tx) / W;
-      return { x: (tx + 0.5) * ts, y: (ty + 0.5) * ts, a: Math.atan2((ty + 0.5) * ts - s.y, (tx + 0.5) * ts - s.x), tx, ty };
-    });
-    pts.sort((p, q) => p.a - q.a);
-    // Кольцо вокруг тела (широкая улица): начинать после самого большого разрыва по углу.
-    let cut = 0;
-    let gap = pts.length ? pts[0].a + Math.PI * 2 - pts[pts.length - 1].a : 0;
-    for (let k = 1; k < pts.length; k++) {
-      if (pts[k].a - pts[k - 1].a > gap) {
-        gap = pts[k].a - pts[k - 1].a;
-        cut = k;
+  /** Зона s появилась, выросла или снята — линии соседних зон, которые её задевают, заново. */
+  private relink(s: CrimeScene): void {
+    const W = this.ctx.map.width;
+    for (const o of this.list) {
+      if (o === s || o.closed) continue;
+      for (const t of s.cells) {
+        if (!o.cells.has(t) && !o.cells.has(t + 1) && !o.cells.has(t - 1) && !o.cells.has(t + W) && !o.cells.has(t - W)) continue;
+        this.cordon(o);
+        break;
       }
     }
-    const ordered = [...pts.slice(cut), ...pts.slice(0, cut)];
-    // Прореживание: точка через каждые step px.
-    const line: Vec2[] = [];
-    for (const p of ordered) {
-      const last = line[line.length - 1];
-      if (!last || Math.hypot(p.x - last.x, p.y - last.y) >= S.step) line.push({ x: p.x, y: p.y });
-    }
-    const end = ordered[ordered.length - 1];
-    if (line.length && (line[line.length - 1].x !== end.x || line[line.length - 1].y !== end.y)) line.push({ x: end.x, y: end.y });
-    // Концы — до стены: сдвиг к сплошной соседней клетке (на полклетки — в грань стены).
-    const toWall = (p: { tx: number; ty: number }, q: Vec2): void => {
-      for (const [dx, dy] of DIRS) {
-        if (!map.isSolid(p.tx + dx, p.ty + dy)) continue;
-        q.x += dx * ts * 0.5;
-        q.y += dy * ts * 0.5;
-        return;
-      }
-    };
-    if (line.length) {
-      toWall(ordered[0], line[0]);
-      if (line.length > 1) toWall(end, line[line.length - 1]);
-    }
-    let len = 0;
-    for (let k = 1; k < line.length; k++) len += Math.hypot(line[k].x - line[k - 1].x, line[k].y - line[k - 1].y);
-    // Барьеры стоят вдоль края оцепления; лента натянута прямо от стены до стены.
-    if (len > S.tapeMax) return [{ pts: line, barrier: true }];
-    if (line.length <= 2) return [{ pts: line, barrier: false }];
-    // Край загибается (два прохода сошлись углом) — ленты поперёк каждого прохода: делим ломаную
-    // в самой далёкой от хорды точке, пока все точки не ближе bend px к своей хорде.
-    const out: CordonLine[] = [];
-    const split = (i: number, j: number): void => {
-      const p = line[i];
-      const q = line[j];
-      const L = Math.hypot(q.x - p.x, q.y - p.y) || 1;
-      let far = -1;
-      let fd: number = S.bend;
-      for (let k = i + 1; k < j; k++) {
-        const d = Math.abs((q.x - p.x) * (p.y - line[k].y) - (p.x - line[k].x) * (q.y - p.y)) / L;
-        if (d > fd) {
-          fd = d;
-          far = k;
-        }
-      }
-      if (far < 0) {
-        out.push({ pts: [p, q], barrier: false });
-        return;
-      }
-      split(i, far);
-      split(far, j);
-    };
-    split(0, line.length - 1);
-    return out;
   }
 
   /** Точка внутри оцепления s. */
@@ -386,11 +252,11 @@ export class CrimeScenes {
     let bestD: number = CRIME.scene.seek;
     for (const c of this.ctx.entities.list) {
       const b = c.brain;
-      if (!c.alive || c.isPlayer || !(b instanceof CpBrain) || b.scene || b.guardPost || b.medicStation || b.rally) continue;
+      if (!c.alive || c.isPlayer || !(b instanceof CpBrain) || b.scene || b.guardPost || b.medicStation || b.rally || b.review) continue;
       // Начальник тюрьмы (SU.INSP) тюрьму не бросает.
       if (b.duty === 'warden') continue;
       const st = b.fsm.current;
-      if (st === 'fight' || st === 'escort' || st === 'retreat' || st === 'check' || st === 'chase') continue;
+      if (st === 'fight' || st === 'escort' || st === 'retreat' || st === 'check' || st === 'chase' || st === 'pursue') continue;
       if (this.ctx.map.levelAt(c.x, c.y) !== 'city' || !ok(c, b)) continue;
       const d = Math.hypot(c.x - s.x, c.y - s.y);
       if (d < bestD) {
@@ -417,7 +283,8 @@ export class CrimeScenes {
   }
 
   private sendInvestigator(s: CrimeScene): void {
-    const inv = this.nearest(s, (c) => c.rank === CP_UNIT.su1);
+    // Все следователи при деле — помощника с другого места или того, кто своё уже закончил (SceneWork).
+    const inv = this.nearest(s, (c) => c.rank === CP_UNIT.su1) ?? this.ctx.sceneWork?.spare(s) ?? null;
     if (!inv) return;
     s.investigator = inv;
     (inv.brain as CpBrain).assignScene(s, 'investigate');
@@ -468,6 +335,14 @@ export class CrimeScenes {
     return !!c?.alive && ((b instanceof CpBrain && b.scene === s) || (b instanceof ExamineBrain && b.scene === s));
   }
 
+  /** Повёл задержанного — до камеры полгорода: место за ним не держат, приедет другой. */
+  private freeEscorts(s: CrimeScene): void {
+    for (const c of [s.investigator, s.officer, ...s.team]) {
+      const b = c?.brain;
+      if (b instanceof CpBrain && b.scene === s && b.fsm.current === 'escort') b.releaseScene(s);
+    }
+  }
+
   /** Следователь осмотрел тело. */
   investigated(s: CrimeScene): void {
     if (s.investigatedAt >= 0) return;
@@ -514,18 +389,21 @@ export class CrimeScenes {
 
   /** Снять все оцепления (красный код: не до следствия). */
   closeAll(): void {
-    for (const s of this.list) if (!s.closed) this.close(s);
+    for (const s of this.list) if (!s.closed) this.close(s, true);
   }
 
-  private close(s: CrimeScene): void {
+  /** rush — красный код: оцепление бросают как стоит, иначе постовые снимают его и увозят. */
+  private close(s: CrimeScene, rush = false): void {
     s.closed = true;
+    this.relink(s);
     this.release(s);
+    this.ctx.cordons?.strike(s, s.team, rush);
     this.ctx.law.log(`Надзор: оцепление снято — ${this.ctx.map.zoneAtWorld(s.x, s.y)?.name ?? 'город'}.`, 'radio');
   }
 
   /** Отпустить людей зоны к их службе. */
   private release(s: CrimeScene): void {
-    for (const c of [s.investigator, s.officer, s.medic]) {
+    for (const c of [s.investigator, s.officer, s.medic, ...s.team]) {
       const b = c?.brain;
       if (b instanceof CpBrain) b.releaseScene(s);
       else if (b instanceof ExamineBrain && b.scene === s) b.finish(c!);
@@ -557,6 +435,7 @@ export class CrimeScenes {
         continue;
       }
       this.updateBlock(s);
+      if (this.ctx.sceneWork?.enabled) this.freeEscorts(s);
       // Погиб или занят другим — прислать замену.
       if (s.investigatedAt < 0 && !this.onScene(s.investigator, s)) {
         s.investigator = null;
@@ -569,7 +448,8 @@ export class CrimeScenes {
       // Лежит убитый ВС с оружием — мирных за ограждение не пускают (выталкивает к ближайшему месту
       // снаружи); иначе проходят под лентой и между козлами — меньше толкучки.
       if (!s.block || !s.outside.length) continue;
-      for (const c of entities.near(s.x, s.y, s.r + c0, near)) {
+      const reach = s.outside.reduce((m, p) => Math.max(m, Math.hypot(p.x - s.x, p.y - s.y)), s.r);
+      for (const c of entities.near(s.x, s.y, reach + c0, near)) {
         // Лента держит мирных (горожане, ТС, поднадзорные); вооружённых повстанцев она не остановит.
         if (!c.alive || c === s.medic || !CORDONED.has(c.faction) || c.law.phase !== 'none' || !this.inScene(s, c.x, c.y)) continue;
         let best = s.outside[0];
@@ -589,7 +469,6 @@ export class CrimeScenes {
   }
 }
 
-const DIRS: readonly (readonly [number, number])[] = [[1, 0], [-1, 0], [0, 1], [0, -1]];
 /** Запас на радиус персонажа при поиске тех, кто зашёл за ленту. */
 const c0 = 24;
 const near: Character[] = [];

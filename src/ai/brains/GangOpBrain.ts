@@ -1,3 +1,4 @@
+import { INFORMANTS } from '../../config/informants';
 import type { Brain } from '../Brain';
 import type { AiContext } from '../AiContext';
 import type { Character } from '../../entities/Character';
@@ -9,12 +10,15 @@ import { faceMovement, faceTowards } from '../facing';
 import { CHARACTER } from '../../config/entities';
 import { COMBAT } from '../../config/combat';
 import { GANGS } from '../../config/gangs';
+import { GANG_JOBS, GANG_LAND } from '../../config/gangWar';
 import { canSeeCircle } from '../../world/visibility';
 import { LAW } from '../../config/law';
 import { banditFight, endBanditFight, followColumn, newBanditFight, watchSector } from '../Tactics';
 import { PRISON } from '../../config/prison';
 import { PARTISANS } from '../../config/underground';
 import { randomAnchorAround } from '../destinations';
+
+const near: Character[] = [];
 
 /**
  * Боец банды на деле (GangSystem.startOp) — мозг на время дела, потом прежний (finish):
@@ -26,7 +30,13 @@ import { randomAnchorAround } from '../destinations';
  *  defend — стычка на своём районе (война банд): бегом к месту, бой берёт на себя Gunner; стычка кончилась — домой;
  *  storm — дело с подпольем (group): штурм тюрьмы — к месту сбора, огня не открывают; сигнал группы
  *    (group.attack) — стволы, огонь по охране, внутрь тюрьмы; охота на патруль ВС — держатся у ведущего
- *    подполья, по сигналу — огонь по патрулю; бой дольше PRISON.assault.fight / PARTISANS.hunt.fight — домой.
+ *    подполья, по сигналу — огонь по патрулю; бой дольше PRISON.assault.fight / PARTISANS.hunt.fight — домой;
+ *  loot — налёт при красном коде (вакханалия, GANGS.red): к объекту колонной, путь — в обход ВС (Gangs.lootCost);
+ *    охраняемый (loud) — ближе engage стволы, нападение на Протекторат; лавка, склад ТС — тихо (дверь с петель),
+ *    стволы — если заметили; окрик ВС — огонь при перевесе, иначе другой дорогой; полегла доля retreat — отход; у
+ *    объекта ближе reach — каждые grab с порция добычи в общак (Gangs.grab), всё унесли — домой. К объекту не пройти
+ *    (заперто) — к запасной точке (крыльцо).
+ *  prowl — вылазка при красном коде (systems/GangProwl): со стволами по переулкам, засада на ВС, бой, отход — и за следующим.
  * Стреляет по врагам (Gunner): бойцам чужой банды в стычке и, раз напал, — по ВС. По городу — вместе
  * (GANGS.pairs): остальные идут колонной за ведущим (первый живой из команды), ведущий ждёт отставших;
  * ведущий остался один — дело бросает.
@@ -41,6 +51,17 @@ export class GangOpBrain implements Brain {
   private readonly column = { repath: 0 };
   private waiting = false;
   private waited = 0;
+  private guestWait = 0;
+  /** Разбор со стукачом: уже сошлись (сказали, начали); он заперся дома — ждут у двери. */
+  private struck = false;
+  private atDoor = false;
+  /** Налёт: сколько раз не прошли к объекту; таймер порции добычи. */
+  private blocked = 0;
+  private failSeen = false;
+  private grabT = 0;
+  private lootGoal: { x: number; y: number } | null = null;
+  /** Налёт: на окрик ВС уже уходили другой дорогой. */
+  private dodged = false;
 
   constructor(self: Character, ctx: AiContext, readonly op: GangOp, private readonly saved: Brain | null) {
     this.gunner = new Gunner(ctx.rng);
@@ -70,11 +91,11 @@ export class GangOpBrain implements Brain {
     let best: Character | null = null;
     let bestD: number = GANGS.ops.hit.seek;
     for (const o of ctx.entities.list) {
-      if (!o.alive || o.faction !== 'cp' || !o.fit || ctx.map.levelAt(o.x, o.y) !== 'city') continue;
+      if (!o.alive || o.faction !== 'cp' || !o.fit || ctx.map.levelAt(o.x, o.y) !== 'city' || ctx.combat.spared(o)) continue;
       // У своей общаги не нападают (GANGS.ops.hit.homeClear): бой пришёл бы домой.
       if (Math.hypot(o.x - this.op.gang.hq.x, o.y - this.op.gang.hq.y) < GANGS.ops.hit.homeClear) continue;
       const k = ctx.map.zoneAtWorld(o.x, o.y)?.kind;
-      if (k === 'nexus' || k === 'cells' || k === 'checkpoint' || k === 'outlands' || k === 'wasteland' || k === 'arsenal' || k === 'prison' || k === 'academy') continue;
+      if (k === 'nexus' || k === 'cells' || k === 'checkpoint' || k === 'outlands' || k === 'wasteland' || k === 'arsenal' || k === 'prison' || k === 'academy' || k === 'entry') continue;
       const d = Math.hypot(o.x - self.x, o.y - self.y);
       if (d < bestD) {
         bestD = d;
@@ -90,7 +111,7 @@ export class GangOpBrain implements Brain {
     let bestD = Infinity;
     const R = RESPONSE.gang.rescue.engage * 2;
     for (const o of ctx.entities.list) {
-      if (!o.alive || !o.fit || o.faction !== 'cp' || Math.hypot(o.x - at.x, o.y - at.y) > R) continue;
+      if (!o.alive || !o.fit || o.faction !== 'cp' || Math.hypot(o.x - at.x, o.y - at.y) > R || ctx.combat.spared(o)) continue;
       const d = Math.hypot(o.x - self.x, o.y - self.y);
       if (d < bestD) {
         bestD = d;
@@ -119,7 +140,7 @@ export class GangOpBrain implements Brain {
    */
   private together(self: Character, ctx: AiContext, dt: number): boolean {
     // На подмогу у себя на районе и на выручку бегут каждый сам.
-    if (this.op.kind === 'defend' || this.op.kind === 'rescue') return false;
+    if (this.op.kind === 'defend' || this.op.kind === 'rescue' || this.op.kind === 'punish') return false;
     const crew = this.crew();
     const lead = crew[0];
     if (!lead) return false;
@@ -137,6 +158,15 @@ export class GangOpBrain implements Brain {
     }
     if (crew.length < P.min) {
       this.finish(self, ctx);
+      return true;
+    }
+    // С бригадой идёт игрок (GangJobs) — ведущий его ждёт, но не до бесконечности.
+    const guest = this.op.guest;
+    if (guest?.alive && this.guestWait < GANG_JOBS.hold && Math.hypot(guest.x - self.x, guest.y - self.y) > GANG_JOBS.wait) {
+      this.guestWait += dt;
+      this.op.until += dt;
+      this.mover.stop();
+      faceTowards(self, guest.x, guest.y, dt);
       return true;
     }
     let nearest = Infinity;
@@ -167,15 +197,30 @@ export class GangOpBrain implements Brain {
       return;
     }
     this.repath -= dt;
+    if (op.kind === 'prowl') {
+      this.prowl(self, ctx, dt);
+      return;
+    }
+    // Налёт: полегла половина команды (убиты, ранены, взяты) — сорван, отход и посреди боя: живыми — на следующий.
+    if (op.kind === 'loot' && op.until > -Infinity) {
+      const crew = this.crew();
+      if (crew[0] === self && crew.length <= op.team.length * GANGS.red.retreat) {
+        ctx.gangs.abortLoot(op, self);
+        this.over();
+        return;
+      }
+    }
     // На штурм идут под видом прохожих: до сигнала подполья не стреляют (если не ранили).
     if (op.kind === 'storm') this.gunner.holdFire = !op.group?.attack && now - self.lastHurt > 5;
     // Сигнал подполья — стволы сразу у всех (не ждать, пока ведущий, собирающий отставших, дойдёт до дела).
     if (op.kind === 'storm' && op.group?.attack && !self.hostile) this.attack(self, ctx, 'storm');
     const fighting = this.gunner.update(self, ctx, dt);
     if (!(fighting && this.gunner.target) && this.bandit.home) endBanditFight(self, this.bandit);
-    if (fighting && this.gunner.target) {
+    if (this.bandit.tactics.rescue(self, ctx, this.gunner, this.mover, dt) || ctx.scavenge.step(self, this.gunner, this.mover, dt)) {
+      // Свой из банды тяжело ранен рядом — оттащить из-под огня и поднять (в бою — если лежит близко); у тела рядом ствол лучше — взять.
+    } else if (fighting && this.gunner.target) {
       // Операции ВС включены — из укрытий и на ходу (RESPONSE.bandit), иначе — стоя.
-      if (!(ctx.response?.enabled && op.kind !== 'storm' && banditFight(self, ctx, this.gunner, this.mover, this.bandit, dt))) this.mover.stop();
+      if (!(ctx.response?.enabled && banditFight(self, ctx, this.gunner, this.mover, this.bandit, dt))) this.mover.stop();
     } else if (!(op.kind === 'convoy' && ctx.gangs.lootToStash(op.gang, self)) && this.together(self, ctx, dt)) {
       if (self.brain !== this) return;
       this.mover.update(self, ctx, dt);
@@ -186,7 +231,8 @@ export class GangOpBrain implements Brain {
         case 'buy':
         case 'sell': {
           const to = op.target;
-          if (!to || op.done) {
+          // Лавку закрыли, пока шли, — дело не вышло (в запертую дверь не бьются).
+          if (!to || op.done || (this.mover.status === 'failed' && op.shop && ctx.locks?.shut(op.shop))) {
             this.over();
             return;
           }
@@ -213,10 +259,34 @@ export class GangOpBrain implements Brain {
             return;
           }
           const st = this.mover.status;
+          if (op.point) {
+            // Война за район: дошли — берём точку и держимся рядом, пока не станет нашей (GangLand).
+            const { land } = ctx.gangs;
+            if (op.won || op.point.owner === op.gang.id) {
+              this.over();
+              return;
+            }
+            const d = Math.hypot(to.x - self.x, to.y - self.y);
+            if (d < GANG_LAND.r * 0.6 && !land.begin(op.gang, op.point)) {
+              this.over();
+              return;
+            }
+            if (st === 'failed' && ++this.blocked > 5) {
+              this.over();
+              return;
+            }
+            if (this.repath <= 0 || st === 'idle' || st === 'failed') {
+              this.repath = ctx.rng.range(3, 6);
+              const a = d < GANG_LAND.r ? randomAnchorAround(to, ctx, 0, 4, new Set()) : -1;
+              if (a >= 0) this.mover.goTo(self, ctx, a);
+              else this.goTo(self, ctx, to);
+            }
+            break;
+          }
           if (st === 'idle' || st === 'arrived' || st === 'failed') {
             // В чужом районе — бродить около цели.
             const near = Math.hypot(to.x - self.x, to.y - self.y) < 200;
-            const a = near && op.rival ? ctx.gangs.turfAnchor(op.rival) : -1;
+            const a = near && op.rival ? ctx.gangs.turfStreet(op.rival, self) : -1;
             if (a >= 0 && Math.hypot(ctx.nav.worldX(a) - to.x, ctx.nav.worldY(a) - to.y) < 500) this.mover.goTo(self, ctx, a);
             else this.goTo(self, ctx, to);
           }
@@ -241,14 +311,18 @@ export class GangOpBrain implements Brain {
         }
         case 'rescue': {
           // Выручить своего: бегом к месту; ВС у места ближе engage — стволы наружу, бьём по оцеплению.
-          const to = op.target;
           const m = op.mate;
-          if (!to || !m || !m.alive || m.law.phase !== 'none' || !ctx.response?.opOf(m)) {
+          // Своего ведут в наручниках (GangAid) — бежим за конвоем, бьём по конвоиру.
+          const convoy = !!m && m.alive && m.law.phase === 'cuffed' && !!m.law.handler;
+          if (convoy) op.target = { x: m!.x, y: m!.y };
+          const to = op.target;
+          if (!to || !m || !m.alive || (!convoy && (m.law.phase !== 'none' || !ctx.response?.opOf(m)))) {
             this.over();
             return;
           }
           this.mover.speed = CHARACTER.runSpeed * 0.9;
-          if (!this.prey?.alive || !this.prey.fit || this.repath <= 0) this.prey = this.cordonPrey(self, ctx, to);
+          if (convoy) this.prey = m.law.handler;
+          else if (!this.prey?.alive || !this.prey.fit || this.repath <= 0) this.prey = this.cordonPrey(self, ctx, to);
           const p = this.prey ?? to;
           const d = Math.hypot(p.x - self.x, p.y - self.y);
           if (!self.hostile && this.prey && d < RESPONSE.gang.rescue.engage) this.attack(self, ctx, 'rescue');
@@ -258,9 +332,47 @@ export class GangOpBrain implements Brain {
           }
           break;
         }
+        case 'punish': {
+          // Разбор со стукачом: к нему; сошлись — бить (кулаками, своим мозгом) или убить (вражда — стреляют).
+          const m = op.mate;
+          if (!m || !m.alive || m.downed || m.law.phase !== 'none' || ctx.map.levelAt(m.x, m.y) !== 'city') {
+            this.over();
+            return;
+          }
+          const d = Math.hypot(m.x - self.x, m.y - self.y);
+          this.mover.speed = d < 260 ? CHARACTER.runSpeed * 0.85 : CHARACTER.walkSpeed * 1.15;
+          const P = INFORMANTS.punish;
+          if (op.kill) {
+            if (d < P.engage * 5 && !this.struck) {
+              this.struck = true;
+              ctx.brawls.feud(op.gang.id, m, 90);
+              self.say(ctx.rng.pick(INFORMANTS.lines.punish), ctx.law.now, 2);
+              ctx.informants?.punished(m, true);
+            }
+          } else if (d < P.engage) {
+            self.say(ctx.rng.pick(INFORMANTS.lines.punish), ctx.law.now, 2);
+            if (!this.struck) ctx.informants?.punished(m, false);
+            this.struck = true;
+            this.finish(self, ctx);
+            if (ctx.brawls.start(self, m, ctx.brawls.fighting(m))) m.say(ctx.rng.pick(INFORMANTS.lines.victim), ctx.law.now, 2);
+            return;
+          }
+          const st = this.mover.status;
+          if (this.repath <= 0 || (!this.atDoor && (st === 'idle' || st === 'failed' || st === 'arrived'))) {
+            // Заперся в доме — ждут у его двери: в просторной квартире «рядом с ним» — всё ещё за замком.
+            const door = ctx.locks.doorstep(self, m.x, m.y);
+            this.atDoor = door >= 0;
+            this.repath = this.atDoor ? ctx.rng.range(3, 6) : 1.2;
+            if (this.atDoor) this.mover.goTo(self, ctx, door);
+            else this.goTo(self, ctx, m);
+          }
+          break;
+        }
         case 'defend': {
           const to = op.target;
-          if (!to || !op.rival || !ctx.gangs.feuding(op.gang.id, op.rival.id)) {
+          if (!to || !op.rival || !(op.point ? ctx.gangs.land.siegeOf(op.point) : ctx.gangs.feuding(op.gang.id, op.rival.id))) {
+            // Захват отбили — дело сделано.
+            op.won = !!op.point && op.point.owner === op.gang.id;
             this.over();
             return;
           }
@@ -291,9 +403,11 @@ export class GangOpBrain implements Brain {
               return;
             }
             const st = this.mover.status;
-            if (Math.hypot(at.x - self.x, at.y - self.y) > 90 && (this.repath <= 0 || st === 'idle' || st === 'failed')) {
-              this.repath = 2;
-              const a = randomAnchorAround(at, ctx, 1, 4, new Set());
+            // Ждут сигнала вразброс (как прохожие), а не толпой посреди улицы: толпу бойцов банды ВС заметит и разгонит.
+            const crowded = ctx.entities.near(self.x, self.y, 70, near).some((o) => o !== self && o.alive && o.gang === self.gang);
+            if ((Math.hypot(at.x - self.x, at.y - self.y) > 200 || (crowded && st !== 'moving' && st !== 'pending')) && (this.repath <= 0 || st === 'idle' || st === 'failed' || st === 'arrived')) {
+              this.repath = ctx.rng.range(3, 6);
+              const a = randomAnchorAround(at, ctx, 3, 9, new Set());
               if (a >= 0) this.mover.goTo(self, ctx, a);
               else this.goTo(self, ctx, at);
             } else if (st === 'arrived') this.mover.stop();
@@ -322,6 +436,80 @@ export class GangOpBrain implements Brain {
             const a = randomAnchorAround(c, ctx, R[0], R[1], new Set());
             if (a >= 0) this.mover.goTo(self, ctx, a);
             else this.goTo(self, ctx, c);
+          }
+          break;
+        }
+        case 'loot': {
+          const R = GANGS.red;
+          if (!op.target || !op.loot) {
+            this.over();
+            return;
+          }
+          // Охраняемый объект (склад Протектората, академия — R.loud) — громко: ближе engage или у точки снаружи —
+          // стволы наружу (вахта вооружённых не держит). Лавка, склад ТС — тихо: дверь с петель без стрельбы, стволы —
+          // только если заметили (окрик, ранили), иначе тревога соберёт ВС со всего квартала.
+          const loud = R.loud.includes(op.loot.kind);
+          const past = self.hostile || !!op.broke;
+          const approach = !past ? op.loot.approach : null;
+          const to = approach ?? op.target;
+          const d = Math.hypot(to.x - self.x, to.y - self.y);
+          const atDoor = !!approach && d < R.reach;
+          // Окрик патруля ВС по дороге («в укрытие, или огонь»): уже бьют на поражение или ВС рядом меньше, чем своих
+          // (R.outnumber), — не ждут пули, стволы наголо; иначе — из виду, другой дорогой (путь заново в обход ВС).
+          const challenged = !self.hostile && ctx.war.challenged(self);
+          const strong = this.crew().length >= ctx.gangs.vsNear(self.x, self.y) * R.outnumber;
+          const fire = challenged && (ctx.war.marked.has(self) || strong);
+          if (challenged && !fire && !this.dodged) {
+            this.dodged = true;
+            ctx.gangs.stats.dodged++;
+            this.repath = 0;
+          }
+          if (!self.hostile && ((loud && ((!approach && d < R.engage) || atDoor)) || now - self.lastHurt < 2 || fire)) this.attack(self, ctx, 'loot', d > R.engage);
+          if ((self.hostile || atDoor) && op.loot.shop && !op.broke) {
+            op.broke = true;
+            ctx.gangs.breakIn(op);
+          }
+          // Цель сменилась (у двери — теперь к месту; запасная точка) — путь заново.
+          const goal = self.hostile || op.broke ? op.target : to;
+          if (goal !== this.lootGoal) {
+            this.lootGoal = goal;
+            this.repath = 0;
+            this.failSeen = false;
+          }
+          if (!approach && d < R.reach) {
+            this.mover.stop();
+            this.grabT += dt;
+            if (this.grabT >= R.grab) {
+              this.grabT = 0;
+              if (!ctx.gangs.grab(op, self)) {
+                this.over();
+                return;
+              }
+            }
+            break;
+          }
+          // Быстрым шагом, как ведомые в колонне (GANGS.pairs.walkMax): ведущий не отрывается от своих.
+          this.mover.speed = LAW.runSpeed * GANGS.pairs.walkMax;
+          // Путь — в обход ВС (дворами, переулками; ведомые идут за ведущим тем же путём); у самого объекта с боем — напрямую.
+          this.mover.extraCost = self.hostile && d < R.engage * 2 ? undefined : ctx.gangs.lootCost();
+          const st = this.mover.status;
+          // Путь не нашёлся — одна неудача на попытку, повтор через 1.5 с (длинный путь через город ищется по частям
+          // и бывает отказ на один раз); не пройти раз за разом (заперто) — к запасной точке, и к ней — дело брошено.
+          if (st === 'failed' && !this.failSeen) {
+            this.failSeen = true;
+            this.repath = Math.min(this.repath, 1.5);
+            if (++this.blocked >= 3 && op.loot.alt && op.target !== op.loot.alt) {
+              op.target = op.loot.alt;
+              this.blocked = 0;
+            } else if (this.blocked >= 6) {
+              this.over();
+              return;
+            }
+          }
+          if (this.repath <= 0 || st === 'idle' || st === 'arrived') {
+            this.repath = 2;
+            this.failSeen = false;
+            this.goTo(self, ctx, goal);
           }
           break;
         }
@@ -358,12 +546,37 @@ export class GangOpBrain implements Brain {
     if (!this.gunner.look(self, ctx, dt)) faceMovement(self, ctx, dt);
   }
 
+  /** Вылазка при красном коде (systems/GangProwl): бой — из укрытий, в отход — не ввязываясь; прочее решает ведущий группы. */
+  private prowl(self: Character, ctx: AiContext, dt: number): void {
+    const p = this.op.prowl!;
+    const away = p.phase === 'away';
+    this.gunner.holdFire = ctx.prowls.holds(p, self, this.gunner);
+    const hot = this.gunner.update(self, ctx, dt) && !!this.gunner.target && !this.gunner.holdFire && !away;
+    if (!hot && this.bandit.home) endBanditFight(self, this.bandit);
+    if (!away && (this.bandit.tactics.rescue(self, ctx, this.gunner, this.mover, dt) || ctx.scavenge.step(self, this.gunner, this.mover, dt))) {
+      // Поднять своего; забрать ствол получше.
+    } else if (hot) {
+      if (!(ctx.response?.enabled && banditFight(self, ctx, this.gunner, this.mover, this.bandit, dt))) this.mover.stop();
+    } else if (!ctx.prowls.step(self, p, this.mover, this.column, dt)) {
+      this.finish(self, ctx);
+      return;
+    }
+    this.mover.update(self, ctx, dt);
+    if (this.gunner.holdFire || !this.gunner.look(self, ctx, dt)) faceMovement(self, ctx, dt);
+  }
+
   /** Напасть на Протекторат: вся команда достаёт стволы — враги Протектората, в розыске. */
-  private attack(self: Character, ctx: AiContext, what: 'hit' | 'convoy' | 'storm' | 'rescue'): void {
+  private attack(self: Character, ctx: AiContext, what: 'hit' | 'convoy' | 'storm' | 'rescue' | 'loot', away = false): void {
     for (const c of this.op.team) {
       if (!c.alive || c.hostile) continue;
       c.hostile = true;
       ctx.law.declare(c, 'attackCp');
+    }
+    if (what === 'loot') {
+      self.say(ctx.rng.pick(GANGS.red.lines.attack), ctx.law.now, 2);
+      const name = this.op.loot?.name ?? 'объект';
+      ctx.war.raiseAlarm(self.x, self.y, away ? `банда идёт грабить ${name}` : `банда грабит ${name}`, false, { kind: 'gang', suspect: self });
+      return;
     }
     if (what === 'rescue') {
       self.say(ctx.rng.pick(RESPONSE.gang.lines.attack), ctx.law.now, 2);

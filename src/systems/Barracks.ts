@@ -101,7 +101,8 @@ export class Barracks {
   }
 
   private guard(c: Character): boolean {
-    return c.faction === 'cp' && !c.cadet;
+    // Десант (временный, systems/Airlift) — на довольствии ГЭС, не казармы.
+    return c.faction === 'cp' && !c.cadet && !c.temp;
   }
 
   // ——— Увольнительные ———

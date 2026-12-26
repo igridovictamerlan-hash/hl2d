@@ -55,6 +55,14 @@ export class Inventory {
     return true;
   }
 
+  /** Сколько штук ещё влезет. */
+  room(id: ItemId): number {
+    const max = ITEMS[id].stack;
+    let n = Math.max(0, this.capacity - this.slots.length) * max;
+    for (const s of this.slots) if (s.id === id) n += Math.max(0, max - s.qty);
+    return n;
+  }
+
   /** Забрать всё (лут с тела). */
   takeAll(): Stack[] {
     return this.slots.splice(0, this.slots.length);

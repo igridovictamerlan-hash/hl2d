@@ -39,7 +39,7 @@ export function bbox(g: Grid): [number, number, number, number] | null {
 }
 
 /** Пиксели рамки сетки — в новую картинку. */
-function imageOf(g: Grid, b: [number, number, number, number]): ImageData {
+export function imageOf(g: Grid, b: [number, number, number, number]): ImageData {
   const w = b[2] - b[0] + 1;
   const h = b[3] - b[1] + 1;
   const img = new ImageData(w, h);
@@ -61,7 +61,7 @@ function imageOf(g: Grid, b: [number, number, number, number]): ImageData {
 }
 
 /** Угол и размер рамки в координатах силуэта. */
-function frameOf(g: Grid, b: [number, number, number, number]): Omit<Sprite, 'cv'> {
+export function frameOf(g: Grid, b: [number, number, number, number]): Omit<Sprite, 'cv'> {
   return { x0: b[0] - g.ox, y0: b[1] - g.oy, w: b[2] - b[0] + 1, h: b[3] - b[1] + 1 };
 }
 
@@ -112,6 +112,20 @@ export class SpriteCache {
       () => this.pending.delete(key),
     );
     return null;
+  }
+
+  /** Спрайт key готовит кто-то другой (composer.ts): придёт — deliver, не придёт — forget. */
+  expect(key: string): void {
+    this.pending.add(key);
+  }
+
+  deliver(key: string, spr: Sprite): void {
+    if (this.pending.delete(key)) this.store(key, spr);
+    else release(spr);
+  }
+
+  forget(key: string): void {
+    this.pending.delete(key);
   }
 
   /** Спрайт сразу, холстом (показать больше нечего); заказанная картинка, если придёт, его заменит. */

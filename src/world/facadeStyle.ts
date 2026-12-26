@@ -9,15 +9,15 @@ import { hash2 } from '../core/rng';
  */
 type Hsl = { readonly h: number; readonly s: number; readonly l: number };
 
-export type Family = 'slum' | 'amsterdam' | 'munich' | 'london' | 'grand' | 'civic';
+export type Family = 'slum' | 'amsterdam' | 'munich' | 'london' | 'grand' | 'civic' | 'block';
 /** Верх фасада: карниз, парапет (за ним мансарда), свес крыши; щипцы — ступенчатый, с шеей, колоколом, треугольный. */
 export type FacadeTop = 'cornice' | 'parapet' | 'eave' | 'step' | 'neck' | 'bell' | 'spout';
-/** Кровля: конёк вдоль улицы, поперёк (щипец к улице), вальмовая, мансарда. */
-export type RoofForm = 'ew' | 'ns' | 'hip' | 'mansard';
-export type RoofMat = 'tile' | 'pantile' | 'slate' | 'copper';
-export type WallMat = 'brick' | 'stucco' | 'stone';
-/** Над окном: перемычка, лучковая арка, замковый камень, сандрик-фронтон, крашеный наличник. */
-export type WindowHead = 'lintel' | 'arch' | 'keystone' | 'pediment' | 'surround';
+/** Кровля: конёк вдоль улицы, поперёк (щипец к улице), вальмовая, мансарда; плоская — у зданий Протектората. */
+export type RoofForm = 'ew' | 'ns' | 'hip' | 'mansard' | 'flat';
+export type RoofMat = 'tile' | 'pantile' | 'slate' | 'copper' | 'concrete';
+export type WallMat = 'brick' | 'stucco' | 'stone' | 'concrete' | 'steel';
+/** Над окном: перемычка, лучковая арка, замковый камень, сандрик-фронтон, крашеный наличник; slit — окно-бойница. */
+export type WindowHead = 'lintel' | 'arch' | 'keystone' | 'pediment' | 'surround' | 'slit';
 
 export interface FacadeKit {
   family: Family;
@@ -33,7 +33,7 @@ export interface FacadeKit {
   win: number;
   head: WindowHead;
   /** Переплёт: подъёмное окно (сверху и снизу по стеклу) или створки крестом. */
-  bars: 'sash' | 'casement';
+  bars: 'sash' | 'casement' | 'slit';
   shutters: string | null;
   /** Доля окон с ящиком цветов, со шторами. */
   boxes: number;
@@ -54,19 +54,25 @@ export interface FacadeKit {
   banners: boolean;
   /** Доля разбитых и заколоченных окон (Слобода). */
   broken: number;
+  /** Плющ по краю фасада от земли, мох по цоколю (FACADES.green). */
+  ivy: boolean;
+  moss: boolean;
+  /** Углы дома — светлым камнем вперевязку (FACADES.quoins). */
+  quoins: boolean;
   seed: number;
 }
 
 const r01 = (seed: number, k: number): number => hash2(seed, k, 0x7fa) / 4294967296;
 const pick = <V>(list: readonly V[], seed: number, k: number): V => list[hash2(seed, k, 0x3c1) % list.length];
 
-/** Набор дома b; width — ширина главного фасада в тайлах (узкий дом — щипец к улице). */
-export function facadeKit(b: Building, width: number): FacadeKit {
+/** Набор дома b; width — ширина главного фасада в тайлах (узкий дом — щипец к улице); block — здание в стальных стенах Протектората. */
+export function facadeKit(b: Building, width: number, block = false): FacadeKit {
   const seed = hash2(b.id, b.x0 * 7 + b.y0, 0x5f);
   const F = FACADES;
   const narrow = width <= 6;
   let family: Family;
-  if (b.kind === 'civic' || b.kind === 'canteen' || b.kind === 'dorm') family = 'civic';
+  if (block) family = 'block';
+  else if (b.kind === 'civic' || b.kind === 'canteen' || b.kind === 'dorm') family = 'civic';
   else if (b.kind === 'villa') family = 'grand';
   else if (b.district === 'slum') family = 'slum';
   else if (b.district === 'upper') family = r01(seed, 1) < 0.62 ? 'london' : 'grand';
@@ -78,7 +84,7 @@ export function facadeKit(b: Building, width: number): FacadeKit {
     trim: F.trim.white, storeys: base, bay: F.bay[family], win: F.window[family], head: 'lintel', bars: 'sash', shutters: null,
     boxes: 0, curtains: 0.5, balcony: false, oriel: false, door: pick(F.doors.amsterdam, seed, 5), fanlight: false, porch: 'plain',
     top: 'cornice', roof: 'ew', roofMat: 'tile', roofColor: pick(F.roof.tile, seed, 6), dormers: false, grime: F.grime[family],
-    posters: false, laundry: false, banners: false, broken: 0, seed,
+    posters: false, laundry: false, banners: false, broken: 0, ivy: false, moss: false, quoins: false, seed,
   };
   switch (family) {
     case 'slum': {
@@ -211,6 +217,27 @@ export function facadeKit(b: Building, width: number): FacadeKit {
       break;
     }
   }
+  if (family === 'block') {
+    const B = F.block;
+    k.wall = 'steel';
+    k.wallColor = pick(B.steel, seed, 61);
+    k.ground = 'concrete';
+    k.groundColor = pick(B.concrete, seed, 62);
+    k.trim = B.trim;
+    k.storeys = Math.max(2, Math.min(3, base));
+    k.head = 'slit';
+    k.bars = 'slit';
+    k.curtains = 0;
+    k.door = B.door;
+    k.top = 'parapet';
+    k.roof = 'flat';
+    k.roofMat = 'concrete';
+    k.roofColor = pick(B.roof, seed, 63);
+    k.banners = width >= 8;
+  }
+  k.ivy = r01(seed, 58) < (F.green.ivy[family] ?? 0);
+  k.moss = r01(seed, 59) < (F.green.moss[family] ?? 0);
+  k.quoins = r01(seed, 60) < (F.quoins[family] ?? 0);
   return k;
 }
 

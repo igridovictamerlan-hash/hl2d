@@ -1,75 +1,87 @@
 /** Описание системы — docs/rendering.md. */
-import { ITEMS } from '../config/items';
-import type { Character, SpeechKind } from './Character';
+import { ITEMS, WEAPONS } from '../config/items';
+import { bedOf, type Character } from './Character';
 import type { View } from '../core/Camera';
-import { FACTIONS, colorsOf, cpUnit, rankOf } from '../config/factions';
-import { plainclothesOf } from '../config/clothes';
+import { colorsOf } from '../config/factions';
 import { LOYALTY } from '../config/loyalty';
-import { familyTitle, type FamilySystem } from '../systems/Families';
+import type { FamilySystem } from '../systems/Families';
 import type { GangSystem } from '../systems/Gangs';
 import type { Relations } from '../systems/Relations';
 import type { Senses } from '../systems/Senses';
-import { RELATIONS } from '../config/relations';
-import { PROFESSIONS, DEFAULT_PROFESSION } from '../config/professions';
 import { SUPPLY_LOOK } from '../config/port';
 import { RENDER } from '../config/render';
 import { lerp } from '../core/math';
+import { stampEllipse } from '../core/stamps';
+import { FEET } from '../world/rays/surface';
 import { drawWeapon } from './WeaponRenderer';
 import { bootColor, defaultKit, drawPawnShadow, handColor, lookSeed, pawnDir } from './PawnRenderer';
-import { isWalking } from './gait';
+import { VIEW_DIR, VIEW_TURN, isWalking } from './gait';
 import { animOf, isTalking, drawActionHands, drawBlanket, drawCustodyHands, drawDust, drawGestureHands, drawHandProps, drawSleepZ, drawWorkHands, hurtFlash } from './poses';
 import { CHARACTER } from '../config/entities';
 import { drawPawnCached, drawPawnSprite } from './PawnCache';
+import { dollSpot, drawDoll, litterOf } from './dolls';
+import { boundHands, drawFingers, fitHands, fitting, heldBy, leadHand, lowOf, type Grip } from './custody';
+import { drawLitter, drawStraps, haulDepth, haulHands, haulOf, haulOne, tugOf, type Tug } from './haul';
+import { bloodOn } from './wounds';
+import { newFall } from './fall';
+import type { GameMap } from '../world/GameMap';
 import { isPixelStyle } from './pixel/pawnStyle';
-import { HandRecorder, bodyOffset, breathing, drawPixelFrame, gunHold, newFrame, pixelFrameEnd, pixelFrameStart } from './pixel/pixelPawn';
+import { drawSceneAct } from './scenePose';
+import { dashLean, drawDive, slideDir, stretched } from './dashPose';
+import { CombatPoses, twisted } from './pixel/combatPose';
+import { STANCE } from '../config/stance';
+import { HandRecorder, bodyOffset, breathing, newFrame, newPosed, pixelFrameEnd, pixelFrameStart, bodyDrop, handShift, poseFrame, posedAlive, putFrame, type PixelFrame, type PosedFrame } from './pixel/pixelPawn';
+import { EMPTY } from './pixel/pixelSprites';
+import { carryBag, type BagPlace } from './pixel/bag';
+import { gunStance, magOut, reloadHand, type StanceStep } from './pixel/gunStance';
+import { gunStateOf, magColor, type GunState } from './gunModel';
+import { RestPoses, type Rest } from './pixel/restPose';
+import type { Flashlights } from './flashlights';
+import { WEAPON_SPRITES } from '../config/weaponSprites';
+import { FLASHLIGHT } from '../config/flashlight';
+import { gunPoint } from './pixel/pixelWeapons';
+import { REST } from '../config/rest';
+import { pixelSpecOf } from './pixel/pixelSpec';
+import { rgb } from './pixel/grid';
+import type { PawnGlow } from '../world/Lighting';
 import { PIXEL } from '../config/pixelPawns';
 import type { PawnAnim } from './poses';
 import type { MeleeSwing } from './meleePose';
 import type { PawnDir } from './PawnRenderer';
-import { clothesOf } from '../systems/Gear';
 import { PAWN } from '../config/pawns';
 import { LIGHTING } from '../config/lighting';
 import { apparentFaction, displayName } from './cover';
+import { NamePlates } from './NamePlates';
+import { isLoyalistUniform } from './plateInfo';
+import { isFemaleName } from '../config/names';
 import { CROUCH, DOWNED, TRENCH } from '../config/tactics';
 import { HOSPITAL_LOOK } from '../config/hospital';
 import type { PawnLook } from './PawnRenderer';
 import { drawFists, fistsShown, flinchOf, meleeSwing } from './meleePose';
 import { MELEE_LOOK } from '../config/melee';
+import { AIRLIFT } from '../config/airlift';
+import type { StandingProps } from '../world/CordonView';
 
-/**
- * Видит ли viewer «тайную» профессию c (RENDER.entity.labels.secret: бандит, вор, беглец): себя — да; бойцов банд —
- * только тот, кто сам в банде. Остальным такой — просто «Гражданин», без цвета и названия банды.
- */
-export function seesCrew(viewer: Character | null, c: Character): boolean {
-  if (viewer === c || !c.profession || !SECRET.has(c.profession)) return true;
-  return !!viewer && viewer.gang >= 0 && c.gang >= 0;
-}
-const SECRET = new Set<string>(RENDER.entity.labels.secret);
+export { isLoyalistUniform, roleLabel } from './plateInfo';
 
-/**
- * Подпись роли над пешкой — коротко и по-русски: должность у ВС («Патрульный», «Следователь»), юнит у армии
- * («Ветеран»), профессия или сторона у остальных («ТС», «Гражданин»); тайная профессия — только своим (seesCrew);
- * задержанный — «задержан», сидящий — «в КПЗ». Номер CID, семья и банда — в подробной подписи под курсором.
- */
-export function roleLabel(c: Character, viewer: Character | null = null): string {
-  let s: string;
-  // Партизан в маскировке подписан по личине: гражданин, рабочий ТС, сотрудник ВС.
-  if (c.disguised) {
-    const cv = c.cover;
-    const cr = cv ? rankOf(cv.faction, cv.rank) : null;
-    const cp = cv?.profession ? PROFESSIONS[cv.profession] : null;
-    s = !cv || cv.faction === 'citizen' ? FACTIONS.citizen.role : cv.faction === 'cp' && cr ? cr.short : cp && cp.id !== DEFAULT_PROFESSION[cv.faction] ? cp.name : FACTIONS[cv.faction].role;
-  } else {
-    const r = rankOf(c.faction, c.rank);
-    const prof = c.profession ? PROFESSIONS[c.profession] : null;
-    // Сопротивление: юнит и есть роль; ВС — юнит («ВС» уже в позывном); остальные — профессия или сторона.
-    s = c.faction === 'rebel' && r ? r.name : c.faction === 'cp' && r ? r.short : prof && prof.id !== DEFAULT_PROFESSION[c.faction] && seesCrew(viewer, c) ? prof.name : FACTIONS[c.faction].role;
-  }
-  const phase = c.law.phase;
-  if (phase === 'cuffed' || phase === 'entering') return 'задержан';
-  // Бессрочно сидят только в тюрьме Протектората (повстанцы).
-  if (phase === 'jailed') return c.law.jailUntil === Infinity ? 'в тюрьме' : 'в КПЗ';
-  return s;
+/** Чемодан у ног — стоит на полу (сидит, руки заняты); в руке его рисует сама пешка (pixel/bag.ts). Цвет — по номеру (Character.luggage). */
+function drawLuggage(ctx: CanvasRenderingContext2D, kind: number, x: number, y: number, ps: number): void {
+  const L = RENDER.effects.luggage;
+  const px = Math.round(x + 7 * ps);
+  const base = Math.round(y + (PAWN.walk.foot.y + 1.5) * ps);
+  const w = Math.round(9.5 * ps);
+  const h = Math.round(6.5 * ps);
+  const e = Math.max(1, Math.round(0.8 * ps));
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.fillStyle = PAWN.outline;
+  ctx.fillRect(px - e, base - h - e, w + 2 * e, h + 2 * e);
+  ctx.fillRect(px + w * 0.3, base - h - 2.6 * e, w * 0.4, 2 * e);
+  ctx.fillStyle = L[kind % L.length];
+  ctx.fillRect(px, base - h, w, h);
+  ctx.fillStyle = 'rgba(255,240,210,0.3)';
+  ctx.fillRect(px, base - h, w, e);
+  ctx.fillStyle = '#d8b65c';
+  for (const k of [0.22, 0.7]) ctx.fillRect(Math.round(px + w * k), Math.round(base - h * 0.62), Math.max(1, 1.2 * ps), Math.max(1, 1.2 * ps));
 }
 
 /**
@@ -86,6 +98,10 @@ export class EntityRenderer {
   relations: Relations | null = null;
   /** Страх (испуган, в панике — строка под курсором); задаёт Game. */
   senses: Senses | null = null;
+  /** Предметы, которые стоят на улице и закрывают людей за собой (козлы оцепления, сверху вниз по экрану); задаёт Game. */
+  props: StandingProps | null = null;
+  /** Одеяло кровати поверх спящего (world/interior); false — кровать рисует не макет, одеяло — своё, маленькое. */
+  bedCover: ((ctx: CanvasRenderingContext2D, v: View, c: Character) => boolean) | null = null;
   /** Шрифт «!» над лежащими — по масштабу (строка собирается раз на смену масштаба). */
   private alertFont = '';
   private alertScale = -1;
@@ -94,11 +110,20 @@ export class EntityRenderer {
    * или в доме игрока; между — крыша снимается или возвращается. null — крыш нет.
    */
   roofAlpha: ((x: number, y: number) => number) | null = null;
+  /** Карта (задаёт Game): падающие тела не проходят сквозь стены. */
+  map: GameMap | null = null;
 
   /** Сколько крыша закрывает персонажа c (игрок — никогда). */
-  private covered(c: Character): number {
+  covered(c: Character): number {
     return c.isPlayer || !this.roofAlpha ? 0 : this.roofAlpha(c.x, c.y);
   }
+
+  /** Сдвиг рисунка к опоре (стена, прилавок), px мира. */
+  shiftOf(c: Character): { dx: number; dy: number } {
+    return this.rests.shift(c);
+  }
+
+  private readonly plates = new NamePlates(this);
 
   /** Внешность пешки: партизан в маскировке — по личине; лоялист — в форме; семья и банда — повязка. */
   lookOf(c: Character): PawnLook {
@@ -108,25 +133,31 @@ export class EntityRenderer {
     const fam = !c.disguised ? this.families?.of(c) ?? null : null;
     const gang = !c.disguised ? this.gangs?.of(c) ?? null : null;
     // Гражданская одежда — только у того, кто выглядит горожанином; лоялиста в ней узнают по фиолетовой повязке.
-    // Опер в штатском (SU.01) — гражданское по внешности, без брони на рисунке.
-    const op = faction === 'cp' && !c.disguised && cpUnit(rank).plainclothes ? plainclothesOf(c.pid) : null;
     // Форма по частям: в маскировке — форма личины; стражник с выданной формой — что надето; NPC стражи — форма юнита
     // (undefined: по рангу); горожанин — части формы, если надел (каска с тела).
     // Форма по частям: выдана по частям (игрок) — только надетое; иначе форма стороны по умолчанию (ВС — юнита,
     // армия — профессии, в маскировке — личины) и поверх неё надетые части (каска с тела, плитник из тюрьмы).
     const profession = c.disguised ? c.cover?.profession ?? null : c.profession;
-    const base = op || c.kitUnit || (c.disguised && c.cover?.worn) ? null : defaultKit(faction, rank, profession, lookSeed(c.pid));
-    const kit = op ? null : c.kitUnit ? c.kit : base || c.kit ? { ...base, ...c.kit } : faction === 'citizen' ? null : undefined;
-    const worn = (faction === 'cp' || faction === 'citizen' || faction === 'rebel') && (!!c.kit || !!c.kitUnit);
-    const dressed = op ? op.clothes : worn ? c.clothes ?? clothesOf(c.gear, true) ?? null : c.clothes && faction === 'citizen' ? c.clothes : null;
+    const base = c.kitUnit || (c.disguised && c.cover?.worn) ? null : defaultKit(faction, rank, profession, lookSeed(c.pid));
+    const own = c.kitUnit ? c.kit : base || c.kit ? { ...base, ...c.kit } : faction === 'citizen' ? null : undefined;
+    // Следователь на наружке прячет буквы, жетон и рацию.
+    const covert = !!own && !!c.brain?.covert;
+    const kit = covert ? { ...own, covert } : own;
+    // Своё из ателье видно на всех, кроме Легиона; под личиной — только если она из своих же вещей
+    // (горожанин; форма ВС по частям): рабочего ТС выдаёт за рабочего его одежда, а не чужое пальто поверх.
+    const shows = c.disguised ? faction === 'citizen' || !!c.cover?.worn : faction !== 'ota';
+    // Форма выдана вещами, а рубаху снял — в исподнем: формы по умолчанию на нём больше нет.
+    const undress = shows && c.kitUnit ? c.undress : null;
+    const dressed = undress ?? (shows ? c.clothes ?? c.trinkets : null);
     const band = gang?.def.color ?? (dressed && loyalist ? LOYALTY.uniform.color : fam?.color);
-    return { faction, rank, color: loyalist ? LOYALTY.uniform.color : colorsOf(faction, rank).color, seed: lookSeed(c.pid), profession: c.disguised ? c.cover?.profession ?? null : c.profession, kin: fam?.seed, band, helmet: gearColor(c, 'head'), vest: gearColor(c, 'torso'), clothes: dressed, kit, clothesKey: op ? op.key : dressed || worn ? c.clothesKey : undefined };
+    return { faction, rank, color: loyalist ? LOYALTY.uniform.color : colorsOf(faction, rank).color, seed: lookSeed(c.pid), fem: faction === 'cp' || faction === 'ota' ? undefined : isFemaleName(displayName(c)), profession: c.disguised ? c.cover?.profession ?? null : c.profession, kin: fam?.seed, band, armband: c.temp && !c.reserve ? AIRLIFT.band : undefined, helmet: gearColor(c, 'head'), vest: gearColor(c, 'torso'), clothes: dressed, kit, clothesKey: covert ? `x${c.clothesKey}` : undress ? `u${c.clothesKey}` : dressed || c.kit || c.kitUnit ? c.clothesKey : undefined };
   }
 
   /**
    * Тени людей от солнца (днём, до пешек): вытянутый эллипс от ног по направлению тени, длина — по высоте солнца;
-   * все одним путём и одной заливкой (перекрытия не темнее). sun — смещение тени человека (px мира), цвет, прозрачность.
-   * Под крышей, лежащие и спящие — без тени.
+   * тени, что задевают друг друга, — одним путём и одной заливкой (перекрытия не темнее), остальные — каждая своей:
+   * путь на весь экран видеокарта не рисует сама, его считает процессор; одиночная — готовой картинкой. sun — смещение тени человека (px мира), цвет,
+   * прозрачность. Под крышей, лежащие и спящие — без тени.
    */
   drawSunShadows(ctx: CanvasRenderingContext2D, v: View, list: readonly Character[], alpha: number, showAll: boolean, sun: { dx: number; dy: number; color: string; alpha: number }): void {
     const len = Math.hypot(sun.dx, sun.dy);
@@ -140,21 +171,53 @@ export class EntityRenderer {
     const ry = W * s;
     const foot = PAWN.shadow.y * PAWN.scale;
     const m = rx + 4;
-    ctx.beginPath();
-    let any = false;
+    const at = shadowAt;
+    let n = 0;
     for (const c of list) {
-      if (!c.alive || c.downed || c.asleep || (!c.visible && !showAll) || this.covered(c) >= 1) continue;
+      if (!c.alive || c.downed || c.asleep || c.placed || (!c.visible && !showAll) || this.covered(c) >= 1) continue;
       const cx = (lerp(c.prevX, c.x, alpha) + sun.dx * 0.5 - v.left) * s;
       const cy = (lerp(c.prevY, c.y, alpha) + foot + sun.dy * 0.5 - v.top) * s;
       if (cx < -m || cy < -m || cx > v.width + m || cy > v.height + m) continue;
-      ctx.moveTo(cx + rx * cos, cy + rx * sin);
-      ctx.ellipse(cx, cy, rx, ry, rot, 0, Math.PI * 2);
-      any = true;
+      at[n * 2] = cx;
+      at[n * 2 + 1] = cy;
+      shadowDone[n++] = false;
     }
-    if (!any) return;
+    if (!n) return;
     ctx.globalAlpha = sun.alpha;
     ctx.fillStyle = sun.color;
-    ctx.fill();
+    // Эллипсы одинаковы, поэтому в осях эллипса «задевают» — это центры ближе двух радиусов.
+    const done = shadowDone;
+    for (let i = 0; i < n; i++) {
+      if (done[i]) continue;
+      done[i] = true;
+      const group = shadowGroup;
+      let size = 0;
+      group[size++] = i;
+      for (let g = 0; g < size; g++) {
+        const x = at[group[g] * 2];
+        const y = at[group[g] * 2 + 1];
+        for (let j = i + 1; j < n; j++) {
+          if (done[j]) continue;
+          const dx = at[j * 2] - x;
+          const dy = at[j * 2 + 1] - y;
+          if (((dx * cos + dy * sin) / rx) ** 2 + ((dy * cos - dx * sin) / ry) ** 2 >= 4) continue;
+          done[j] = true;
+          group[size++] = j;
+        }
+      }
+      if (size === 1) {
+        stampEllipse(ctx, at[i * 2], at[i * 2 + 1], rx, ry, rot, sun.color);
+        continue;
+      }
+      ctx.beginPath();
+      for (let g = 0; g < size; g++) {
+        const x = at[group[g] * 2];
+        const y = at[group[g] * 2 + 1];
+        ctx.moveTo(x + rx * cos, y + rx * sin);
+        ctx.ellipse(x, y, rx, ry, rot, 0, Math.PI * 2);
+      }
+      ctx.fill();
+    }
     ctx.globalAlpha = 1;
   }
 
@@ -162,13 +225,33 @@ export class EntityRenderer {
    * Пешки. pass: under — кто в доме, с которого крыша снимается (рисуются до крыш), over — кто на улице и в доме игрока
    * (после крыш), all — все (крыш нет). Под крышей целиком — не рисуются.
    */
+  /** Тень у ног стоящей пешки: на холст или — с лучами — видеокарте (там же и от солнца). */
+  private shadow(ctx: CanvasRenderingContext2D, c: Character, gx: number, gy: number, v: View, ps: number): void {
+    if (!this.raysCast) {
+      drawPawnShadow(ctx, gx, gy, ps);
+      return;
+    }
+    if (this.feetCount >= MAX_FEET) return;
+    const k = this.feetCount++ * FEET;
+    this.feet[k] = v.left + gx / v.scale;
+    this.feet[k + 1] = v.top + gy / v.scale + PAWN.shadow.y * PAWN.scale;
+    this.feet[k + 2] = c.placed ? 0 : 1;
+    this.feet[k + 3] = 1;
+  }
+
   drawBodies(ctx: CanvasRenderingContext2D, v: View, list: readonly Character[], alpha: number, showAll: boolean, now: number, pass: 'under' | 'over' | 'all' = 'all'): void {
     const s = v.scale;
+    if (pass !== 'over') {
+      this.glows.length = 0;
+      this.feetCount = 0;
+    }
     // Пешка мельче круга столкновений (PAWN.scale) — как в RimWorld.
     const ps = s * PAWN.scale;
     // Пешки сверху вниз по экрану: нижняя перекрывает верхнюю (как в RimWorld).
     const shown = drawOrder;
     shown.length = 0;
+    const pixels = isPixelStyle();
+    const clock = performance.now();
     for (const c of list) {
       if (!c.alive || (!c.visible && !showAll)) continue;
       if (pass !== 'all') {
@@ -179,52 +262,101 @@ export class EntityRenderer {
       const y = (lerp(c.prevY, c.y, alpha) - v.top) * s;
       const m = 30 * s;
       if (x < -m || y < -m || x > v.width + m || y > v.height + m) continue;
-      shown.push({ c, x, y });
+      // Стоит без дела — придвинут к опоре (стена, прилавок): с тенью и подписью.
+      // За казённой мебелью — на своём табурете или койке.
+      // Тот же тик логики — та же поза: только на новом месте.
+      let posed = pixels ? this.posed.get(c) ?? null : null;
+      if (posed && (posed.now !== now || clock - posed.clock > POSED_MAX || !posedAlive(posed.pawn))) posed = null;
+      const r = posed ? posed.rest : c.placed ?? (pixels && !c.dragging ? this.rests.update(c, now) : null);
+      if (posed) this.flash?.again(c);
+      else this.flash?.update(c);
+      const h = c.draggedBy;
+      const z = y + (r ? r.dy * s : 0);
+      shown.push({ c, x: x + (r ? r.dx * s : 0), y: z, z: h ? haulDepth(z, (lerp(h.prevY, h.y, alpha) - v.top) * s, 7 * s) : z, posed, rest: r });
     }
-    shown.sort((a, b) => a.y - b.y);
+    shown.sort((a, b) => a.z - b.z);
     const W = PAWN.walk;
     pixelFrameStart();
-    for (const { c, x: gx, y: gy } of shown) {
+    // Козлы оцепления — вперемешку с пешками по глубине: кто дальше их опоры, того они закрывают.
+    const props = this.props;
+    let next = 0;
+    const standing = (until: number): void => {
+      if (!props) return;
+      for (; next < props.list.length; next++) {
+        const p = props.list[next];
+        if ((p.y - v.top) * s - W.foot.y * ps > until) return;
+        if (pass !== 'all') {
+          const r = this.roofAlpha?.(p.x, p.y) ?? 0;
+          if (pass === 'under' ? r <= 0 || r >= 1 : r > 0) continue;
+        }
+        ctx.setTransform(1, 0, 0, 1, 0, 0);
+        ctx.globalAlpha = 1;
+        props.draw(ctx, v, next);
+        // Предмет оставил свои оси — следующая пешка ушла бы с экрана (тень и подпись остались бы).
+        ctx.setTransform(1, 0, 0, 1, 0, 0);
+      }
+    };
+    for (const { c, x: gx, y: gy, posed, rest } of shown) {
+      standing(gy);
       ctx.globalAlpha = c.visible ? 1 : 0.4;
+      if (posed) {
+        if (posed.glow && c.visible) this.glows.push({ x: lerp(c.prevX, c.x, alpha), y: lerp(c.prevY, c.y, alpha), color: posed.glow });
+        if (c.isPlayer) this.playerRing(ctx, gx, gy, s, ps);
+        if (posed.shadow) this.shadow(ctx, c, gx, gy, v, ps);
+        drawDust(ctx, c, gx, gy, ps, Math.hypot(c.gaitVx, c.gaitVy), CHARACTER.runSpeed);
+        this.putPosed(ctx, c, posed, gx, gy, s);
+        if (c.luggage && posed.bag === 'ground') drawLuggage(ctx, c.luggage, gx, gy, ps);
+        if (c.bound > 0) this.fingers(ctx, c, v, s, alpha);
+        continue;
+      }
       // Сторона — по походке (идёт — по ходу, боком — профилем; целится или стоит — куда смотрит).
       // Спящий лежит лицом к нам.
       const look = this.lookOf(c);
+      // Светящееся снаряжение (визор, энергия брони) — в свет ночи (Lighting.pawnGlows).
+      const glows = pixelSpecOf(look).glow;
+      const glow = glows ? rgb(glows) : null;
+      if (glow && c.visible) this.glows.push({ x: lerp(c.prevX, c.x, alpha), y: lerp(c.prevY, c.y, alpha), color: glow });
       // Мимика: лежит без сознания или спит — глаза закрыты, иначе моргает; говорит — рот открывается.
       const F = PAWN.face;
       const period = F.blink.every[0] + ((c.pid * 0.6180339) % 1) * (F.blink.every[1] - F.blink.every[0]);
-      look.blink = c.downed || c.asleep || c.melee.ko > now || (now + c.pid * 0.37) % period < F.blink.time;
+      const bed = bedOf(c);
+      look.blink = c.downed || c.asleep || !!bed || c.nap || c.melee.ko > now || (now + c.pid * 0.37) % period < F.blink.time;
       look.talk = !look.blink && isTalking(c, now) && Math.floor(now / F.talk.period + c.pid) % 2 === 0;
       const reloading = c.reloadUntil > now;
       // Тяжело ранен — лежит; нокаут — лежит на боку, над головой звёздочки.
       if (c.downed) {
-        this.downedBody(ctx, c, look, gx, gy, s, ps, now);
+        this.downedBody(ctx, c, look, gx, gy, s, now, v, alpha);
         continue;
       }
-      if (c.melee.ko > now) {
+      if (c.melee.flight && c.melee.flight.until > now) {
+        this.flightBody(ctx, c, look, gx, gy, s, ps, now);
+        continue;
+      }
+      if (c.melee.ko > now || c.melee.fell > now) {
         this.koBody(ctx, c, look, gx, gy, s, ps, now);
         continue;
       }
-      if (c.isPlayer) {
-        // Выделение игрока — эллипс у ног.
-        ctx.strokeStyle = PAWN.playerRing;
-        ctx.lineWidth = Math.max(1, s * 1.3);
-        ctx.beginPath();
-        ctx.ellipse(gx, gy + PAWN.shadow.y * ps, (PAWN.shadow.rx + 3) * ps, (PAWN.shadow.ry + 1.8) * ps, 0, 0, Math.PI * 2);
-        ctx.stroke();
+      // Нырок: летит и лежит плашмя (фасолина — только крен и присед, ниже).
+      if (stretched(c) && isPixelStyle()) {
+        this.diveBody(ctx, c, look, gx, gy, s, ps, now);
+        continue;
       }
+      if (c.isPlayer && !(c.asleep && c.sleepAt)) this.playerRing(ctx, gx, gy, s, ps);
       // Шаг: фаза по пройденному пути (полупериод синуса — один шаг), корпус подпрыгивает на каждом
       // шаге; наклон в сторону движения по горизонтали, при ходьбе вверх/вниз — покачивание в такт.
       const walking = isWalking(c);
       const an = animOf(c, now, walking, c.aiming || c.recoil > W.aimRecoil);
       // Спит на кровати — лежит на ней по её оси (не на клетке рядом).
-      if (an.kind === 'sleep' && c.sleepAt) {
-        this.bedSleeper(ctx, c, look, (c.sleepAt.x - v.left) * s, (c.sleepAt.y - v.top) * s, c.sleepAt.w >= c.sleepAt.h, ps, now);
+      if (an.kind === 'sleep' && bed) {
+        this.bedSleeper(ctx, c, look, (bed.x - v.left) * s, (bed.y - v.top) * s, bed.head ?? (bed.w >= bed.h ? (c.id % 2 ? 'E' : 'W') : 'N'), ps, now, v);
         continue;
       }
-      drawPawnShadow(ctx, gx, gy, ps);
+      // За прилавком ног не видно — и тени под ними.
+      const shadow = !!c.placed || this.rests.at(c)?.cut == null;
+      if (shadow) this.shadow(ctx, c, gx, gy, v, ps);
       drawDust(ctx, c, gx, gy, ps, Math.hypot(c.gaitVx, c.gaitVy), CHARACTER.runSpeed);
       const lying = an.kind === 'sleep' || an.kind === 'ko';
-      const dir = lying ? 'S' : c.bodyDir;
+      const dir = lying ? 'S' : slideDir(c) ?? (c.placed && !walking ? pawnDir(c.placed.angle) : c.bodyDir);
       const speed = Math.hypot(c.gaitVx, c.gaitVy);
       const amt = walking ? Math.min(1, speed / CHARACTER.walkSpeed) : 0;
       const phase = (c.stride / W.stride) * Math.PI;
@@ -237,17 +369,18 @@ export class EntityRenderer {
       const horiz = speed > 0 ? Math.abs(c.gaitVx) / speed : 0;
       // Получил удар — дёрнулся от него (наклон и сдвиг), на миг вспыхнул.
       const fl = flinchOf(c, now);
-      const lean = (walking ? Math.max(-W.leanMax, Math.min(W.leanMax, (c.gaitVx / CHARACTER.runSpeed) * W.lean)) + sn * W.sway * amt * (1 - horiz) + (limping ? sn * PAWN.anim.limp.lean : 0) + an.lean : an.lean) + fl.lean;
+      const lean = (walking ? Math.max(-W.leanMax, Math.min(W.leanMax, (c.gaitVx / CHARACTER.runSpeed) * W.lean)) + sn * W.sway * amt * (1 - horiz) + (limping ? sn * PAWN.anim.limp.lean : 0) + an.lean : an.lean) + fl.lean + c.heftLean + dashLean(c);
       // Поворот вокруг точки у ног: ступни на земле, корпус наклоняется.
       const footY = W.foot.y * ps;
       const cs = Math.cos(lean);
       const si = Math.sin(lean);
       // Присел — ниже ростом (сжат по вертикали к ступням).
       // В траншее — ещё ниже (по пояс за бруствером), ступни скрыты.
-      const k = (c.crouch ? CROUCH.squash : 1) * (c.trench ? TRENCH.squash : 1) * an.squash;
+      // На колене после пули в ногу (попадания телом) — тоже ниже.
+      const k = (c.crouch || c.kneelUntil > now ? CROUCH.squash : 1) * (c.trench ? TRENCH.squash : 1) * an.squash;
       // Ствол: целится или стоит — куда смотрит, идёт без прицела — по ходу; в ударе и блоке — куда смотрит.
       const swing = c.weapon ? meleeSwing(c, now) : null;
-      const hold = swing || c.melee.engaged || pawnDir(c.facing) === dir || !walking ? c.facing : Math.atan2(c.gaitVy, c.gaitVx);
+      const hold = swing || c.dash?.kind === 'slide' || c.melee.engaged || pawnDir(c.facing) === dir || !walking ? c.facing : Math.atan2(c.gaitVy, c.gaitVx);
       // Смотрит от нас — оружие (и кулаки) за спиной, иначе — в руках перед собой. Лежащему — ничего.
       const fists = fistsShown(c, now);
       const hand = c.weapon || fists ? handColor(look) : null;
@@ -259,16 +392,29 @@ export class EntityRenderer {
       let y = -footY - bob * ps;
       if (isPixelStyle()) {
         // Пиксельная пешка: ноги, руки и оружие — в спрайте; крен — поворотом всей пешки у подошв.
-        ctx.setTransform(1, 0, 0, 1, 0, 0);
-        this.pixelStanding(ctx, c, look, gx, gy, s, ps, now, an, fl, walking, lying, dir, hold, swing, fists, hand, armed, reloading, flash, marching ? sn : 0, speed);
+        const P = this.pixelStanding(ctx, c, look, gx, gy, s, ps, now, an, fl, walking, lying, dir, hold, swing, fists, hand, armed, reloading, flash, marching ? sn : 0, speed);
+        // Спрайт ещё собирается — тень без хозяина не нужна.
+        if (P && shadow && this.raysCast && P.pawn.body === EMPTY && this.feetCount > 0) this.feetCount--;
+        if (c.luggage && P?.bag === 'ground' && !lying) drawLuggage(ctx, c.luggage, gx, gy, ps);
+        if (c.bound > 0) this.fingers(ctx, c, v, s, alpha);
+        // Следующие кадры этого тика рисуют ту же позу; с ношей, спящему и оглушённому — всё как есть.
+        if (P && !P.pawn.stale && !c.nap && !c.carrying && !c.cart && c.stunUntil <= now) {
+          P.now = now;
+          P.clock = clock;
+          P.glow = glow;
+          P.shadow = shadow;
+          P.rest = rest;
+          continue;
+        }
         ctx.setTransform(1, 0, 0, 1, gx, gy + footY);
         y = -footY;
       } else {
         ctx.setTransform(cs, si, -si * k, cs * k, gx + an.dx * ps + fl.dx * s, gy + footY + (an.drop + an.dy) * ps + fl.dy * s);
+        const gun = c.weapon ? gunStateOf(c.weapon, now - c.lastFired, c.mag, reloading, GUN) : undefined;
         if (an.feet && !c.trench) drawFeet(ctx, dir, look, ps, walking ? phase : null, amt, marching ? PAWN.anim.march.lift : 1);
         if (armed && dir === 'N') {
           if (fists) drawFists(ctx, c, x, y, s, now, hand!);
-          else drawWeapon(ctx, c, x, y, s, reloading, hold, hand, swing);
+          else drawWeapon(ctx, c, x, y, s, reloading, hold, hand, swing, gun);
         }
         drawPawnCached(ctx, look, x, y, ps, dir);
         if (flash > 0) {
@@ -283,14 +429,21 @@ export class EntityRenderer {
             drawBlanket(ctx, c, x, y, ps);
             drawSleepZ(ctx, c, x, y, ps, now);
           }
-        } else if (!drawHandProps(ctx, c, look, x, y, ps, dir, now) && armed && dir !== 'N') {
+        } else if (!drawSceneAct(ctx, c, look, x, y, ps, dir, now) && !drawHandProps(ctx, c, look, x, y, ps, dir, now) && armed && dir !== 'N') {
           if (fists) drawFists(ctx, c, x, y, s, now, hand!);
-          else drawWeapon(ctx, c, x, y, s, reloading, hold, hand, swing);
+          else drawWeapon(ctx, c, x, y, s, reloading, hold, hand, swing, gun);
         }
         if (!lying) drawGestureHands(ctx, c, look, x, y, ps, dir, now);
         if (!lying) drawWorkHands(ctx, c, look, x, y, ps, dir, now);
         if (!lying) drawActionHands(ctx, c, look, x, y, ps, dir, now, marching ? sn : 0);
         if (!lying) drawCustodyHands(ctx, c, look, x, y, ps, dir);
+      }
+      // Заснул за столом в баре.
+      if (c.nap && !lying) drawSleepZ(ctx, c, x, y, ps, now);
+      if (c.luggage && !pixels && !lying) {
+        ctx.setTransform(1, 0, 0, 1, 0, 0);
+        drawLuggage(ctx, c.luggage, gx, gy, ps);
+        ctx.setTransform(1, 0, 0, 1, gx, gy + footY);
       }
       // Курьер несёт коробку перед собой.
       if (c.carrying) {
@@ -345,12 +498,21 @@ export class EntityRenderer {
       }
       ctx.setTransform(1, 0, 0, 1, 0, 0);
     }
+    standing(Infinity);
     pixelFrameEnd();
     ctx.globalAlpha = 1;
   }
 
+  /** Светящееся снаряжение видимых пешек этого кадра (точка мира и цвет) — для Lighting.pawnGlows. */
+  readonly glows: PawnGlow[] = [];
+  /** Тени пешек кладёт видеокарта (лучи, world/rays): здесь — только кто где стоит (feet, FEET чисел на пешку); задаёт Game. */
+  raysCast = false;
+  readonly feet = new Float32Array(MAX_FEET * FEET);
+  feetCount = 0;
   private readonly rec = new HandRecorder();
   private readonly frame = newFrame();
+  /** Готовые позы пешек: между тиками логики кадры рисуют их же. */
+  private readonly posed = new WeakMap<Character, Posed>();
   /** Кто сейчас бежит (пиксельные пешки: порог бега с запасом). */
   private readonly runners = new WeakMap<Character, boolean>();
 
@@ -365,7 +527,7 @@ export class EntityRenderer {
     ctx: CanvasRenderingContext2D, c: Character, look: PawnLook, gx: number, gy: number, s: number, ps: number, now: number,
     an: PawnAnim, fl: { dx: number; dy: number; lean: number }, walking: boolean, lying: boolean, dir: PawnDir, hold: number,
     swing: MeleeSwing | null, fists: boolean, hand: string | null, armed: boolean, reloading: boolean, flash: number, sn: number, speed: number,
-  ): void {
+  ): Posed | null {
     if (lying) {
       const a = (c.id % 2 ? 1 : -1) * (Math.PI / 2);
       ctx.setTransform(Math.cos(a), Math.sin(a), -Math.sin(a), Math.cos(a), gx, gy);
@@ -373,15 +535,29 @@ export class EntityRenderer {
       if (c.asleep) drawBlanket(ctx, c, 0, -2 * ps, ps);
       ctx.setTransform(1, 0, 0, 1, 0, 0);
       if (c.asleep) drawSleepZ(ctx, c, gx, gy - 6 * ps, ps, now);
-      return;
+      return null;
     }
-    const f = this.frame;
+    let P = this.posed.get(c);
+    if (!P) {
+      P = { now: NaN, clock: 0, frame: newFrame(), pawn: newPosed(), dx: 0, dy: 0, flash: 0, glow: null, shadow: true, rest: null, bag: 'none' };
+      this.posed.set(c, P);
+    }
+    P.now = NaN;
+    const f = P.frame;
     f.hands.length = 0;
     f.sticks.length = 0;
     f.boxes.length = 0;
+    f.bag = null;
     f.gun = null;
     f.reload = false;
+    // Восемь сторон: вполоборота — повёрнутый рисунок спереди или сзади; ноги — по ходу, даже если корпус смотрит на цель.
+    const slide = c.dash?.kind === 'slide';
+    let turn = slide ? 0 : VIEW_TURN[c.view];
+    if (!slide) dir = VIEW_DIR[c.view];
     f.dir = dir;
+    f.turn = turn;
+    f.legDir = walking && !slide && c.legView !== c.view ? VIEW_DIR[c.legView] : null;
+    f.legTurn = f.legDir ? VIEW_TURN[c.legView] : 0;
     // Моргание и речь — пиксели поверх лица (спиной лица не видно — их и нет).
     f.blink = !!look.blink;
     f.talk = !!look.talk;
@@ -390,57 +566,265 @@ export class EntityRenderer {
     const was = this.runners.get(c) ?? false;
     const run = walking && (was ? speed > R0 * PIXEL.runTo : speed > R0 * PIXEL.runFrom);
     if (run !== was) this.runners.set(c, run);
-    f.legs = c.crouch || an.kind === 'busy' ? 'crouch' : an.kind === 'sit' ? 'sit' : walking ? (run ? 'run' : 'walk') : 'stand';
+    // Присед, стойка, удар, попадание, рывок (entities/pixel/combatPose.ts) — вместо обычных ног.
+    const pose = this.combat.update(c, an, walking, run, now);
+    f.legs = pose.legs || (an.kind === 'sit' ? 'sit' : walking ? (run ? 'run' : 'walk') : 'stand');
+    f.hunch = pose.hunch;
+    f.exact = c.isPlayer;
+    // Удар — плечи поворачиваются, ноги стоят, куда стояли; рывок вбок — ноги по ходу.
+    const twist = slide || pose.view >= 0 ? c.view : twisted(c.view, pose.twist);
+    if (twist !== c.view) {
+      f.turn = turn = VIEW_TURN[twist];
+      f.legDir ??= dir;
+      if (f.legDir === dir) f.legTurn = VIEW_TURN[c.view];
+    }
+    // Вертушка, бросок — повернулся весь.
+    if (pose.view >= 0) {
+      f.dir = dir = VIEW_DIR[pose.view];
+      f.turn = turn = VIEW_TURN[pose.view];
+      f.legDir = null;
+    }
+    if (pose.legView >= 0) {
+      f.legDir = VIEW_DIR[pose.legView];
+      f.legTurn = VIEW_TURN[pose.legView];
+    }
     // Цикл ног — по пройденному пути (два шага на цикл), бег — шире и реже.
-    const n = f.legs === 'run' ? PIXEL.runFrames : PIXEL.walkFrames;
-    const len = f.legs === 'run' ? PIXEL.cycle.run : PIXEL.cycle.walk;
-    const phase = (((c.stride / len) % 1) + 1) % 1;
+    const own = f.legs === 'sneak' ? STANCE.sneak : (f.legs === 'haul' || f.legs === 'led') && walking ? STANCE[f.legs] : null;
+    const sneak = own !== null;
+    const n = f.legs === 'run' ? PIXEL.runFrames : own ? own.frames : PIXEL.walkFrames;
+    const len = f.legs === 'run' ? PIXEL.cycle.run : own ? own.cycle : PIXEL.cycle.walk;
+    // Пятится — тот же шаг задом наперёд.
+    const fwd = (((c.stride / len) % 1) + 1) % 1;
+    const phase = c.backstep ? 1 - fwd : fwd;
     // Стоит — дышит: на выдохе корпус на пиксель ниже (кадр 1).
-    f.frame = f.legs === 'walk' || f.legs === 'run' ? Math.floor(phase * n) % n : f.legs === 'stand' && breathing(now, c.id) ? 1 : 0;
+    f.frame = f.legs === 'walk' || f.legs === 'run' || sneak ? Math.min(n - 1, Math.floor(phase * n)) : pose.legs ? pose.frame : f.legs === 'stand' && breathing(now, c.id) ? 1 : 0;
     const [bx, by] = bodyOffset(f.legs, phase);
     f.bodyX = bx;
     f.bodyY = by;
     f.cut = c.trench ? PIXEL.trenchCut : null;
-    f.lean = pixelLean(c, an, fl.lean, walking, speed, phase, now);
+    f.lean = pixelLean(c, an, fl.lean * STANCE.hit.tilt, walking, speed, phase, now) + pose.lean;
+    // Боевая поза гнётся сама: крен — в пределах сдвига строк, чтобы пиксели не мылились в повороте.
+    if (pose.legs) f.lean = Math.max(-STANCE.lean, Math.min(STANCE.lean, f.lean));
+    // Стоит вольно: прислонился, опёрся, переступил, оглянулся (entities/pixel/restPose.ts).
+    const rest = an.kind === 'stand' && f.legs === 'stand' ? this.rests.at(c) : null;
+    f.rest = rest?.legs ?? '';
+    f.sink = rest?.sink ?? pose.sink;
+    f.sway = rest?.sway ?? 0;
+    // Капюшон и накидка в профиль — одним рисунком с головой: не оборачивается.
+    f.look = rest && !((dir === 'E' || dir === 'W') && pixelSpecOf(look).cape) ? rest.look : 0;
+    f.over = false;
+    f.desk = !!rest && rest.cut !== null;
+    if (rest) {
+      f.lean += rest.lean;
+      if (rest.cut !== null) f.cut = rest.cut;
+    }
+    f.blood = bloodOn(c);
     const R = this.rec;
     R.reset();
-    const busy = drawHandProps(R.ctx, c, look, 0, 0, 1, dir, now);
+    const busy = drawSceneAct(R.ctx, c, look, 0, 0, 1, dir, now) || drawHandProps(R.ctx, c, look, 0, 0, 1, dir, now);
     drawGestureHands(R.ctx, c, look, 0, 0, 1, dir, now);
     drawWorkHands(R.ctx, c, look, 0, 0, 1, dir, now);
     drawActionHands(R.ctx, c, look, 0, 0, 1, dir, now, sn);
-    drawCustodyHands(R.ctx, c, look, 0, 0, 1, dir);
-    if (fists && hand) drawFists(R.ctx, c, 0, 0, 1 / PAWN.scale, now, hand);
+    if (fists && hand) drawFists(R.ctx, c, 0, 0, 1 / PAWN.scale, now, hand, true);
     R.into(f);
-    if (c.weapon && armed && !busy && !fists) {
-      f.gun = gunHold(c, reloading, hold, swing);
-      f.reload = reloading;
+    // Тащит раненого — руки заняты, ствол за спиной; игрок целится — держит тело одной рукой.
+    const haul = haulOf(c);
+    if (haul) haulHands(f, haul, dir, turn, handColor(look));
+    // В наручниках — руки за спиной; застёгивает — обе руки заняты.
+    const fit = fitting(c);
+    if (c.bound > 0) boundHands(f, c.bound, dir, turn, handColor(look));
+    if (c.weapon && armed && !busy && !fists && !haul && !fit) {
+      const w = WEAPONS[c.weapon];
+      const u = reloading && w.reload ? Math.min(1, Math.max(0, 1 - (c.reloadUntil - now) / w.reload)) : -1;
+      STEP.phase = phase;
+      STEP.amt = walking ? Math.min(1, speed / CHARACTER.walkSpeed) : 0;
+      f.gun = gunStance(c, hold, dir, turn, swing, STEP, u);
+      // Затвор ходит, помпа передёргивается, вынутого магазина и выпущенной ракеты в стволе нет.
+      if (f.gun) f.gun.state = gunStateOf(c.weapon, now - c.lastFired, c.mag, magOut(u), GUN);
+      if (f.gun && u >= 0) {
+        // Перезарядка: левая рука — к поясу за магазином и к горловине (по стойке, а не по позе фасолины).
+        const h = reloadHand(f.gun, dir, turn, u);
+        f.hands.length = 0;
+        f.boxes.length = 0;
+        f.hands.push({ x: h.x, y: h.y, color: handColor(look) });
+        if (h.mag) f.boxes.push({ x: h.x - 1, y: h.y - 3, w: 2, h: 3, color: magColor(c.weapon) ?? PAWN.anim.reload.mag });
+        f.reload = true;
+      }
     }
+    if (c.dragging && !haul) haulOne(f, c.dragging.x - c.x, c.dragging.y - c.y, handColor(look));
+    // Держит задержанного выше локтя; ствол — в другой руке.
+    const led = fit ? null : heldBy(c);
+    if (fit) fitHands(f, c, fit, handColor(look), now, lowOf(fit, now));
+    if (led) {
+      const g = leadHand(f, c, led, handColor(look), now, this.grips.get(c) ?? { x: 0, y: 0, color: '' });
+      if (g) this.grips.set(c, g);
+      else this.grips.delete(c);
+    }
+    const torch = this.flash && !c.dragging && !fit ? this.torchHand(f, c, busy, look, rest) : null;
+    // На корточках без дела — ладони на коленях.
+    if (pose.legs === 'slide') slideHand(f, handColor(look), c.dash?.t ?? 0);
+    if (pose.legs === 'squat' && !busy && !torch && !f.gun && !f.hands.length && dir !== 'N') kneeHands(f, handColor(look));
+    // С чемоданом руки от скуки не складывают.
+    if (rest && !c.luggage && (!f.gun || f.gun.one)) {
+      const side = dir === 'E' || dir === 'W';
+      const used = torch ? (f.gun ? null : torch) : f.gun ? (side || (dir === 'S') === (turn >= 0) ? 'A' : 'B') : f.hands.length > 1 ? null : f.hands.length ? (side || f.hands[0].x < PIXEL.cx ? 'A' : 'B') : undefined;
+      if (used !== null) f.over = this.rests.pushArms(c, rest, now, f.hands, used ?? null, handColor(look));
+      if (this.rests.wiping(c, rest, now) && f.hands.length) {
+        const h = f.hands.find((q) => q.arm === (side ? 'A' : 'B'));
+        if (h) f.boxes.push({ x: h.x - 2, y: h.y + 1, w: 4, h: 1, color: REST.cloth });
+      }
+    }
+    // Чемодан — в свободной руке; сидит или занят обеими руками — у ног.
+    P.bag = c.luggage ? carryBag(f, c.luggage, handColor(look), walking, phase, c.bound > 0, busy) : 'none';
     // Выпад, отброс от попадания, кивок — всей пешкой, плавно.
-    const sx = gx + an.dx * ps + fl.dx * s;
-    const sy = gy + an.dy * ps + fl.dy * s;
-    drawPixelFrame(ctx, look, f, sx, sy, s);
-    if (flash > 0) {
-      ctx.globalCompositeOperation = 'lighter';
-      ctx.globalAlpha = (c.visible ? 1 : 0.4) * flash;
-      drawPixelFrame(ctx, look, f, sx, sy, s);
-      ctx.globalCompositeOperation = 'source-over';
-      ctx.globalAlpha = c.visible ? 1 : 0.4;
-    }
+    P.dx = an.dx * PAWN.scale + fl.dx + pose.dx;
+    P.dy = an.dy * PAWN.scale + fl.dy + pose.dy;
+    P.flash = flash;
+    poseFrame(look, f, P.pawn);
+    this.putPosed(ctx, c, P, gx, gy, s);
+    return P;
   }
 
-  /** Нокаут: пешка на боку (ворочается), над головой кружат звёздочки. */
+  /** Кисти конвоиров на рукавах задержанных (custody.leadHand). */
+  private readonly grips = new WeakMap<Character, Grip>();
+  /** Задержанный нарисован поверх своего конвоира — пальцы того на рукаве. */
+  private fingers(ctx: CanvasRenderingContext2D, c: Character, v: View, s: number, alpha: number): void {
+    const h = c.law.handler;
+    if (!h || heldBy(h) !== c || h.y > c.y) return;
+    const g = this.grips.get(h);
+    if (g) drawFingers(ctx, (lerp(h.prevX, h.x, alpha) - v.left + g.x) * s, (lerp(h.prevY, h.y, alpha) - v.top + g.y) * s, s, g.color);
+  }
+
+  /** Готовая поза — на экран; вспышка от попадания — та же пешка ещё раз «на свет». */
+  private putPosed(ctx: CanvasRenderingContext2D, c: Character, P: Posed, gx: number, gy: number, s: number): void {
+    const sx = gx + P.dx * s;
+    const sy = gy + P.dy * s;
+    putFrame(ctx, P.pawn, sx, sy, s);
+    if (P.flash <= 0) return;
+    ctx.globalCompositeOperation = 'lighter';
+    ctx.globalAlpha = (c.visible ? 1 : 0.4) * P.flash;
+    putFrame(ctx, P.pawn, sx, sy, s);
+    ctx.globalCompositeOperation = 'source-over';
+    ctx.globalAlpha = c.visible ? 1 : 0.4;
+  }
+
+  /**
+   * Фонарик на этом кадре: в свободной руке (вторая — с дубинкой или пистолетом), под стволом у двуручного; руки заняты делом —
+   * убран. Кому светят в лицо, заслоняется. Вернёт занятую руку.
+   */
+  private torchHand(f: PixelFrame, c: Character, busy: boolean, look: PawnLook, rest: Rest | null): 'A' | 'B' | null {
+    const F = this.flash!;
+    const on = F.at(c) > 0;
+    const side = f.dir === 'E' || f.dir === 'W';
+    const mx = (x: number): number => (f.dir === 'W' ? 2 * PIXEL.cx + 1 - x : x);
+    if (!on) {
+      if (busy || f.gun || f.hands.length || f.dir === 'N' || !F.dazzled(c)) return null;
+      // Свет в лицо: ладонь козырьком у глаз.
+      const arm = side || f.turn < 0 ? 'A' : 'B';
+      f.hands.push({ x: side ? mx(17.5) : arm === 'A' ? 8.5 : 16.5, y: 8, color: handColor(look), arm });
+      return arm;
+    }
+    const dx = (rest?.dx ?? 0) + handShift(f) * PIXEL.unit;
+    // Присел, опёрся — корпус с руками ниже.
+    const dy = (rest?.dy ?? 0) + bodyDrop(f) * PIXEL.unit;
+    if (f.gun && !f.gun.one) {
+      const w = WEAPON_SPRITES[f.gun.id];
+      const [x, y] = gunPoint(w.muzzle, f.gun.x, f.gun.y, f.gun.ang, f.gun.flip, f.gun.len);
+      F.hold(c, x, y + 1, f.dir !== 'N', dx, dy);
+      return null;
+    }
+    if (busy || f.reload || (!f.gun && f.hands.length)) {
+      F.busy(c);
+      return null;
+    }
+    const L = FLASHLIGHT.look;
+    // С оружием — вторая рука; без него — ближняя к той стороне, куда светит.
+    const gun = f.gun ? (side || (f.dir === 'S') === (f.turn >= 0) ? 'A' : 'B') : null;
+    const arm: 'A' | 'B' = gun ? (gun === 'A' ? 'B' : 'A') : side ? 'A' : f.dir === 'S' ? (f.turn < 0 ? 'A' : 'B') : f.turn < 0 ? 'A' : 'B';
+    if (f.dir === 'N') {
+      // Спиной к нам: рука впереди корпуса — её не видно.
+      F.hold(c, arm === 'A' ? 8 : 17, 9, false, dx, dy);
+      return null;
+    }
+    const color = handColor(look);
+    if (side) {
+      f.hands.push({ x: mx(19.5), y: 17.5, color, arm });
+      f.boxes.push({ x: f.dir === 'W' ? mx(22) - 1 : 20, y: 16, w: 3, h: 2, color: L.body }, { x: f.dir === 'W' ? mx(23) - 1 : 23, y: 16, w: 1, h: 2, color: L.lens });
+      F.hold(c, mx(23.5), 17, true, dx, dy);
+      return arm;
+    }
+    const x = arm === 'A' ? 7.5 : 17.5;
+    f.hands.push({ x, y: 19, color, arm });
+    f.boxes.push({ x: x - 1 + f.turn, y: 19.5, w: 2, h: 3, color: L.body }, { x: x - 1 + f.turn, y: 22.5, w: 2, h: 1, color: L.lens });
+    F.hold(c, x + f.turn, 23, true, dx, dy);
+    return arm;
+  }
+
+  /** Фонарики (ставит Game); null — листы и меню. */
+  flash: Flashlights | null = null;
+
+  /** Присед, стойки, удары, рывки. */
+  private readonly combat = new CombatPoses();
+
+  /** Позы стоящих без дела; опоры карты ставит игра (Game). */
+  readonly rests = new RestPoses();
+
+  /** Выделение игрока — эллипс у ног. */
+  private playerRing(ctx: CanvasRenderingContext2D, gx: number, gy: number, s: number, ps: number): void {
+    ctx.strokeStyle = PAWN.playerRing;
+    ctx.lineWidth = Math.max(1, s * 1.3);
+    ctx.beginPath();
+    ctx.ellipse(gx, gy + PAWN.shadow.y * ps, (PAWN.shadow.rx + 3) * ps, (PAWN.shadow.ry + 1.8) * ps, 0, 0, Math.PI * 2);
+    ctx.stroke();
+  }
+
+  /** Нырок: тень под телом, само тело вытянуто по ходу (entities/dashPose.ts). */
+  private diveBody(ctx: CanvasRenderingContext2D, c: Character, look: PawnLook, gx: number, gy: number, s: number, ps: number, now: number): void {
+    if (c.isPlayer) this.playerRing(ctx, gx, gy, s, ps);
+    drawPawnShadow(ctx, gx, gy, ps);
+    const f = this.frame;
+    f.blink = !!look.blink;
+    f.talk = !!look.talk;
+    f.blood = bloodOn(c);
+    f.exact = c.isPlayer;
+    drawDive(ctx, c, look, f, gx, gy, s);
+    const flash = hurtFlash(c, now);
+    if (flash <= 0) return;
+    ctx.globalCompositeOperation = 'lighter';
+    ctx.globalAlpha = (c.visible ? 1 : 0.4) * flash;
+    drawDive(ctx, c, look, f, gx, gy, s);
+    ctx.globalCompositeOperation = 'source-over';
+    ctx.globalAlpha = c.visible ? 1 : 0.4;
+  }
+
+  /** Тело c — как упало (entities/dolls.ts); ствол лежит рядом, пока его. */
+  private fallen(ctx: CanvasRenderingContext2D, c: Character, look: PawnLook, gx: number, gy: number, s: number, now: number, tug: Tug | null = null): void {
+    const fall = c.fall ?? (c.fall = newFall(c, -1e9, c.fallAng, 60, null));
+    drawDoll(ctx, fall, look, gx, gy, s, c.x, c.y, now, this.map, true, fall.weapon === c.weapon ? fall.weapon : null, tug);
+  }
+
+  /** Летит от броска: через бедро — кувырком, от прохода в ноги — плашмя на спину; тень остаётся на земле. */
+  private flightBody(ctx: CanvasRenderingContext2D, c: Character, look: PawnLook, gx: number, gy: number, s: number, ps: number, now: number): void {
+    const f = c.melee.flight!;
+    const k = Math.max(0, Math.min(1, (now - f.at) / (f.until - f.at)));
+    if (c.isPlayer) this.playerRing(ctx, gx, gy, s, ps);
+    drawPawnShadow(ctx, gx, gy, ps);
+    const over = f.strike.throws === 'hip';
+    const a = f.turn * (over ? (1.5 + 2 * (f.strike.toss?.turns ?? 0)) * Math.PI * k : (Math.PI / 2) * Math.min(1, k * 1.5));
+    const h = 4 * f.h * k * (1 - k) + (over ? 5 : 3) * (1 - k);
+    ctx.setTransform(Math.cos(a), Math.sin(a), -Math.sin(a), Math.cos(a), gx, gy - h * s);
+    drawPawnSprite(ctx, look, 0, -2 * ps, ps, VIEW_DIR[c.view]);
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+  }
+
+  /** Нокаут: упал и ворочается, над головой кружат звёздочки. Просто сбит с ног — без них. */
   private koBody(ctx: CanvasRenderingContext2D, c: Character, look: PawnLook, gx: number, gy: number, s: number, ps: number, now: number): void {
     const K = MELEE_LOOK.ko;
-    const side = lookSeed(c.id) % 2 ? 1 : -1;
-    const a = side * (Math.PI / 2) + Math.sin(now * 3 + c.id) * 0.06;
-    const cs = Math.cos(a);
-    const si = Math.sin(a);
-    ctx.setTransform(cs, si, -si, cs, gx, gy);
-    drawPawnSprite(ctx, look, 0, -2 * ps, ps, 'S');
-    ctx.setTransform(1, 0, 0, 1, 0, 0);
-    // Голова — сбоку (пешка лежит на боку): там и звёздочки.
-    const hx = gx + side * (2 - PAWN.head.y) * ps;
-    const hy = gy - 4 * ps;
+    this.fallen(ctx, c, look, gx, gy, s, now);
+    if (c.melee.ko <= now) return;
+    const at = dollSpot(c.fall!, c.x, c.y, now, this.map);
+    const hx = gx + at.headX * s;
+    const hy = gy + (at.headY - 3) * s;
     ctx.fillStyle = K.star;
     ctx.strokeStyle = PAWN.outline;
     ctx.lineWidth = Math.max(1, 0.8 * s);
@@ -466,32 +850,40 @@ export class EntityRenderer {
    * Спящий на кровати: пешка в центре кровати, лёжа вдоль неё (горизонтальная кровать — головой влево или вправо
    * по id, вертикальная — головой вверх), под одеялом, дышит; «z» — у головы.
    */
-  private bedSleeper(ctx: CanvasRenderingContext2D, c: Character, look: PawnLook, bx: number, by: number, horizontal: boolean, ps: number, now: number): void {
+  private bedSleeper(ctx: CanvasRenderingContext2D, c: Character, look: PawnLook, bx: number, by: number, head: 'N' | 'S' | 'E' | 'W', ps: number, now: number, v: View): void {
     const S = PAWN.anim.sleep;
-    const a = horizontal ? (c.id % 2 ? Math.PI / 2 : -Math.PI / 2) : 0;
+    const horizontal = head === 'E' || head === 'W';
+    const a = head === 'E' ? Math.PI / 2 : head === 'W' ? -Math.PI / 2 : head === 'S' ? Math.PI : 0;
     const br = 1 + S.breathe * 0.6 * Math.sin((now / S.period) * Math.PI * 2 + c.id * 2.399);
     const cs = Math.cos(a) * br;
     const si = Math.sin(a) * br;
     ctx.setTransform(cs, si, -si, cs, bx, by);
     drawPawnSprite(ctx, look, 0, -2 * ps, ps, 'S');
-    drawBlanket(ctx, c, 0, -2 * ps, ps);
     ctx.setTransform(1, 0, 0, 1, 0, 0);
+    if (!this.bedCover?.(ctx, v, c)) {
+      ctx.setTransform(cs, si, -si, cs, bx, by);
+      drawBlanket(ctx, c, 0, -2 * ps, ps);
+      ctx.setTransform(1, 0, 0, 1, 0, 0);
+    }
     drawSleepZ(ctx, c, bx + (horizontal ? (a > 0 ? 1 : -1) * 9 * ps : 0), by + 2 * ps, ps, now);
   }
 
-  /** Лежащий тяжелораненый: лужа крови, пешка на боку (слабо шевелится), кольцо — сколько осталось. */
-  private downedBody(ctx: CanvasRenderingContext2D, c: Character, look: PawnLook, gx: number, gy: number, s: number, ps: number, now: number): void {
+  /** Лежащий тяжелораненый: как упал, слабо шевелится (лужа — Gore), кольцо — сколько осталось. */
+  private downedBody(ctx: CanvasRenderingContext2D, c: Character, look: PawnLook, gx: number, gy: number, s: number, now: number, v: View, alpha: number): void {
     const D = RENDER.entity.downed;
-    ctx.fillStyle = D.blood;
-    ctx.beginPath();
-    ctx.ellipse(gx + 2 * s, gy + 4 * s, 15 * s, 8 * s, 0.3, 0, Math.PI * 2);
-    ctx.fill();
-    const a = (lookSeed(c.pid) % 2 ? Math.PI / 2 : -Math.PI / 2) + Math.sin(now * 2.5 + c.id) * D.wobble;
-    const cs = Math.cos(a);
-    const si = Math.sin(a);
-    ctx.setTransform(cs, si, -si, cs, gx, gy);
-    drawPawnSprite(ctx, look, 0, -2 * ps, ps, 'S');
-    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    const h = c.draggedBy;
+    // Волокут (entities/haul.ts): тело — за руками тащащего, по местам этого кадра.
+    const tug = h ? tugOf(c, h, gx / s + v.left, gy / s + v.top, lerp(h.prevX, h.x, alpha), lerp(h.prevY, h.y, alpha)) : null;
+    const litter = c.evacStable ? tug ?? (c.fall ? litterOf(c.fall) : null) : null;
+    if (litter?.litter) drawLitter(ctx, litter, gx, gy, s, !!h);
+    this.fallen(ctx, c, look, gx, gy, s, now, tug);
+    if (litter?.litter) drawStraps(ctx, litter, gx, gy, s);
+    // Кольцо и знаки — над телом, а оно тянется за тащащим.
+    if (c.fall && isPixelStyle() && (h || litterOf(c.fall))) {
+      const at = dollSpot(c.fall, c.x, c.y, now, this.map);
+      gx += at.x * s;
+      gy += at.y * s;
+    }
     const A = HOSPITAL_LOOK.alert;
     // Стабилизирован медиком (несут в больницу) — зелёный крест вместо таймера и «!».
     if (c.evacStable) {
@@ -545,337 +937,78 @@ export class EntityRenderer {
     ctx.globalAlpha = base;
   }
 
-
-
-  /**
-   * Подписи и реплики — коротко и без каши в толпе (RENDER.entity.labels): под ногами имя и роль,
-   * над головой реплика. Порядок важности: игрок, под курсором (ещё строка подробностей — CID, семья
-   * или банда), тяжелораненый, говорящий, дальше — кто ближе к игроку. Подпись, налезающая на уже
-   * поставленную, сокращается до имени или не рисуется; реплик на экране не больше maxBubbles.
-   * Камера отдалена — роли (меньше roleZoom) и имена (меньше nameZoom) остаются только у важных.
-   * hoverX/hoverY — курсор в пикселях холста (null — нет).
-   */
+  /** Таблички (имя, звание или работа) и реплики — entities/NamePlates.ts. */
   drawLabels(ctx: CanvasRenderingContext2D, v: View, list: readonly Character[], alpha: number, dpr: number, now: number, showAll: boolean, player: Character | null = null, hoverX: number | null = null, hoverY: number | null = null): void {
-    const s = v.scale;
-    const E = RENDER.entity;
-    const L = E.labels;
-    const zoom = s / dpr;
-    ctx.textAlign = 'center';
-    ctx.textBaseline = 'alphabetic';
-    ctx.lineJoin = 'round';
-    // Кто под курсором: ближайший к нему в hoverRadius px мира.
-    let hovered: Character | null = null;
-    let hoverD = L.hoverRadius * s;
-    const cand = labelCand;
-    cand.length = 0;
-    const px = player ? player.x : v.left + v.width / s / 2;
-    const py = player ? player.y : v.top + v.height / s / 2;
-    for (const c of list) {
-      if (!c.alive || (!c.visible && !showAll)) continue;
-      if (!showAll && this.covered(c) >= 0.5) continue;
-      // Спящий лежит на кровати — подпись у кровати, а не у клетки рядом.
-      const bed = c.asleep ? c.sleepAt : null;
-      const x = ((bed ? bed.x : lerp(c.prevX, c.x, alpha)) - v.left) * s;
-      const cy = ((bed ? bed.y : lerp(c.prevY, c.y, alpha)) - v.top) * s;
-      if (x < -200 || cy < -80 || x > v.width + 200 || cy > v.height + 80) continue;
-      if (hoverX !== null && hoverY !== null) {
-        const d = Math.hypot(hoverX - x, hoverY - cy);
-        if (d < hoverD) {
-          hoverD = d;
-          hovered = c;
-        }
-      }
-      const speaking = !!c.speech && c.speech.until > now;
-      let score = -Math.hypot(c.x - px, c.y - py);
-      // Простой прохожий (гражданин, рабочий ТС, поднадзорный) — подпись только рядом с игроком или под курсором.
-      if (c !== player && QUIET.has(apparentFaction(c)) && Math.hypot(c.x - px, c.y - py) > L.quietNear && !speaking && !c.downed) {
-        cand.push({ c, x, cy, score: -1e9, speaking, quiet: true });
-        continue;
-      }
-      if (c === player) score += 1e6;
-      if (c.downed) score += 5e3;
-      if (speaking) score += 3e3;
-      if (speaking && c.speech!.kind !== 'say') score += E.bubble.radioScore;
-      cand.push({ c, x, cy, score, speaking, quiet: false });
-    }
-    for (const e of cand) if (e.c === hovered) e.score = Math.max(e.score, 0) + 1e5;
-    cand.sort((a, b) => b.score - a.score);
-    const placed = labelRects;
-    placed.length = 0;
-    const pad = L.pad * dpr;
-    const free = (x0: number, y0: number, x1: number, y1: number): boolean => {
-      for (const r of placed) if (x0 < r.x1 + pad && x1 > r.x0 - pad && y0 < r.y1 + pad && y1 > r.y0 - pad) return false;
-      return true;
-    };
-    const nameFont = scaleFont(E.nameFont, dpr);
-    const roleFont = scaleFont(E.roleFont, dpr);
-    // Сперва реплики (важнее подписей): не налезают друг на друга, не больше maxBubbles; рисуются поверх подписей.
-    const said = labelBubbles;
-    said.length = 0;
-    for (const { c, x, cy, speaking } of cand) {
-      if (!speaking || said.length >= L.maxBubbles) continue;
-      const key = c === player || c === hovered || c.downed;
-      const radio = c.speech!.kind !== 'say';
-      if (!key && !radio && zoom < L.nameZoom) continue;
-      const bottom = cy + (PAWN.head.y - PAWN.head.r) * s * PAWN.scale - 4 * dpr;
-      const lay = bubbleLayout(ctx, c.speech!.text, c.speech!.kind, dpr);
-      const y0 = bottom - lay.h;
-      if (!key && !free(x - lay.w / 2, y0, x + lay.w / 2, bottom)) continue;
-      placed.push({ x0: x - lay.w / 2, y0, x1: x + lay.w / 2, y1: bottom });
-      said.push({ c, x, y: bottom, lay });
-    }
-    for (const { c, x, cy, quiet } of cand) {
-      const key = c === player || c === hovered || c.downed;
-      ctx.globalAlpha = c.visible ? 1 : 0.5;
-      if (!key && (quiet || zoom < L.nameZoom)) continue;
-      // Как в RimWorld: имя под ногами, роль под именем.
-      const ny = cy + PAWN.body.bottom * s * PAWN.scale + 12 * dpr;
-      const name = displayName(c);
-      const nw = textWidth(ctx, name, E.nameFont, dpr);
-      const wantRole = key || zoom >= L.roleZoom;
-      const gang = !c.disguised && seesCrew(player, c) ? this.gangs?.of(c) ?? null : null;
-      const role = !wantRole ? '' : c.downed ? (c.evacStable ? 'ранен · несут в больницу' : `ранен · ${Math.max(0, Math.ceil(c.downedUntil - now))} с`) : roleLabel(c, player);
-      const rw = role ? textWidth(ctx, role, E.roleFont, dpr) : 0;
-      const details = c === hovered && c !== player ? labelDetails(c, this.families, gang, this.relations, player, this.senses) : noDetails;
-      let dw = 0;
-      for (const d of details) dw = Math.max(dw, textWidth(ctx, d.text, E.roleFont, dpr));
-      const lines = 1 + (role ? 1 : 0) + details.length;
-      const w = Math.max(nw, rw, dw);
-      const y0 = ny - 10 * dpr;
-      let showRole = !!role;
-      let showDetail = details.length > 0;
-      if (!key && !free(x - w / 2, y0, x + w / 2, y0 + lines * 10 * dpr + 2 * dpr)) {
-        // Тесно: только имя, а если и ему негде — ничего.
-        if (!free(x - nw / 2, y0, x + nw / 2, ny + 2 * dpr)) continue;
-        showRole = false;
-        showDetail = false;
-      }
-      const n = 1 + (showRole ? 1 : 0) + (showDetail ? details.length : 0);
-      placed.push({ x0: x - (showRole || showDetail ? w : nw) / 2, y0, x1: x + (showRole || showDetail ? w : nw) / 2, y1: y0 + n * 10 * dpr + 2 * dpr });
-      const r = rankOf(c.faction, c.rank);
-      ctx.lineWidth = 3 * dpr;
-      ctx.strokeStyle = E.labelShadow;
-      ctx.font = nameFont;
-      ctx.strokeText(name, x, ny);
-      // Ники сопротивления: армия — жёлтые, глава и HYDRA — красные (партизан в маскировке — как все).
-      ctx.fillStyle = c.faction === 'rebel' && !c.disguised && r ? r.color : c.isPlayer ? E.playerNameColor : E.nameColor;
-      ctx.fillText(name, x, ny);
-      ctx.font = roleFont;
-      let ly = ny;
-      if (showRole) {
-        ly += 10 * dpr;
-        ctx.strokeText(role, x, ly);
-        ctx.fillStyle = c.downed ? E.downed.label : gang ? gang.def.color : isLoyalistUniform(c) ? LOYALTY.uniform.label : r ? r.color : FACTIONS[c.faction].label;
-        ctx.fillText(role, x, ly);
-      }
-      if (showDetail) {
-        for (const d of details) {
-          ly += 10 * dpr;
-          ctx.strokeText(d.text, x, ly);
-          ctx.fillStyle = d.color ?? L.detailColor;
-          ctx.fillText(d.text, x, ly);
-        }
-      }
-    }
-    for (const b of said) {
-      ctx.globalAlpha = b.c.visible ? 1 : 0.5;
-      drawBubble(ctx, b.lay, b.c.speech!.kind, b.x, b.y, dpr);
-    }
-    ctx.globalAlpha = 1;
-    ctx.textAlign = 'center';
+    this.plates.draw(ctx, v, list, alpha, dpr, now, showAll, player, hoverX, hoverY);
   }
 }
 
-/** Раскладка облачка: строки (перенос по словам), ширина и высота в px экрана. */
-interface BubbleLayout {
-  lines: string[];
-  w: number;
-  h: number;
-  /** Отступ текста слева под значок рации. */
-  icon: number;
+/** Поза пешки, собранная на тик логики now: кадры до следующего тика рисуют её же (EntityRenderer.drawBodies). */
+interface Posed {
+  now: number;
+  /** Когда собрана, мс: на паузе время логики стоит, а переодеться можно. */
+  clock: number;
+  frame: PixelFrame;
+  pawn: PosedFrame;
+  /** Выпад и отброс, px мира. */
+  dx: number;
+  dy: number;
+  flash: number;
+  glow: PawnGlow['color'] | null;
+  shadow: boolean;
+  /** Сдвиг к опоре, стулу или койке. */
+  rest: { dx: number; dy: number } | null;
+  /** Где чемодан приезжего. */
+  bag: BagPlace;
 }
+/** Дольше стольких мс готовую позу не держим. */
+const POSED_MAX = 100;
 
-const layoutCache = new Map<string, BubbleLayout>();
+const drawOrder: { c: Character; x: number; y: number; /** Глубина: по ней порядок. */ z: number; posed: Posed | null; rest: { dx: number; dy: number } | null }[] = [];
+/** Пешек в кадре для теней видеокарты, не больше. */
+const MAX_FEET = 400;
 
-/** Перенос реплики по словам не шире RENDER.entity.bubble.maxWidth, не больше maxLines строк (кэш по тексту). */
-function bubbleLayout(ctx: CanvasRenderingContext2D, text: string, kind: SpeechKind, dpr: number): BubbleLayout {
-  const key = kind + dpr + text;
-  let lay = layoutCache.get(key);
-  if (lay) return lay;
-  const B = RENDER.entity.bubble;
-  const font = RENDER.entity.speechFont;
-  const icon = kind === 'say' ? 0 : 13 * dpr;
-  const max = B.maxWidth * dpr - icon;
-  const lines: string[] = [];
-  let cur = '';
-  for (const word of text.split(' ')) {
-    const next = cur ? `${cur} ${word}` : word;
-    if (cur && textWidth(ctx, next, font, dpr) > max) {
-      lines.push(cur);
-      cur = word;
-    } else cur = next;
-  }
-  if (cur) lines.push(cur);
-  if (lines.length > B.maxLines) {
-    lines.length = B.maxLines;
-    lines[B.maxLines - 1] += '…';
-  }
-  let w = 0;
-  for (const l of lines) w = Math.max(w, textWidth(ctx, l, font, dpr));
-  w += icon + B.pad * 2 * dpr + 4 * dpr;
-  const tag = kind === 'dispatch' ? 9 * dpr : 0;
-  const h = lines.length * B.lineH * dpr + B.pad * 2 * dpr + tag;
-  lay = { lines, w, h, icon };
-  if (layoutCache.size > 600) layoutCache.clear();
-  layoutCache.set(key, lay);
-  return lay;
-}
-
-/**
- * Облачко над головой: обычное — тёмное; рация — зелёное с рамкой и значком рации; Надзор — синее с биркой
- * «НАДЗОР». bottom — нижний край (хвостик смотрит на голову).
- */
-function drawBubble(ctx: CanvasRenderingContext2D, lay: BubbleLayout, kind: SpeechKind, x: number, bottom: number, dpr: number): void {
-  const E = RENDER.entity;
-  const B = E.bubble;
-  const st = kind === 'radio' ? B.radio : kind === 'dispatch' ? B.dispatch : null;
-  const x0 = Math.round(x - lay.w / 2);
-  const y0 = Math.round(bottom - lay.h);
-  const w = Math.round(lay.w);
-  const h = Math.round(lay.h);
-  const t = B.tail * dpr;
-  ctx.fillStyle = st ? st.bg : E.speechBg;
-  ctx.fillRect(x0, y0, w, h);
-  // Хвостик к голове.
-  ctx.beginPath();
-  ctx.moveTo(x - t, y0 + h);
-  ctx.lineTo(x, y0 + h + t);
-  ctx.lineTo(x + t, y0 + h);
-  ctx.closePath();
-  ctx.fill();
-  let ty = y0;
-  if (st) {
-    ctx.strokeStyle = st.rim;
-    ctx.lineWidth = Math.max(1, dpr);
-    ctx.strokeRect(x0 + 0.5, y0 + 0.5, w - 1, h - 1);
-    if (kind === 'dispatch') {
-      // Бирка «НАДЗОР» в верхнем левом углу.
-      const D = B.dispatch;
-      ctx.font = scaleFont(D.tagFont, dpr);
-      const tw = ctx.measureText(D.tag).width + 6 * dpr;
-      ctx.fillStyle = D.tagBg;
-      ctx.fillRect(x0, y0, tw, 9 * dpr);
-      ctx.fillStyle = D.tagText;
-      ctx.textAlign = 'left';
-      ctx.fillText(D.tag, x0 + 3 * dpr, y0 + 7.5 * dpr);
-      ty += 9 * dpr;
-    }
-    drawRadioIcon(ctx, x0 + B.pad * dpr + 1 * dpr, ty + B.pad * dpr + 1 * dpr, dpr, st.icon);
-  }
-  ctx.font = scaleFont(E.speechFont, dpr);
-  ctx.fillStyle = st ? st.text : E.speechText;
-  ctx.textAlign = st ? 'left' : 'center';
-  const tx = st ? x0 + lay.icon + B.pad * dpr + 2 * dpr : x;
-  for (let i = 0; i < lay.lines.length; i++) {
-    ctx.fillText(lay.lines[i], tx, ty + B.pad * dpr + (i + 1) * B.lineH * dpr - 3 * dpr);
-  }
-}
-
-/** Значок рации: корпус, антенна, две дуги сигнала. */
-function drawRadioIcon(ctx: CanvasRenderingContext2D, x: number, y: number, dpr: number, color: string): void {
-  ctx.fillStyle = color;
-  ctx.fillRect(x, y + 3 * dpr, 5 * dpr, 7 * dpr);
-  ctx.fillRect(x + 1 * dpr, y, 1 * dpr, 3 * dpr);
-  ctx.strokeStyle = color;
-  ctx.lineWidth = Math.max(1, dpr);
-  ctx.beginPath();
-  ctx.arc(x + 6 * dpr, y + 3 * dpr, 2.5 * dpr, -0.9, 0.9);
-  ctx.stroke();
-  ctx.beginPath();
-  ctx.arc(x + 6 * dpr, y + 3 * dpr, 4.5 * dpr, -0.9, 0.9);
-  ctx.stroke();
-}
-
-const drawOrder: { c: Character; x: number; y: number }[] = [];
-const labelCand: { c: Character; x: number; cy: number; score: number; speaking: boolean; quiet: boolean }[] = [];
-/** Простые прохожие по виду (RENDER.entity.labels.quiet). */
-const QUIET = new Set<string>(RENDER.entity.labels.quiet);
-const labelRects: { x0: number; y0: number; x1: number; y1: number }[] = [];
-const labelBubbles: { c: Character; x: number; y: number; lay: BubbleLayout }[] = [];
-
-/** Строка подробностей под курсором и её цвет (null — обычный). */
-interface DetailLine {
-  text: string;
-  color: string | null;
-}
-const noDetails: DetailLine[] = [];
-
-/** Подробности под курсором: CID (у жителей), семья или банда; характер и настроение; отношение к игроку. */
-function labelDetails(c: Character, families: FamilySystem | null, gang: ReturnType<GangSystem['of']>, rel: Relations | null, viewer: Character | null, senses: Senses | null): DetailLine[] {
-  if (c.downed) return noDetails;
-  // Номер CID видят только власти (проверяют его); горожанину чужой номер ни к чему.
-  const cid = viewer && FACTIONS[viewer.faction].authority && (c.faction === 'citizen' || c.faction === 'cwu' || c.disguised) ? (c.passport ? `паспорт № ${c.passport.no}` : 'без паспорта') : '';
-  const fam = !c.disguised ? families?.of(c) ?? null : null;
-  const extra = gang ? `«${gang.def.name}»` : fam ? familyTitle(fam.surname) : '';
-  const out: DetailLine[] = [];
-  const head = cid && extra ? `${cid} · ${extra}` : cid || extra;
-  if (head) out.push({ text: head, color: null });
-  // Страх (Senses): испуган или в панике — видно по поведению.
-  const fear = senses?.enabled ? senses.tier(c) : 0;
-  if (fear >= 2) out.push({ text: fear === 3 ? 'в панике' : 'напуган', color: fear === 3 ? '#ff8a78' : '#f0c070' });
-  if (rel?.enabled && !c.isPlayer) {
-    const i = rel.info(c, viewer);
-    // Характер словами и настроение (причина — самая сильная мысль).
-    const feel = i.because ? `${i.moodName} — ${i.because}` : i.moodName;
-    out.push({ text: i.tags ? `${i.tags} · ${feel}` : feel, color: i.moodColor });
-    // Как относится к вам: знакомый, приятель, недруг… и что помнит.
-    if (viewer && !viewer.disguised && (i.tier !== 'stranger' || i.kin)) {
-      const tier = i.kin ? RELATIONS.tiers.kin : RELATIONS.tiers[i.tier];
-      const color = i.tier === 'friend' || i.tier === 'close' ? '#9ad88c' : i.tier === 'rival' || i.tier === 'enemy' ? '#ff8a78' : null;
-      out.push({ text: `к вам: ${tier} ${i.opinion > 0 ? '+' : ''}${i.opinion}${i.memory ? ` · ${i.memory}` : ''}`, color });
-    }
-  }
-  return out;
-}
-
-const widthCache = new Map<string, number>();
-/** Ширина текста (кэш по шрифту и строке: в толпе одни и те же имена и роли каждый кадр). */
-function textWidth(ctx: CanvasRenderingContext2D, text: string, font: string, dpr: number): number {
-  const key = font + dpr + text;
-  let w = widthCache.get(key);
-  if (w === undefined) {
-    if (widthCache.size > 4000) widthCache.clear();
-    ctx.font = scaleFont(font, dpr);
-    w = ctx.measureText(text).width;
-    widthCache.set(key, w);
-  }
-  return w;
-}
-
+/** Тени кадра (drawSunShadows): центры на экране парами, уже нарисованные, нынешняя кучка. */
+const shadowAt: number[] = [];
+const shadowDone: boolean[] = [];
+const shadowGroup: number[] = [];
 type PawnLookLite = Parameters<typeof bootColor>[0];
 
-const fontCache = new Map<string, string>();
-/** «600 11px Font» → с учётом devicePixelRatio. */
-function scaleFont(font: string, dpr: number): string {
-  const key = font + dpr;
-  let f = fontCache.get(key);
-  if (!f) {
-    f = font.replace(/(\d+(?:\.\d+)?)px/, (_, n) => `${(Number(n) * dpr).toFixed(1)}px`);
-    fontCache.set(key, f);
-  }
-  return f;
+/** Шаг для стойки с оружием (общий объект на все пешки). */
+const STEP: StanceStep = { phase: 0, amt: 0 };
+const GUN: GunState = { act: 0, out: false, empty: false, hot: false };
+/** Подкат: свободная рука — ладонью по земле позади (двумя руками держит ствол — нет), мелко дрожит. */
+function slideHand(f: PixelFrame, color: string, t: number): void {
+  const G = STANCE.slide.hand;
+  if ((f.dir !== 'E' && f.dir !== 'W') || f.hands.length || (f.gun && !f.gun.one)) return;
+  const x = G.x + (Math.sin(t * G.rate) > 0 ? 1 : 0);
+  f.hands.push({ x: f.dir === 'W' ? 2 * PIXEL.cx + 1 - x : x, y: G.y, color, arm: f.gun ? 'B' : 'A' });
 }
 
-/** Гражданин-лоялист (не партизан в маскировке) — в светло-фиолетовой форме. */
+/** Ладони на коленях сидящего на корточках (координаты рук — без опускания корпуса). */
+function kneeHands(f: PixelFrame, color: string): void {
+  const K = STANCE.knees;
+  const y = K.y - bodyDrop(f);
+  if (f.dir === 'S') {
+    f.hands.push({ x: PIXEL.cx - K.x + f.turn, y, color, arm: 'A' }, { x: PIXEL.cx + K.x + f.turn, y, color, arm: 'B' });
+    return;
+  }
+  const x = K.side - Math.abs(handShift(f));
+  f.hands.push({ x: f.dir === 'W' ? 2 * PIXEL.cx + 1 - x : x, y, color, arm: 'A' });
+}
+
 /**
  * Крен пиксельной пешки, рад (PIXEL.lean): на ходу — вперёд по скорости (как у фасолины), покачивание с ноги на ногу
  * в такт пиксельным ногам (phase — доля цикла из двух шагов): идёт вверх/вниз по экрану — сильнее (sway), боком —
- * слегка (rock); хромает — сильнее на больную ногу. Удары, броски, попадания — тот же наклон, что у фасолины, без
- * покачивания стоя и сидя (пиксельная дышит кадром и стоит ровно — чёткие пиксели).
+ * слегка (rock); хромает — сильнее на больную ногу. Удары, броски, попадания и наклон в разгон и торможение
+ * (Character.heftLean) — тот же наклон, что у фасолины, без покачивания стоя и сидя (пиксельная дышит кадром и стоит
+ * ровно — чёткие пиксели; толчки в толпе наклон не дают — HEFT.body.dead).
  */
 export function pixelLean(c: Character, an: PawnAnim, flinch: number, walking: boolean, speed: number, phase: number, now: number): number {
-  let lean = an.lean - an.sway + flinch;
-  if (!walking) return lean;
+  // Наклон в разгон и торможение (визуал веса, entities/gait.ts) — и стоя: остановился — корпус ещё качнётся.
+  let lean = an.lean - an.sway + flinch + c.heftLean + dashLean(c);
+  // Рывок и подкат — свой крен, без покачивания шага.
+  if (!walking || c.dash) return lean;
   const L = PIXEL.lean;
   const horiz = speed > 0 ? Math.abs(c.gaitVx) / speed : 0;
   const amt = Math.min(1, speed / CHARACTER.walkSpeed);
@@ -883,11 +1016,9 @@ export function pixelLean(c: Character, an: PawnAnim, flinch: number, walking: b
   lean += Math.max(-L.forwardMax, Math.min(L.forwardMax, (c.gaitVx / CHARACTER.runSpeed) * L.forward));
   lean += wave * amt * (L.sway * (1 - horiz) + L.rock * horiz);
   if (c.limpUntil > now) lean += wave * PAWN.anim.limp.lean;
+  // Пьяного ведёт из стороны в сторону.
+  if (c.drunk > 0.2) lean += Math.sin(now * PAWN.anim.bar.reel + c.id) * c.drunk * PAWN.anim.bar.walk;
   return lean;
-}
-
-export function isLoyalistUniform(c: Character): boolean {
-  return c.faction === 'citizen' && !c.disguised && c.loyalty >= LOYALTY.uniform.min;
 }
 
 /**

@@ -1,4 +1,5 @@
 /** Описание системы — docs/roster.md. */
+import { about } from '../core/journal';
 import type { AiContext } from '../ai/AiContext';
 import type { Brain } from '../ai/Brain';
 import type { Character } from '../entities/Character';
@@ -6,6 +7,8 @@ import type { Vec2 } from '../core/math';
 import type { DivisionId, FactionId } from '../config/factions';
 import type { ProfessionId } from '../config/professions';
 import { ROSTER } from '../config/roster';
+import { GANGS } from '../config/gangs';
+import { PROWL, REAR } from '../config/uprising';
 import { AI } from '../config/ai';
 import { WAR } from '../config/war';
 import { createCharacter } from '../entities/factory';
@@ -22,6 +25,8 @@ import { PostBrain } from '../ai/brains/PostBrain';
 import { AgentBrain } from '../ai/brains/AgentBrain';
 import { randomAnchorAround, randomAnchorInZone } from '../ai/destinations';
 import type { AccessSite } from '../config/access';
+import type { EntryPostId } from '../config/entry';
+import type { PrecinctPostId } from '../config/precinct';
 import { issuePassport } from './Passports';
 import { CadetBrain } from '../ai/brains/CadetBrain';
 
@@ -64,8 +69,9 @@ export interface RoleSpec {
   family?: number;
   /** Свой дом (Housing) — возрождается там же. */
   home?: number;
-  /** Банда (Gangs). */
+  /** Банда (Gangs) и ранг в ней (GangRanks). */
   gang?: number;
+  gangRank?: number;
   /** Номер человека (Character.pid): возрождённый — тот же, по нему помнят знакомства и характер. */
   pid?: number;
   /** Одежда (вещи каталога в слотах одежды): возрождается в ней же (Wardrobe, Gear.dressIn). */
@@ -82,6 +88,10 @@ export interface RoleSpec {
   access?: AccessSite;
   /** Пост блок-поста на стене Верхнего города: проверяет документы и досматривает вещи у себя на КПП. */
   border?: boolean;
+  /** Пост участка Управы (config/precinct.ts): гнездо, досмотр, дверь, турникет, стойка дежурного, патруль. */
+  precinct?: PrecinctPostId;
+  /** Пост въездного КПП (config/entry.ts). */
+  entry?: EntryPostId;
   /** Пост рекрута у входа в больницу. */
   hospital?: boolean;
 }
@@ -177,6 +187,7 @@ export function spawnRole(ctx: AiContext, spec: RoleSpec, at: Vec2 | null = null
   if (spec.family !== undefined) c.family = spec.family;
   if (spec.home !== undefined) c.home = spec.home;
   if (spec.gang !== undefined) c.gang = spec.gang;
+  if (spec.gangRank !== undefined) c.gangRank = spec.gangRank;
   c.facing = spec.facing ?? ctx.rng.range(0, Math.PI * 2);
   c.hunger = ctx.rng.range(40, 100);
   equipKit(c, spec.kit, ctx);
@@ -310,6 +321,14 @@ export function newcomer(ctx: AiContext): Character | null {
   return c;
 }
 
+/** Впустили через въездной КПП (systems/EntryGuests): приезжий становится жителем — роль, дом, свой распорядок. */
+export function settleCitizen(ctx: AiContext, c: Character): void {
+  const spec: RoleSpec = { kind: 'citizen', faction: 'citizen', profession: 'citizen', division: null, rank: 0, kit: 'citizen', loyalty: c.loyalty };
+  c.role = { ...spec, name: c.name, pid: c.pid };
+  if (ctx.housing?.house(c, null)) c.role.home = c.home;
+  c.brain = new CitizenBrain(c, ctx);
+}
+
 /** Время возрождения роли, с. */
 function respawnDelay(spec: RoleSpec): number {
   const R = ROSTER.respawn;
@@ -347,23 +366,47 @@ export class RosterSystem {
     return kind ? this.queue.filter((q) => q.spec.kind === kind).length : this.queue.length;
   }
 
+  /** Изменить роль тех, кто ждёт возрождения (место авторитета занял другой — GangRanks). */
+  respec(which: (spec: RoleSpec) => boolean, to: Partial<RoleSpec>): void {
+    for (const q of this.queue) if (which(q.spec)) Object.assign(q.spec, to);
+  }
+
   private onDeath(c: Character): void {
     // Силовой блок не возрождается: должность пустеет, её занимают по штатному расписанию (Staffing).
     if (c.isPlayer || !c.role || c.faction === 'cp') return;
     const spec: RoleSpec = { ...c.role, name: c.name, loyalty: c.loyalty };
-    const delay = respawnDelay(spec);
+    const gangs = spec.kind === 'gang' ? this.ctx.gangs : null;
+    // Красный код, вылазки банд: братва подтягивается быстрее; набранных сверх штата потом не возвращают.
+    if (gangs?.prowl.enabled && spec.profession === 'bandit' && gangs.prowl.surplus(spec.gang ?? -1)) return;
+    const delay = gangs?.life ? (gangs.prowl.active ? PROWL.respawn : GANGS.life.respawn) : this.ctx.rearWar?.active ? ((REAR.respawn as Record<string, number>)[spec.kind] ?? respawnDelay(spec)) : respawnDelay(spec);
     if (Number.isFinite(delay)) this.queue.push({ spec, at: this.time + delay });
+  }
+
+  /**
+   * Ушёл из игры живым (этап из тюрьмы): убрать из мира; на его место сторона через ROSTER.respawn его вида
+   * наберёт нового человека (не того же: имя и номер — новые; глава остаётся главой со своим именем).
+   */
+  leave(c: Character): void {
+    if (!c.isPlayer && c.role && c.faction !== 'cp') {
+      const keep = c.role.kind === 'leader';
+      const spec: RoleSpec = { ...c.role, name: keep ? c.name : undefined, pid: keep ? c.pid : undefined, loyalty: c.loyalty };
+      const delay = respawnDelay(spec);
+      if (Number.isFinite(delay)) this.queue.push({ spec, at: this.time + delay });
+    }
+    this.ctx.entities.remove(c);
+    c.alive = false;
   }
 
   /** Граждан меньше, чем было, — приезжает новый житель. */
   private inflow(): void {
-    if (this.baseline <= 0) return;
+    // Есть въездной КПП — люди приезжают через него автобусом (systems/EntryGuests).
+    if (this.baseline <= 0 || this.ctx.entry?.present) return;
     const now = this.ctx.entities.list.filter((c) => c.alive && !c.isPlayer && c.faction === 'citizen' && c.role?.kind === 'citizen').length + this.pending('citizen');
     if (now >= this.baseline) return;
     const c = newcomer(this.ctx);
     if (!c) return;
     this.arrived++;
-    this.ctx.law.log(`В город по распределению прибыл новый житель: ${c.name}.`, 'world');
+    this.ctx.law.log(`В город по распределению прибыл новый житель: ${c.name}.`, 'world', about(c));
   }
 
   update(dt: number): void {
@@ -392,8 +435,14 @@ export class RosterSystem {
         q.at = this.time + 2;
         continue;
       }
+      // Дом под операцией ВС (или только что после неё) — внутри не возрождаться: подождать (бандит — в общаге).
+      const at = respawnPoint(this.ctx, q.spec);
+      if (at && this.ctx.response?.holdsSpawn(at.x, at.y)) {
+        q.at = this.time + 5;
+        continue;
+      }
       this.queue.splice(i, 1);
-      const c = spawnRole(this.ctx, q.spec);
+      const c = spawnRole(this.ctx, q.spec, at);
       // ВС и OTA с ГЭС — с набором со склада (пусто — патронов по минимуму).
       if (c && (c.faction === 'cp' || c.faction === 'ota')) this.ctx.arsenal?.kitOnRespawn(c);
       if (c) this.respawned++;

@@ -15,28 +15,31 @@ import { spawnRole } from '../src/systems/Roster';
 
 type Sim = ReturnType<typeof makeSim>;
 
-/** Повстанец во дворе точки k фронта f: по счёту убийств точку берут, только если повстанцы во дворе. */
-function rebelInYard(sim: Sim, f: Sim['war']['fronts'][number], k: number) {
+/** n бойцов отряда фронта f во дворе k (или в точке at), готовых к приступу. */
+function squadIn(sim: Sim, f: Sim['war']['fronts'][number], k: number, n: number, at?: { x: number; y: number }) {
   const floor = f.points[k].floor;
-  const a = floor[Math.floor(floor.length / 2)];
-  return createCharacter(sim.entities, sim.ctx.rng, 'rebel', sim.nav.worldX(a), sim.nav.worldY(a));
+  return Array.from({ length: n }, (_, i) => {
+    const a = floor[(Math.floor(floor.length / 2) + i * 5) % floor.length];
+    const r = createCharacter(sim.entities, sim.ctx.rng, 'rebel', at ? at.x + (i % 3) * 14 : sim.nav.worldX(a), at ? at.y + Math.floor(i / 3) * 14 : sim.nav.worldY(a));
+    equipKit(r, 'rebel_raider', sim.ctx);
+    r.brain = new RebelBrain(r, sim.ctx, f.index, Infinity);
+    f.squad.push(r);
+    return r;
+  });
 }
 
-/** Убийство a → b в коридоре КПП фронта f. */
-function killInCorridor(sim: Sim, f: Sim['war']['fronts'][number], killerFaction: 'rebel' | 'cp') {
-  const a = f.corridor[Math.floor(f.corridor.length / 2)];
-  const x = sim.nav.worldX(a);
-  const y = sim.nav.worldY(a);
-  const killer = createCharacter(sim.entities, sim.ctx.rng, killerFaction, x, y);
-  const victim = createCharacter(sim.entities, sim.ctx.rng, killerFaction === 'rebel' ? 'cp' : 'rebel', x + 4, y);
-  sim.combat.damage(victim, 1000, killer);
-  killer.alive = false;
-  sim.entities.remove(killer);
+/** Неубиваемый часовой во дворе k фронта f. */
+function guardIn(sim: Sim, f: Sim['war']['fronts'][number], k: number) {
+  const post = f.points[k].posts[0];
+  const c = createCharacter(sim.entities, sim.ctx.rng, 'cp', post.x, post.y);
+  c.maxHealth = c.health = 1e9;
+  return c;
 }
 
-describe('капт КПП', () => {
-  test('5 повстанцев у КПП начинают капт', () => {
+describe('бой за КПП: дворы держит тот, кто в них стоит', () => {
+  test('собрались у КПП — поднимаются на приступ', () => {
     const sim = makeSim(12345);
+    sim.war.command.paused = true;
     const f = sim.war.fronts[0];
     f.nextCaptureAt = 0;
     for (let k = 0; k < WAR.capture.minAttackers; k++) {
@@ -51,43 +54,47 @@ describe('капт КПП', () => {
     expect(f.squad.every((r) => (r.brain as RebelBrain).mode === 'capture')).toBe(true);
   });
 
-  test('тамбур: точки берутся по очереди (D3, потом D4), тревога у проходной; контрудар с ГЭС отбивает обе', { timeout: 240_000 }, () => {
+  test('дворы берут по очереди; оба двора — ещё не прорыв: в город входят, только когда туда пробились; контрудар отбивает оба', { timeout: 240_000 }, () => {
     const sim = makeSim(12345);
+    sim.war.command.paused = true;
     const f = sim.war.fronts[0];
     expect(f.points.map((p) => p.name)).toEqual(['D3', 'D4']);
+    squadIn(sim, f, 0, 3);
     sim.war.startCapture(f);
     expect(f.capture!.point).toBe(0);
-    killInCorridor(sim, f, 'cp');
-    for (let k = 0; k < WAR.capture.killsToWin - 1; k++) killInCorridor(sim, f, 'rebel');
-    expect(f.held).toBe(0);
-    expect(f.capture!.rebelKills).toBe(WAR.capture.killsToWin - 1);
-    expect(f.capture!.cpKills).toBe(1);
-    rebelInYard(sim, f, 0);
-    killInCorridor(sim, f, 'rebel');
+    for (let t = 0; t < 20 * 60 && f.held < 1; t++) sim.step();
     expect(f.held).toBe(1);
     expect(f.owner).toBe('combine');
-    expect(f.capture).toBeNull();
-    sim.step();
-    // Захват точки — точка тревоги (патрули стягиваются), код жёлтый — только за убитого патрульного в городе.
+    // Двор потерян — точка тревоги (патрули стягиваются), код жёлтый — только за убитого патрульного в городе.
     expect(sim.war.alarmActive).toBe(true);
     expect(sim.war.code).toBe('green');
-    // Вторая точка — D4: КПП прорван.
+    // Второй двор: стоят в нём одни повстанцы — он их, но КПП ещё не прорван и волны в город нет.
+    for (const c of f.squad) c.alive = false;
+    squadIn(sim, f, 1, 3);
     sim.war.startCapture(f);
-    expect(f.capture!.point).toBe(1);
-    rebelInYard(sim, f, 1);
-    for (let k = 0; k < WAR.capture.killsToWin; k++) killInCorridor(sim, f, 'rebel');
+    for (let t = 0; t < 20 * 60 && f.held < 2; t++) sim.step();
     expect(f.held).toBe(2);
+    expect(sim.war.atGate(f)).toBe(true);
+    expect(f.owner).toBe('combine');
+    expect(sim.war.nexus.wave).toBe(false);
+    // Пробились: у выходов в городе — WAR.battle.through бойцов.
+    const street = [...sim.nav.walkable].map((a) => ({ x: sim.nav.worldX(a), y: sim.nav.worldY(a) })).filter((p) => sim.war.inCity(p.x, p.y))
+      .sort((a, b) => Math.hypot(a.x - f.apron.x, a.y - f.apron.y) - Math.hypot(b.x - f.apron.x, b.y - f.apron.y))[40];
+    for (const r of squadIn(sim, f, 1, WAR.battle.through, street)) {
+      (r.brain as RebelBrain).orderHold({ x: r.x, y: r.y });
+      (r.brain as RebelBrain).orderAssault();
+    }
+    expect(sim.war.through(f)).toBeGreaterThanOrEqual(WAR.battle.through);
+    sim.step();
     expect(f.owner).toBe('rebels');
-    // Повстанцев нет — резерв OTA с ГЭС занимает точки и отбивает КПП (сначала D4, потом D3).
+    // Повстанцев нет — резерв Легиона с ГЭС занимает дворы и отбивает КПП (сначала D4, потом D3).
     for (const c of sim.entities.list) if (c.faction === 'rebel') c.alive = false;
     for (let k = 0; k < 4; k++) spawnRole(sim.ctx, { kind: 'ota', faction: 'ota', profession: 'ota_alpha', division: null, rank: 0, kit: 'ota_alpha' });
     // Бойцы Протектората (санитары — не бойцы: выходят из Управы по одному, LABOR.cremator).
     const fighters = () => sim.entities.list.filter((c) => c.alive && (c.faction === 'cp' || c.faction === 'ota') && c.profession !== 'cremator').length;
     const cpBefore = fighters();
     const held: number[] = [];
-    // Точку нельзя отбить раньше holdTime; контрудары — раз в retakeEvery.
-    const limit = WAR.capture.holdTime + 4 * WAR.capture.retakeEvery;
-    for (let t = 0; t < limit * 60 && f.held > 0; t++) {
+    for (let t = 0; t < 6 * WAR.capture.retakeEvery * 60 && f.held > 0; t++) {
       sim.step();
       if (held[held.length - 1] !== f.held) held.push(f.held);
     }
@@ -98,36 +105,70 @@ describe('капт КПП', () => {
     expect(fighters()).toBe(cpBefore);
   });
 
-  test('по таймеру без перевеса — КПП удержан, следующий капт не раньше cooldown', () => {
+  test('время само ничего не решает: пока часовой во дворе жив, двор не берут; остались одни — берут', { timeout: 120_000 }, () => {
     const sim = makeSim(12345);
+    sim.war.command.paused = true;
     const f = sim.war.fronts[1];
+    const men = squadIn(sim, f, 0, 4);
+    for (const r of men) r.maxHealth = r.health = 1e9;
+    const guard = guardIn(sim, f, 0);
     sim.war.startCapture(f);
-    for (let k = 0; k < WAR.capture.minKills; k++) killInCorridor(sim, f, 'rebel');
-    for (let k = 0; k < WAR.capture.minKills; k++) killInCorridor(sim, f, 'cp');
-    for (let t = 0; t < (WAR.capture.duration + 1) * 60 && f.capture; t++) sim.step();
-    expect(f.capture).toBeNull();
-    expect(f.owner).toBe('combine');
-    expect(f.nextCaptureAt).toBeGreaterThan(sim.war.now + WAR.capture.cooldown - 5);
+    for (let t = 0; t < 90 * 60; t++) sim.step();
+    expect(f.held).toBe(0);
+    guard.alive = false;
+    squadIn(sim, f, 0, 3);
+    if (!f.capture) sim.war.startCapture(f);
+    for (let t = 0; t < 20 * 60 && f.held < 1; t++) sim.step();
+    expect(f.held).toBe(1);
   });
 
-  test('задержанный боец отряда (мозг конвоя) не ломает захват КПП', () => {
+  test('задержанный боец отряда (мозг конвоя) не ломает бой за двор', () => {
     const sim = makeSim(12345);
+    sim.war.command.paused = true;
     const f = sim.war.fronts[0];
     const a = f.outlands[0];
     const r = createCharacter(sim.entities, sim.ctx.rng, 'rebel', sim.nav.worldX(a), sim.nav.worldY(a));
     r.brain = new PrisonerBrain(r);
     f.squad.push(r);
+    squadIn(sim, f, 0, 2);
     expect(() => {
       sim.war.startCapture(f);
-      rebelInYard(sim, f, 0);
-      for (let k = 0; k < WAR.capture.killsToWin; k++) killInCorridor(sim, f, 'rebel');
+      for (let t = 0; t < 20 * 60 && f.held < 1; t++) sim.step();
     }).not.toThrow();
     expect(f.held).toBe(1);
   });
 
-  test('капт: гарнизон точки перебит — точка захвачена; подкрепления ВС во время капта не приходят', () => {
+  test('дальняя пуля NPC у КПП прижимает, а не валит; игрок стреляет и ранен как везде; раненый у КПП лежит дольше', () => {
     const sim = makeSim(12345);
     const f = sim.war.fronts[0];
+    const T = WAR.battle.trade;
+    const at = f.points[0].center;
+    const hit = (d: number, who: 'npc' | 'player') => {
+      const cp = createCharacter(sim.entities, sim.ctx.rng, 'cp', at.x, at.y);
+      const r = createCharacter(sim.entities, sim.ctx.rng, 'rebel', at.x + d, at.y);
+      (r as { isPlayer: boolean }).isPlayer = who === 'player';
+      cp.maxHealth = cp.health = 1000;
+      sim.combat.applyHit(cp, 'ak74', 'torso', r);
+      const lost = 1000 - cp.health;
+      cp.alive = r.alive = false;
+      return lost;
+    };
+    expect(hit(T.far + 20, 'npc')).toBeCloseTo(hit(T.near - 10, 'npc') * T.hurt, 3);
+    expect(hit(T.far + 20, 'player')).toBeCloseTo(hit(T.near - 10, 'npc'), 3);
+    const lie = (x: number, y: number) => {
+      const c = createCharacter(sim.entities, sim.ctx.rng, 'cp', x, y);
+      sim.combat.down(c, null);
+      return c.downedSpan;
+    };
+    expect(lie(at.x, at.y)).toBe(WAR.battle.bleed);
+    const plaza = poiWorld(sim.ctx, 'nexus_gate')!;
+    expect(lie(plaza.x, plaza.y)).toBeLessThan(WAR.battle.bleed);
+  });
+
+  test('гарнизон двора перебит — двор берут, войдя в него', () => {
+    const sim = makeSim(12345);
+    const f = sim.war.fronts[0];
+    sim.war.command.paused = true;
     // Гарнизон D3 на постах.
     for (const post of f.points[0].posts) {
       spawnRole(sim.ctx, { kind: 'guard', faction: 'cp', profession: null, division: 'su', rank: CP_UNIT.su3, kit: 'cp_su', front: 0, post, facing: 0 }, post);
@@ -144,22 +185,18 @@ describe('капт КПП', () => {
     }
     sim.war.startCapture(f);
     expect(f.capture!.defenders.length).toBeGreaterThan(0);
-    // Убиваем гарнизон без стрельбы и ждём: повстанцы входят во двор и держат его WAR.capture.secure с.
+    // Убиваем гарнизон без стрельбы и ждём: повстанцы входят во двор и остаются в нём одни.
     // Гарнизон D3 — часовые двух постов внешней камеры.
     expect(f.capture!.defenders.every((d) => sim.war.pointOfPost(f, (d.brain as CpBrain).guardPost!) === 0)).toBe(true);
     for (const d of f.capture!.defenders) sim.combat.damage(d, 1000, null);
-    // Гарнизона нет — точка берётся, когда штурмующие удержат двор secure с (без ожидания таймера).
-    let secured = 0;
-    for (let t = 0; t < 90 * 60 && f.capture; t++) {
-      sim.step();
-      secured = Math.max(secured, f.capture?.secured ?? secured);
-    }
+    // Пока они не вошли, двор не их.
+    sim.step();
+    expect(f.held).toBe(0);
+    for (let t = 0; t < 90 * 60 && f.held < 1; t++) sim.step();
     expect(f.held).toBe(1);
-    expect(secured).toBeGreaterThan(WAR.capture.secure - 0.5);
-    expect(sim.war.now).toBeLessThan(WAR.capture.duration);
   });
 
-  test('штурмующих не осталось — капт отбит, повстанцы снова собираются', () => {
+  test('штурмующих не осталось — приступ отбит, повстанцы снова собираются', () => {
     const sim = makeSim(12345);
     const f = sim.war.fronts[0];
     const a = f.outlands[0];
@@ -206,6 +243,11 @@ describe('капт КПП', () => {
     sim.war.breach(f);
     f.heldSince = sim.war.now;
     f.retakeAt = Infinity;
+    // Двор держит тот, кто в нём стоит: у проходной — повстанцы.
+    for (const r of squadIn(sim, f, 1, 2)) {
+      r.maxHealth = r.health = 1e9;
+      (r.brain as RebelBrain).orderHold({ x: r.x, y: r.y });
+    }
     for (let t = 0; t < 150 * 60 && sim.war.stats.defected === 0; t++) sim.step();
     console.log(`бегут: ${sim.war.defectors.size}, перешли: ${sim.war.stats.defected}`);
     expect(sim.war.stats.defected).toBeGreaterThan(0);

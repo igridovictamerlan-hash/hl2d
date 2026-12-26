@@ -1,4 +1,5 @@
 /** Описание системы — docs/response.md. */
+import { REARLINE } from '../config/rearline';
 import type { AiContext } from '../ai/AiContext';
 import type { Character } from '../entities/Character';
 import type { Rng } from '../core/rng';
@@ -6,6 +7,10 @@ import type { Vec2 } from '../core/math';
 import type { DoorGroup } from './DoorSystem';
 import type { Violation } from '../config/law';
 import { RESPONSE } from '../config/response';
+import { PRECINCT } from '../config/precinct';
+import { GANGS } from '../config/gangs';
+import { CODE7 } from '../config/codeSeven';
+import { RAID } from '../config/raid';
 import { CHARACTER } from '../config/entities';
 import { CP_UNIT, cpUnit } from '../config/factions';
 import { CpBrain } from '../ai/brains/CpBrain';
@@ -14,10 +19,14 @@ import { GangOpBrain } from '../ai/brains/GangOpBrain';
 import { HiredGunBrain } from '../ai/brains/HiredGunBrain';
 import { ArmingBrain } from '../ai/brains/ArmingBrain';
 import { HoldoutBrain } from '../ai/brains/HoldoutBrain';
+import { SurrenderBrain } from '../ai/brains/SurrenderBrain';
+import { OtaBrain } from '../ai/brains/OtaBrain';
 import { computeBuildings, openAt, type Buildings } from '../world/buildings';
 import { lineOfSight } from '../world/visibility';
+import { FIRETEAMS } from '../config/fireteams';
 import { T } from '../world/tiles';
 import { whereOf } from '../world/places';
+import { buildCordon, type CordonLine, type CordonShape } from './cordon';
 
 const near: Character[] = [];
 const DEG = Math.PI / 180;
@@ -68,6 +77,44 @@ interface Post {
 
 export type OpStage = 'contain' | 'assault' | 'done';
 
+/**
+ * Лента зоны штурма поперёк одного прохода (у ряда козел — все его стороны); место у неё изнутри (кто натягивает и
+ * стоит), куда смотреть; натянута ли.
+ */
+export interface TapeLine {
+  /** Номер прохода у наряда (CordonCrew). */
+  row: number;
+  parts: CordonLine[];
+  at: Vec2;
+  face: number;
+  up: boolean;
+}
+
+/** Кто натягивает ленты: очередь своих лент и текущая. */
+interface TapeCrew {
+  u: Character;
+  queue: TapeLine[];
+  cur: TapeLine | null;
+}
+
+/** Зона штурма вокруг дома с засевшими: клетки внутри, куда уходить, ленты, кто их натягивает. */
+export interface OpCordon {
+  building: number;
+  x: number;
+  y: number;
+  /** Охват (для отрисовки). */
+  r: number;
+  closed: boolean;
+  cells: Set<number>;
+  outside: Vec2[];
+  lines: TapeLine[];
+  crew: TapeCrew[];
+  warnAt: number;
+}
+
+/** Вызов «забрать сдавшегося» (свой id: не рация, не Код 7). */
+const ARREST_CALL = -4;
+
 export interface Operation {
   id: number;
   x: number;
@@ -88,15 +135,48 @@ export interface Operation {
   tries: number;
   said: Set<string>;
   closed: boolean;
+  /** Рейд по наводке (Casework): цель, этап (разведка — группа ждёт), когда выезжать. */
+  raid?: { target: Character; phase: 'recon' | 'go'; until: number };
+  /** Засевший забаррикадировал дверь (вскрывать дольше); бросали ли уже жребий. */
+  barricaded?: boolean;
+  barricadeTried?: boolean;
+  /** Заложник засевшего: кто и у кого; бросали ли уже жребий. */
+  hostage?: { c: Character; by: Character } | null;
+  hostageTried?: boolean;
+  /** Оцепления нет — кто едет забрать сдавшегося (handleSurrendered). */
+  arrester?: Character | null;
+  /** Потери спецназа за прошлые заходы; Легион на штурме (позвали один раз). */
+  swatLost?: number;
+  legion?: Character[];
+  legionCalled?: boolean;
+  /** Зона штурма: ленты вокруг дома (нет засевших в доме или рейд на разведке — null). */
+  cordon?: OpCordon | null;
 }
 
-type TeamPhase = 'rest' | 'muster' | 'move' | 'stage' | 'stack' | 'breach' | 'clear' | 'sweep' | 'withdraw' | 'done' | 'return';
+type TeamPhase = 'rest' | 'muster' | 'move' | 'stage' | 'stack' | 'breach' | 'clear' | 'sweep' | 'withdraw' | 'done' | 'return' | 'comb' | 'look';
+
+/** Задание штаба группе (systems/Headquarters): дойти до точки и осмотреться (building −1) или проверить дом. */
+export interface CombTask {
+  x: number;
+  y: number;
+  building: number;
+}
+
+/** Прочёсывание района: чьё (дело штаба) и следующее задание (null — домой). */
+interface Comb {
+  key: object;
+  next: (t: Team) => CombTask | null;
+  /** Когда снова смотреть, кто вокруг. */
+  look: number;
+}
 
 /** Группа реагирования: бойцы (ведущий — первый), следователь, операция, этап штурма. */
 export interface Team {
   id: number;
   members: Character[];
   investigator: Character | null;
+  /** Где ждёт следователь, пока группа воюет (systems/RearLine), и для какой точки сбора выбрано. */
+  back?: { x: number; y: number; sx: number; sy: number } | null;
   op: Operation | null;
   phase: TeamPhase;
   t: number;
@@ -121,6 +201,9 @@ export interface Team {
   axis: number;
   /** Последний контакт на подходе к зданию (бой из укрытий, пока не стихнет на contactHold с). */
   contactAt: number;
+  /** Прочёсывание района по заданиям штаба (без операции на врага) и текущее задание. */
+  comb: Comb | null;
+  task: CombTask | null;
 }
 
 /** Приказ бойцу группы (CpBrain, состояние swat): идти к точке, колонной за ведущим, стоять. */
@@ -128,8 +211,15 @@ export type SwatOrder =
   | { mode: 'go'; x: number; y: number; speed: number; face: number | null; crouch: boolean }
   | { mode: 'column'; leader: Character; k: number; speed: number }
   | { mode: 'hold'; face: number; crouch: boolean }
-  /** Перестрелка на улице: к точке (цепью); видит врага — бой из укрытий (Tactician), как у ВС. */
-  | { mode: 'engage'; x: number; y: number; speed: number; face: number };
+  /** Перестрелка на улице: к точке (цепью); видит врага — бой из укрытий (Tactician), как у ВС; led — держит огнём, не наступает. */
+  | { mode: 'engage'; x: number; y: number; speed: number; face: number; led?: boolean }
+  /** Колонной звена (systems/Fireteams): путь и остановки у углов — у звена. */
+  | { mode: 'file' }
+  /** Ударное звено красного кода (systems/Vanguard): ведёт оно. */
+  | { mode: 'squad' };
+
+const SQUAD: SwatOrder = { mode: 'squad' };
+const FILE: SwatOrder = { mode: 'file' };
 
 /** Свободные состояния юнита ВС: можно поставить в оцепление. */
 const FREE = new Set(['patrol', 'patrol-again', 'post', 'hunt', 'follow', 'guard', 'fight']);
@@ -144,10 +234,21 @@ export class Response {
   enabled = true;
   readonly ops: Operation[] = [];
   readonly teams: Team[] = [];
-  readonly stats = { ops: 0, holdouts: 0, surrendered: 0, escaped: 0, assaults: 0, entries: 0, flashes: 0, roomsCleared: 0, arrested: 0, killed: 0, posts: 0, retreats: 0, closedQuiet: 0, together: 0, rescues: 0, orphans: 0 };
+  readonly stats = { ops: 0, holdouts: 0, surrendered: 0, escaped: 0, assaults: 0, entries: 0, flashes: 0, roomsCleared: 0, arrested: 0, killed: 0, posts: 0, retreats: 0, closedQuiet: 0, together: 0, rescues: 0, orphans: 0, combs: 0, houses: 0, combed: 0, diverted: 0, raids: 0, resisted: 0, complied: 0, floored: 0, barricades: 0, hostages: 0, hostagesFreed: 0, hostagesKilled: 0, bolted: 0, legion: 0, legionUnits: 0, spawnHeld: 0, scattered: 0, cordons: 0, tapes: 0, turned: 0, cleared: 0 };
   private readonly rng: Rng;
+  /** Когда кончилась последняя операция на здание (id → время): внутри пока не возрождаются (respawnHold). */
+  private readonly cleared = new Map<number, number>();
+  /** Сбежал из дома при перевесе ВС: в этот дом снова не засядет до… */
+  private readonly bolted = new Map<Character, { b: number; until: number }>();
+  /** Мирные у зоны штурма: в какой зоне, где были (снаружи) и сказано ли уйти. */
+  private readonly tapeSeen = new WeakMap<Character, { op: number; x: number; y: number; inside: boolean; told: number }>();
+  private tapeLogAt = -1e9;
   /** Своя случайность живого поста в Управе (CpBrain, служба swat): не сдвигает общую случайность мира. */
   readonly dutyRng: Rng;
+  /** Своя случайность рейдов, баррикады и заложников: прежние операции идут с той же случайностью, что и раньше. */
+  private readonly raidRng: Rng;
+  /** Своя случайность лент штурма, Легиона и прорыва: прежние операции идут с той же случайностью, что и раньше. */
+  private readonly siegeRng: Rng;
   private readonly buildings: Buildings;
   private readonly plans = new Map<number, BuildingPlan | null>();
   /** Кого ВС видел и где (для операций). */
@@ -166,9 +267,11 @@ export class Response {
   constructor(private readonly ctx: AiContext) {
     this.rng = ctx.rng.fork(0x5a7);
     this.dutyRng = ctx.rng.fork(0x5a8);
+    this.raidRng = ctx.rng.fork(0x5a9);
+    this.siegeRng = ctx.rng.fork(0x5aa);
     this.buildings = computeBuildings(ctx.map);
     for (let t = 0; t < RESPONSE.swat.teams; t++) {
-      this.teams.push({ id: t, members: [], investigator: null, op: null, phase: 'rest', t: 0, stage: null, entry: null, order: [], idx: 0, sub: 'enter', quietSince: 0, cleared: new Set(), flashed: false, losses: 0, restUntil: 0, arresting: null, roster: [], plan: null, axis: 0, contactAt: -1e9 });
+      this.teams.push({ id: t, members: [], investigator: null, op: null, phase: 'rest', t: 0, stage: null, entry: null, order: [], idx: 0, sub: 'enter', quietSince: 0, cleared: new Set(), flashed: false, losses: 0, restUntil: 0, arresting: null, roster: [], plan: null, axis: 0, contactAt: -1e9, comb: null, task: null });
     }
     this.findBase();
   }
@@ -286,12 +389,14 @@ export class Response {
   restSpot(team: number, k0: number): { x: number; y: number; face: number; sit: boolean } | null {
     const S = RESPONSE.swat;
     const k = (k0 + this.shift) % S.size;
-    if (k < S.atMain && this.mainSpots.length) {
+    // Участок с гнёздами часовых: у ворот — меньше, остальные в казарме и на занятиях (systems/Precinct.ts).
+    const atMain = this.ctx.precinct?.present ? PRECINCT.swatAtGate : S.atMain;
+    if (k < atMain && this.mainSpots.length) {
       const p = this.mainSpots[(k * S.teams + team) % this.mainSpots.length];
       return { x: p.x, y: p.y, face: p.face, sit: false };
     }
-    if (k < S.atMain + S.atDoors && this.doorSpots.length) {
-      const p = this.doorSpots[(team * S.atDoors + k - S.atMain) % this.doorSpots.length];
+    if (k < atMain + S.atDoors && this.doorSpots.length) {
+      const p = this.doorSpots[(team * S.atDoors + k - atMain) % this.doorSpots.length];
       return { x: p.x, y: p.y, face: p.face, sit: false };
     }
     if (this.bunkSpots.length) {
@@ -331,7 +436,7 @@ export class Response {
     const B = this.buildings.list[b];
     if (!B || B.kind === 'civic') return false;
     const k = this.ctx.map.zoneAtTile(B.x0 + ((B.x1 - B.x0) >> 1), B.y0 + ((B.y1 - B.y0) >> 1))?.kind;
-    return k !== 'nexus' && k !== 'cells' && k !== 'arsenal' && k !== 'prison' && k !== 'academy' && k !== 'hospital' && k !== 'checkpoint' && k !== 'ges' && k !== 'cwu_hq';
+    return k !== 'nexus' && k !== 'cells' && k !== 'arsenal' && k !== 'prison' && k !== 'academy' && k !== 'hospital' && k !== 'checkpoint' && k !== 'ges' && k !== 'cwu_hq' && k !== 'entry';
   }
 
   /** План здания (кэш): комнаты — связные куски пола под крышей (двери их разделяют), выходы — двери на улицу. */
@@ -490,8 +595,12 @@ export class Response {
 
   /** Вооружённый враг Протектората в городе, с кем воюет операция. */
   private threat(c: Character): boolean {
-    if (!c.alive || c.isPlayer || !c.hostile || c.law.phase !== 'none' || FACTIONS_AUTH(c)) return false;
-    if (c.faction === 'rebel' && !(c.brain instanceof HoldoutBrain)) return false;
+    // Убийца ВС (Код 7, systems/CodeSeven) — враг операции, даже игрок и повстанец.
+    const marked = !!this.ctx.codeSeven?.marked(c);
+    if (!c.alive || (c.isPlayer && !marked) || !c.hostile || c.law.phase !== 'none' || FACTIONS_AUTH(c)) return false;
+    // Вооружённый повстанец на улицах (не при красном коде) — тоже дело операции: оцепление держат патрульные, в бой идёт спецназ. Под
+    // личиной — нет, пока не раскрыт. Без звеньев (WorldFeatures.fireteams) — как раньше, не звали.
+    if (c.faction === 'rebel' && !(c.brain instanceof HoldoutBrain) && !marked && (!this.ctx.fireteams?.enabled || c.disguised)) return false;
     if (this.ctx.combat.maxRange(c) <= 0) return false;
     return this.inCity(c.x, c.y);
   }
@@ -514,11 +623,16 @@ export class Response {
     if (!this.enabled) return;
     const now = this.ctx.combat.now;
     // Красный код — не до операций: оцепления снять, группы — на оборону Управы (WarSystem).
+    // Новых не открывать, пока красный: раньше операции на тех же засевших открывались и закрывались каждые полсекунды.
     if (this.ctx.war.code === 'red') {
       for (const op of this.ops) if (!op.closed) this.close(op, 'red');
       this.ops.length = 0;
+      for (const t of this.teams) if (t.comb) this.stopComb(t);
+      this.updateTeams(dt);
+      return;
     }
     this.updateTeams(dt);
+    this.guardCordons();
     // Смена постов в Управе: места сдвигаются — отдохнувший из казармы встаёт в строй, с поста — отдыхать.
     this.shiftT += dt;
     if (this.shiftT >= RESPONSE.duty.rotate) {
@@ -546,6 +660,12 @@ export class Response {
     for (let i = this.ops.length - 1; i >= 0; i--) if (this.ops[i].closed) this.ops.splice(i, 1);
   }
 
+  /** Операции его больше не ведут (новый персонаж). */
+  forget(c: Character): void {
+    this.seen.delete(c);
+    for (const op of this.ops) op.suspects.delete(c);
+  }
+
   /** Кого видят ВС: цели стрелков ВС (и засевшие — их видели входящими в здание). */
   private lookout(now: number): void {
     const R = RESPONSE.op;
@@ -569,6 +689,96 @@ export class Response {
       }
       op.suspects.set(c, { c, x: s.x, y: s.y, seen: s.t });
     }
+  }
+
+  /**
+   * Код 7 (systems/CodeSeven): убийца ВС — в операцию сразу, с того места, где его видел погибший; группа реагирования
+   * выезжает без ожидания. true — он враг операции (вооружён, в городе).
+   */
+  officerDown(c: Character): boolean {
+    if (!this.enabled || !this.threat(c)) return false;
+    this.seen.set(c, { x: c.x, y: c.y, t: this.ctx.combat.now });
+    return true;
+  }
+
+  /**
+   * Рейд по наводке (Casework: опасный главный подозреваемый у себя в доме). Операция на здание: оцепление тихо встаёт у
+   * выходов (разведка RAID.recon с), потом группа реагирования — штурм. Цель — в операции, даже не враг: внутри её берут
+   * (сопротивляется — засела). true — рейд начат.
+   */
+  raid(c: Character): boolean {
+    if (!this.enabled || !RAID.enabled || !c.alive || c.law.phase !== 'none' || this.opOf(c) || this.ctx.war.code === 'red') return false;
+    const bi = this.buildingAt(c.x, c.y);
+    if (bi < 0 || !this.holdable(bi)) return false;
+    const plan = this.plan(bi);
+    if (!plan || !plan.rooms.length || this.roomOf(plan, c.x, c.y) < 0) return false;
+    if (this.ops.filter((o) => !o.closed).length >= RESPONSE.op.maxOpen) return false;
+    const now = this.ctx.combat.now;
+    const op = this.open(c.x, c.y, now);
+    op.building = plan;
+    op.besieged = now;
+    op.posts = this.doorPosts(plan);
+    op.suspects.set(c, { c, x: c.x, y: c.y, seen: now });
+    op.raid = { target: c, phase: 'recon', until: now + RAID.recon };
+    this.stats.raids++;
+    this.ctx.radio?.announce(this.raidRng.pick(RAID.lines.recon).replace('{where}', op.where), 3);
+    return true;
+  }
+
+  /** В здании плана: в комнате или в дверном проёме внутри (по зданию, а не только по комнатам). */
+  private inBuilding(plan: BuildingPlan, c: Character): boolean {
+    return this.roomOf(plan, c.x, c.y) >= 0 || this.buildingAt(c.x, c.y) === plan.id;
+  }
+
+  /** Жильцы дома (не подозреваемые операции): мирные внутри комнат здания. */
+  private residents(op: Operation, plan: BuildingPlan): Character[] {
+    const out: Character[] = [];
+    for (const c of this.ctx.entities.list) {
+      if (!c.alive || c.downed || c.isPlayer || op.suspects.has(c) || FACTIONS_AUTH(c) || !(c.brain instanceof CitizenBrain)) continue;
+      if (this.inBuilding(plan, c)) out.push(c);
+    }
+    return out;
+  }
+
+  /** Засевший в доме: баррикада и заложник (по разу на операцию). */
+  private holdoutMoves(op: Operation, plan: BuildingPlan, now: number): void {
+    const hold = [...op.suspects.keys()].find((c) => c.brain instanceof HoldoutBrain && !c.brain.surrendered && c.alive && !c.downed) ?? null;
+    if (!hold) return;
+    if (!op.barricadeTried) {
+      op.barricadeTried = true;
+      if (this.raidRng.chance(RAID.barricade.chance)) {
+        // Завалил вход изнутри: вскрывать дольше (замками дверей ведают Locks — их не трогаем).
+        op.barricaded = true;
+        this.stats.barricades++;
+      }
+    }
+    if (!op.hostageTried) {
+      op.hostageTried = true;
+      const res = this.residents(op, plan);
+      if (res.length && this.raidRng.chance(RAID.hostage.chance)) {
+        const c = res.reduce((a, b) => (Math.hypot(b.x - hold.x, b.y - hold.y) < Math.hypot(a.x - hold.x, a.y - hold.y) ? b : a));
+        op.hostage = { c, by: hold };
+        this.stats.hostages++;
+        hold.say(this.raidRng.pick(RAID.lines.hostage), this.ctx.law.now, 3);
+        const u = op.posts.find((p) => p.unit)?.unit ?? null;
+        if (u) this.ctx.radio?.opLine(u, this.raidRng.pick(RAID.lines.hostageRadio).replace('{where}', op.where));
+      }
+    }
+    // Заложник: держат на месте, пока засевший в деле.
+    const h = op.hostage;
+    if (h) {
+      const by = h.by;
+      const gone = !by.alive || by.downed || by.law.phase !== 'none' || (by.brain instanceof HoldoutBrain && by.brain.surrendered);
+      if (gone || !h.c.alive) {
+        if (h.c.alive) {
+          if (h.c.brain instanceof CitizenBrain) h.c.brain.holdStill(null, 0);
+          h.c.say(this.raidRng.pick(RAID.lines.freed), this.ctx.law.now, 2.5);
+          this.stats.hostagesFreed++;
+        }
+        op.hostage = null;
+      } else if (h.c.brain instanceof CitizenBrain) h.c.brain.holdStill(by, 2);
+    }
+    void now;
   }
 
   /** Сигнал о вооружённом (донос, вызов, игрок-ВС увидел): как будто его видел ВС — в операцию. */
@@ -622,7 +832,13 @@ export class Response {
         continue;
       }
       const hb = c.brain instanceof HoldoutBrain ? c.brain : null;
-      if (!c.hostile && !hb && !c.downed) {
+      const raidIn = op.raid?.target === c && !!op.building && this.inBuilding(op.building, c);
+      if (raidIn) {
+        s.x = c.x;
+        s.y = c.y;
+        s.seen = now;
+      }
+      if (!c.hostile && !hb && !c.downed && !raidIn) {
         // Остыл и ушёл (не засел, не сдался): операция по нему кончена.
         op.suspects.delete(c);
         continue;
@@ -649,7 +865,7 @@ export class Response {
       sx += s.x;
       sy += s.y;
       lastSeen = Math.max(lastSeen, s.seen);
-      const b = s.c.brain instanceof HoldoutBrain ? s.c.brain.plan.id : -1;
+      const b = s.c.brain instanceof HoldoutBrain ? s.c.brain.plan.id : op.raid?.target === s.c && op.building && this.inBuilding(op.building, s.c) ? op.building.id : -1;
       if (b >= 0) inside = b;
     }
     op.x = sx / op.suspects.size;
@@ -665,8 +881,11 @@ export class Response {
       op.besieged = -1;
       op.posts = this.ringPosts(op.x, op.y);
     }
+    // Убийца ВС среди подозреваемых (Код 7): группа — сразу, ушёл — ищут дольше.
+    const c7 = this.ctx.codeSeven;
+    const killer = !!c7 && [...op.suspects.keys()].some((c) => c7.marked(c));
     // Ушёл: никто не видит, не в здании — после quiet с операция закрыта.
-    if (!plan && now - lastSeen > R.op.quiet) {
+    if (!plan && now - lastSeen > R.op.quiet * (killer ? CODE7.quietMul : 1)) {
       op.said.add('escaped');
       this.say(op, 'escapedLine', R.lines.escaped, null, true);
       this.stats.closedQuiet++;
@@ -678,26 +897,78 @@ export class Response {
       return;
     }
     this.staffPosts(op, now);
-    if (plan) this.negotiate(op, now);
+    this.cordonOp(op, plan);
+    // Рейд на разведке — тихо, без переговоров.
+    if (plan && !(op.raid && op.raid.phase === 'recon' && !holdouts)) this.negotiate(op, now);
     this.handleSurrendered(op);
+    if (plan) this.holdoutMoves(op, plan, now);
+    // Рейд: разведка кончилась — группа на выезд.
+    if (op.raid && op.raid.phase === 'recon' && now >= op.raid.until) op.raid.phase = 'go';
+    if (op.raid?.phase === 'go' && !op.team && op.tries < RESPONSE.swat.teams && op.stage === 'contain') this.callTeam(op, now);
     // Вызов группы реагирования.
-    if (!op.team && op.tries < RESPONSE.swat.teams && (op.stage === 'contain')) {
+    if (!op.raid && !op.team && op.tries < RESPONSE.swat.teams && (op.stage === 'contain')) {
       const S = R.swat;
-      const long = op.besieged >= 0 && now - op.besieged > S.after;
-      const hot = op.casualties > 0 || alive >= S.many;
+      const long = op.besieged >= 0 && now - op.besieged > S.after * (op.hostage ? RAID.hostage.delayMul : 1);
+      const hot = op.casualties > 0 || alive >= S.many || killer;
       if ((plan && holdouts > 0 && (long || hot)) || (!plan && hot)) this.callTeam(op, now);
     }
+    if (plan && holdouts > 0) this.callLegion(op, plan);
+  }
+
+  /**
+   * Легион на штурм (RESPONSE.legion): спецназ понёс потери (за все заходы) или у дома много раненых и убитых ВС — из
+   * резерва Управы легионеры: выход вышибают, комната за комнатой от входа. Один раз на операцию.
+   */
+  private callLegion(op: Operation, plan: BuildingPlan): void {
+    const L = RESPONSE.legion;
+    if (op.legionCalled) return;
+    const lost = (op.swatLost ?? 0) + (op.team && op.team.op === op ? op.team.losses : 0);
+    if (lost < L.losses && op.casualties < L.casualties) return;
+    const res = this.ctx.entities.list.filter((o) => o.alive && o.fit && o.faction === 'ota' && o.brain instanceof OtaBrain && o.brain.available && this.ctx.map.levelAt(o.x, o.y) === 'city');
+    if (!res.length) return;
+    // Вход — ближайший к Легиону выход.
+    const c0 = res.reduce((a, o) => ({ x: a.x + o.x / res.length, y: a.y + o.y / res.length }), { x: 0, y: 0 });
+    const e = plan.exits.reduce((a, q) => (Math.hypot(q.out.x - c0.x, q.out.y - c0.y) < Math.hypot(a.out.x - c0.x, a.out.y - c0.y) ? q : a));
+    const route: Vec2[] = [e.out, e.inside];
+    for (const r of this.roomOrder(plan, e.room)) {
+      const room = plan.rooms[r];
+      const a = this.ctx.nav.nearestWalkable(room.cx, room.cy, 2);
+      route.push(a >= 0 ? { x: this.ctx.nav.worldX(a), y: this.ctx.nav.worldY(a) } : room.spots[0]);
+    }
+    // Дверь — настежь (запертую — выбить), как у группы реагирования.
+    const Lk = this.ctx.locks;
+    if (Lk && e.door.lock >= 0) Lk.breakDoor(e.door);
+    if (e.door.locked) this.ctx.doors.setLocked(e.door, false);
+    this.ctx.doors.open(e.door);
+    const picked = res.sort((a, b) => Math.hypot(a.x - e.out.x, a.y - e.out.y) - Math.hypot(b.x - e.out.x, b.y - e.out.y)).slice(0, L.size);
+    for (const o of picked) (o.brain as OtaBrain).assignStorm(route);
+    op.legion = picked;
+    op.legionCalled = true;
+    this.stats.legion++;
+    this.stats.legionUnits += picked.length;
+    this.ctx.radio?.announce(this.siegeRng.pick(RESPONSE.lines.legion).replace('{where}', op.where), 3);
   }
 
   /** Прижатого вооружённого — в ближайшее здание (бойца банды — в его общагу, если рядом); уже в доме — там и засел. */
   private tryHoldout(c: Character): void {
     const H = RESPONSE.holdout;
+    // Только что прорвался из дома — туда не вернётся (и в другой дом рядом с ним — тоже).
+    const bo = this.bolted.get(c);
+    if (bo && this.ctx.combat.now < bo.until) return;
+    if (bo) this.bolted.delete(c);
     const here = this.buildingAt(c.x, c.y);
     const inPlan = here >= 0 && this.holdable(here) ? this.plan(here) : null;
+    // Банды на районе (GANGS.life): в доме уже засело довольно — этот не садится к ним, а бежит от ВС.
+    const life = c.gang >= 0 && !!this.ctx.gangs?.life;
+    if (life && inPlan && this.holding(inPlan) >= GANGS.life.holdout) {
+      this.scatter(c, inPlan);
+      return;
+    }
     if (inPlan && inPlan.rooms.length) {
       const e = inPlan.exits.reduce((a, q) => (Math.hypot(q.inside.x - c.x, q.inside.y - c.y) < Math.hypot(a.inside.x - c.x, a.inside.y - c.y) ? q : a));
-      c.brain = new HoldoutBrain(this, inPlan, e, c.brain, this.ctx.rng);
+      c.brain = new HoldoutBrain(this, inPlan, e, c.brain, this.ctx.rng, life ? this.holding(inPlan) : 0);
       this.stats.holdouts++;
+      this.forceIn(c, inPlan, e);
       this.gangHoldout(c, inPlan, e);
       return;
     }
@@ -708,10 +979,14 @@ export class Response {
     // Своя общага банды — если недалеко.
     let best: { plan: BuildingPlan; exit: Exit; d: number } | null = null;
     const home = c.gang >= 0 ? this.ctx.gangs?.gangs[c.gang]?.hq ?? null : null;
-    if (home && Math.hypot(home.x - c.x, home.y - c.y) < H.home) {
+    if (home && Math.hypot(home.x - c.x, home.y - c.y) < (life ? GANGS.life.home : H.home)) {
       const b = this.buildingAt(home.x, home.y);
       const p = b >= 0 ? this.plan(b) : null;
       if (p) {
+        if (life && this.holding(p) >= GANGS.life.holdout) {
+          this.scatter(c, p);
+          return;
+        }
         const e = p.exits.reduce((a, q) => (Math.hypot(q.out.x - c.x, q.out.y - c.y) < Math.hypot(a.out.x - c.x, a.out.y - c.y) ? q : a));
         best = { plan: p, exit: e, d: 0 };
       }
@@ -729,9 +1004,42 @@ export class Response {
       }
     }
     if (!best) return;
-    c.brain = new HoldoutBrain(this, best.plan, best.exit, c.brain, this.ctx.rng);
+    if (life && this.holding(best.plan) >= GANGS.life.holdout) {
+      this.scatter(c, best.plan);
+      return;
+    }
+    c.brain = new HoldoutBrain(this, best.plan, best.exit, c.brain, this.ctx.rng, life ? this.holding(best.plan) : 0);
     this.stats.holdouts++;
+    this.forceIn(c, best.plan, best.exit);
     this.gangHoldout(c, best.plan, best.exit);
+  }
+
+  /** Сколько засевших (не сдавшихся) в этом доме. */
+  private holding(plan: BuildingPlan): number {
+    let n = 0;
+    for (const o of this.ctx.entities.list) if (o.alive && o.brain instanceof HoldoutBrain && o.brain.plan === plan && !o.brain.surrendered) n++;
+    return n;
+  }
+
+  /** В доме уже засело довольно (GANGS.life.holdout) — прочь от ВС; в дома рядом не прячется RESPONSE.bolt.hold с. */
+  private scatter(c: Character, plan: BuildingPlan): void {
+    this.bolted.set(c, { b: plan.id, until: this.ctx.combat.now + RESPONSE.bolt.hold });
+    this.stats.scattered++;
+    this.runOff(c);
+  }
+
+  /**
+   * Загнанный в угол засевает в чужом доме: запертую дверь выбивает (Locks.breakDoor), за внутренние замки — проходит.
+   * Раньше путь в запертый дом не строился — засевший топтался у двери посреди улицы и «засаживал» прямо там.
+   */
+  private forceIn(c: Character, plan: BuildingPlan, exit: Exit): void {
+    const L = this.ctx.locks;
+    if (!L?.enabled) return;
+    if (exit.door.lock >= 0) L.breakDoor(exit.door);
+    for (const r of plan.rooms) {
+      const id = L.lockAt(r.cx, r.cy);
+      if (id >= 0) L.grant(c, id, RESPONSE.op.maxTime);
+    }
   }
 
   /**
@@ -742,12 +1050,14 @@ export class Response {
     if (c.gang < 0) return;
     const T = RESPONSE.gang.together;
     const op0 = this.opOf(c);
+    const life = !!this.ctx.gangs?.life;
     let n = 0;
     for (const o of this.ctx.entities.near(c.x, c.y, T.near, near)) {
-      if (n >= T.max) break;
+      if (n >= T.max || (life && this.holding(plan) >= GANGS.life.holdout)) break;
       if (o === c || o.gang !== c.gang || !o.alive || !o.fit || o.isPlayer || !o.hostile || o.law.phase !== 'none') continue;
       if (o.brain instanceof HoldoutBrain || !this.canHold(o) || this.ctx.combat.maxRange(o) <= 0) continue;
       o.brain = new HoldoutBrain(this, plan, exit, o.brain, this.ctx.rng, ++n);
+      this.forceIn(o, plan, exit);
       this.stats.holdouts++;
       this.stats.together++;
       this.spotted(o);
@@ -765,13 +1075,15 @@ export class Response {
   /** Посты у выходов здания: угол снаружи, откуда дверь видна, а из проёма — нет. */
   private doorPosts(plan: BuildingPlan): Post[] {
     const C = RESPONSE.contain;
+    // Тыл: оцепление держит двери издали.
+    const W = this.ctx.rearLine.enabled ? REARLINE.door : C;
     const { nav, map } = this.ctx;
     const posts: Post[] = [];
     for (const e of plan.exits) {
       let best: { spot: Vec2; score: number } | null = null;
       for (let k = 0; k < 40; k++) {
         const ang = Math.atan2(e.ny, e.nx) + (k % 2 ? 1 : -1) * (C.minAngle + ((C.maxAngle - C.minAngle) * ((k >> 1) % 5)) / 4) * DEG;
-        const r = C.near + ((C.far - C.near) * Math.floor(k / 10)) / 3;
+        const r = W.near + ((W.far - W.near) * Math.floor(k / 10)) / 3;
         const a = nav.nearestWalkable(e.door.x + Math.cos(ang) * r, e.door.y + Math.sin(ang) * r, 1);
         if (a < 0) continue;
         const x = nav.worldX(a);
@@ -781,7 +1093,10 @@ export class Response {
         if (posts.some((p) => Math.hypot(p.spot.x - x, p.spot.y - y) < C.spacing)) continue;
         // Лучше — у стены (угол), дальше от оси двери, ближе к ней.
         const off = Math.abs(Math.atan2(y - e.door.y, x - e.door.x) - Math.atan2(e.ny, e.nx));
-        const score = this.walls(x, y) * 2 + Math.min(off, Math.PI * 2 - off) * 3 - Math.hypot(x - e.door.x, y - e.door.y) / 60;
+        // Не под окнами: из комнаты, которую видно с поста, засевший видит пост.
+        let rooms = 0;
+        for (const r of plan.rooms) if (lineOfSight(map, x, y, r.cx, r.cy)) rooms++;
+        const score = this.walls(x, y) * 2 + Math.min(off, Math.PI * 2 - off) * 3 - Math.hypot(x - e.door.x, y - e.door.y) / 60 - rooms * C.window;
         if (!best || score > best.score) best = { spot: { x, y }, score };
       }
       if (best) posts.push({ spot: best.spot, face: Math.atan2(e.out.y - best.spot.y, e.out.x - best.spot.x), unit: null, exit: e });
@@ -803,13 +1118,15 @@ export class Response {
   /** Кольцо на улице: у стен в ring px вокруг места, по секторам, с видом на место. */
   private ringPosts(x: number, y: number): Post[] {
     const C = RESPONSE.contain;
+    // Осторожный бой: оцепление — подальше (FIRETEAMS.ring): держат выходы и тыл, а не стоят под огнём.
+    const W = this.ctx.combat.careful ? FIRETEAMS.ring : C.ring;
     const { nav, map } = this.ctx;
     const posts: Post[] = [];
-    for (let s = 0; s < C.ring.sectors; s++) {
+    for (let s = 0; s < W.sectors; s++) {
       let best: { spot: Vec2; score: number } | null = null;
       for (let k = 0; k < 12; k++) {
-        const ang = ((s + (k % 4) / 4) / C.ring.sectors) * Math.PI * 2;
-        const r = C.ring.min + ((C.ring.max - C.ring.min) * Math.floor(k / 4)) / 2;
+        const ang = ((s + (k % 4) / 4) / W.sectors) * Math.PI * 2;
+        const r = W.min + ((W.max - W.min) * Math.floor(k / 4)) / 2;
         const a = nav.nearestWalkable(x + Math.cos(ang) * r, y + Math.sin(ang) * r, 1);
         if (a < 0) continue;
         const px = nav.worldX(a);
@@ -891,7 +1208,7 @@ export class Response {
   private recruitable(c: Character): boolean {
     const b = c.brain;
     if (c.faction !== 'cp' || !c.alive || c.isPlayer || !c.fit || c.cadet || !(b instanceof CpBrain)) return false;
-    if (b.opPost >= 0 || b.guardPost || b.medicStation || b.rally || b.raidPost || b.formation || b.ward || b.scene || b.target || b.front >= 0) return false;
+    if (b.opPost >= 0 || b.guardPost || b.medicStation || b.rally || b.raidPost || b.formation || b.ward || b.scene || b.crew || b.target || b.front >= 0) return false;
     if (b.duty && b.duty !== 'squad') return false;
     if (c.health < c.maxHealth * 0.5 || this.ctx.map.levelAt(c.x, c.y) !== 'city') return false;
     return FREE.has(b.fsm.current);
@@ -946,8 +1263,20 @@ export class Response {
       let best: Post | null = null;
       for (const p of op.posts) if (p.unit && (!best || Math.hypot(p.unit.x - s.c.x, p.unit.y - s.c.y) < Math.hypot(best.unit!.x - s.c.x, best.unit!.y - s.c.y))) best = p;
       const u = best?.unit;
-      // Пост мог выбыть: ранен — мозг больницы (PatientBrain, EvacBrain…), не CpBrain.
-      if (!u || !(u.brain instanceof CpBrain)) continue;
+      // Пост мог выбыть: ранен — мозг больницы (PatientBrain, EvacBrain…), не CpBrain. Оцепления нет вовсе — ближайший
+      // свободный ВС едет забрать сдавшегося (раньше тот стоял с поднятыми руками, пока не кончится операция).
+      if (!u || !(u.brain instanceof CpBrain)) {
+        const a = op.arrester;
+        const f = a && a.alive && a.fit && a.brain instanceof CpBrain ? a : this.freeArrester(s.c);
+        op.arrester = f;
+        if (!f) continue;
+        if (Math.hypot(f.x - s.c.x, f.y - s.c.y) <= RESPONSE.talk.arrestReach + f.radius) {
+          op.arrester = null;
+          (f.brain as CpBrain).call = null;
+          this.takeIn(f, s.c);
+        } else (f.brain as CpBrain).call = { id: ARREST_CALL, x: s.c.x, y: s.c.y, until: this.ctx.law.now + 30, urgent: true, prio: RESPONSE.surrender.prio };
+        continue;
+      }
       const ub = u.brain;
       if (Math.hypot(u.x - s.c.x, u.y - s.c.y) <= RESPONSE.talk.arrestReach + u.radius) {
         ub.releaseOpPost();
@@ -957,14 +1286,33 @@ export class Response {
     }
   }
 
+  /** Свободный ВС ближе RESPONSE.surrender.seek — забрать сдавшегося, когда оцепления нет. */
+  private freeArrester(s: Character): Character | null {
+    let best: Character | null = null;
+    let bd: number = RESPONSE.surrender.seek;
+    for (const c of this.ctx.entities.list) {
+      const b = c.brain;
+      if (!c.alive || !c.fit || c.isPlayer || !(b instanceof CpBrain) || !b.canRespond(RESPONSE.surrender.prio)) continue;
+      const d = Math.hypot(c.x - s.x, c.y - s.y);
+      if (d < bd) {
+        bd = d;
+        best = c;
+      }
+    }
+    return best;
+  }
+
   /** Задержать (лежащего — сперва поднять): прежний мозг, наручники, конвой в тюрьму или КПЗ. */
   takeIn(u: Character, s: Character): void {
     const combat = this.ctx.combat;
     const hb = s.brain instanceof HoldoutBrain ? s.brain : null;
     if (hb) hb.finish(s);
+    // Сдался в бою (Morale, ИИ отряда) — прежний мозг: его и сохранит арест.
+    if (s.brain instanceof SurrenderBrain) s.brain.finish(s);
     if (s.downed) combat.raise(s, s.maxHealth * 0.25);
     combat.equip(s, null);
-    const reason: Violation = s.faction === 'rebel' ? 'rebel' : s.law.wanted || s.hostile ? 'assault' : 'resisting';
+    const cw = this.ctx.casework?.enabled ? this.ctx.casework.charge(s) : null;
+    const reason: Violation = s.faction === 'rebel' ? 'rebel' : cw ?? (s.law.wanted || s.hostile ? 'assault' : 'resisting');
     s.hostile = false;
     this.ctx.law.arrest(u, s, reason);
     u.say(this.rng.pick(RESPONSE.lines.take), this.ctx.law.now, 2.5);
@@ -979,6 +1327,21 @@ export class Response {
   private close(op: Operation, why: string): void {
     if (op.closed) return;
     op.closed = true;
+    if (op.building) this.cleared.set(op.building.id, this.ctx.combat.now);
+    this.dropCordon(op);
+    // Легион — назад, в Управу.
+    const legion = (op.legion ?? []).filter((o) => o.alive && o.brain instanceof OtaBrain && o.brain.mode === 'storm');
+    for (const o of legion) (o.brain as OtaBrain).goHome(true);
+    if (legion.length) this.ctx.radio?.announce(this.siegeRng.pick(RESPONSE.lines.legionDone).replace('{where}', op.where), 2);
+    op.legion = [];
+    // Заложник — свободен (засевший погиб, задержан, операция кончена).
+    const h = op.hostage;
+    if (h && h.c.alive) {
+      if (h.c.brain instanceof CitizenBrain) h.c.brain.holdStill(null, 0);
+      h.c.say(this.raidRng.pick(RAID.lines.freed), this.ctx.law.now, 2.5);
+      this.stats.hostagesFreed++;
+    }
+    op.hostage = null;
     for (const p of op.posts) {
       const b = p.unit?.brain;
       if (b instanceof CpBrain && b.opPost === op.id) b.releaseOpPost();
@@ -1037,24 +1400,29 @@ export class Response {
     return c.alive && c.fit && b instanceof CpBrain && b.fsm.current === 'swat';
   }
 
-  private callTeam(op: Operation, now: number): void {
+  /** Свободная группа, ближайшая к точке; combs — можно снять и с прочёсывания, если враг нашёлся в том же районе. */
+  private freeTeam(p: Vec2, now: number, combs: boolean): Team | null {
     let best: Team | null = null;
     let bestD = Infinity;
     for (const t of this.teams) {
-      if (t.phase !== 'rest' || now < t.restUntil) continue;
+      // Свободна — дежурит в Управе (отдохнула) или уже идёт назад после штурма: тогда сразу на новый вызов, не
+      // возвращаясь в Управу (двух групп на город мало — раньше вторая операция ждала, пока первая дойдёт и отдохнёт).
+      if (!(t.phase === 'rest' && now >= t.restUntil) && t.phase !== 'return' && !(combs && t.comb && this.ctx.hq.holds(p.x, p.y))) continue;
       const fit = t.members.filter((c) => c.fit && (c.brain as CpBrain).fsm.current !== 'retreat');
       if (fit.length < RESPONSE.swat.quorum - 1) continue;
-      const d = Math.hypot(fit[0].x - op.x, fit[0].y - op.y);
+      const d = Math.hypot(fit[0].x - p.x, fit[0].y - p.y);
       if (d < bestD) {
         bestD = d;
         best = t;
       }
     }
-    if (!best) return;
-    const t = best;
-    t.op = op;
-    op.team = t;
-    op.stage = 'assault';
+    return best;
+  }
+
+  /** Группа — в строй: всё прежнее забыто, сбор у ведущего. */
+  private ready(t: Team): void {
+    t.comb = null;
+    t.task = null;
     t.phase = 'muster';
     t.t = 0;
     t.losses = 0;
@@ -1076,6 +1444,16 @@ export class Response {
       b.joinSwat();
       t.roster.push(c);
     }
+    t.back = null;
+  }
+
+  private callTeam(op: Operation, now: number): void {
+    const t = this.freeTeam(op, now, true);
+    if (!t) return;
+    t.op = op;
+    op.team = t;
+    op.stage = 'assault';
+    this.ready(t);
     // Следователь — ближайший свободный SU.01.
     t.investigator = null;
     let inv: Character | null = null;
@@ -1097,6 +1475,176 @@ export class Response {
     this.say(op, 'swatCall', RESPONSE.lines.swatCall, null, true, t.members.slice(0, 1));
     const lead = t.members[0];
     if (lead) this.ctx.radio?.opLine(lead, this.rng.pick(RESPONSE.lines.swatAck).replace('{n}', String(t.id + 1)));
+  }
+
+  // ───────────────────────────── прочёсывание района (штаб) ─────────────────────────────
+
+  /**
+   * Штаб (systems/Headquarters): убиты сотрудники — свободная группа идёт в район и работает по заданиям next (точка, дом), даже если
+   * убийцу никто не видит. Нашёлся враг — группу забирает операция (callTeam). null — свободных нет.
+   */
+  comb(key: object, at: Vec2, next: (t: Team) => CombTask | null): Team | null {
+    if (!this.enabled || this.ctx.war.code === 'red') return null;
+    const t = this.freeTeam(at, this.ctx.combat.now, false) ?? this.divert();
+    if (!t) return null;
+    t.op = null;
+    this.ready(t);
+    const ib = t.investigator?.brain;
+    if (ib instanceof CpBrain && ib.fsm.current === 'swat') ib.leaveSwat();
+    t.investigator = null;
+    t.comb = { key, next, look: 0 };
+    this.stats.combs++;
+    return t;
+  }
+
+  /** Группа едет на другой вызов и до места ещё далеко, а там никто из наших не ранен: снять её оттуда (дом держит оцепление). */
+  private divert(): Team | null {
+    for (const t of this.teams) {
+      const op = t.op;
+      const lead = t.members.find((c) => this.inTeam(c));
+      if (!op || !lead || t.comb || (t.phase !== 'muster' && t.phase !== 'move') || op.hostage || op.raid || op.casualties > 0 || this.ctx.hq.holds(op.x, op.y)) continue;
+      if (Math.hypot(lead.x - op.x, lead.y - op.y) < RESPONSE.comb.divert) continue;
+      op.team = null;
+      op.stage = 'contain';
+      this.stats.diverted++;
+      return t;
+    }
+    return null;
+  }
+
+  /** Штаб перенёс район (key — его дело): группа на марше бросает прежнее место и берёт новое задание; дом, в который вошла, дочистит. */
+  recomb(key: object): void {
+    for (const t of this.teams) {
+      if (t.comb?.key !== key || (t.phase !== 'comb' && t.phase !== 'look')) continue;
+      this.ctx.fireteams.halt(t);
+      t.task = null;
+      t.plan = null;
+      t.entry = null;
+      t.phase = 'comb';
+      t.t = 0;
+    }
+  }
+
+  /** Отбой прочёсывания: группа — в Управу. */
+  stopComb(t: Team): void {
+    if (!t.comb) return;
+    t.comb = null;
+    t.task = null;
+    t.plan = null;
+    t.entry = null;
+    this.goHome(t);
+  }
+
+  /** Дома, которые проверяет спецназ, не дальше r px от точки: номер здания и середина (без Управы, складов и осаждённых). */
+  homesNear(x: number, y: number, r: number): { id: number; x: number; y: number }[] {
+    const ts = this.ctx.map.tileSize;
+    const out: { id: number; x: number; y: number }[] = [];
+    this.buildings.list.forEach((B, id) => {
+      if (!B) return;
+      const cx = ((B.x0 + B.x1 + 1) / 2) * ts;
+      const cy = ((B.y0 + B.y1 + 1) / 2) * ts;
+      if (Math.hypot(cx - x, cy - y) > r || !this.holdable(id) || this.ops.some((o) => !o.closed && o.building?.id === id)) return;
+      out.push({ id, x: cx, y: cy });
+    });
+    return out;
+  }
+
+  /** Ход прочёсывания: колонной к месту задания, осмотрелись — следующее; дом — комната за комнатой (clearStep). */
+  private runComb(t: Team, active: Character[], lead: Character | null, now: number): void {
+    const S = RESPONSE.swat;
+    const C = RESPONSE.comb;
+    const teams = this.ctx.fireteams;
+    if (!lead) {
+      t.comb = null;
+      t.task = null;
+      this.endTeam(t, now);
+      return;
+    }
+    if (t.losses >= S.retreatAfter) {
+      this.stats.retreats++;
+      this.ctx.radio?.opLine(lead, this.siegeRng.pick(RESPONSE.lines.retreat).replace('{n}', String(t.id + 1)));
+      this.stopComb(t);
+      return;
+    }
+    if (active.some((c) => this.contact(c))) t.contactAt = now;
+    const hot = now - t.contactAt < S.contactHold;
+    // Кто вокруг: разыскиваемого берёт один боец, остальные идут дальше.
+    if (!hot && now >= t.comb!.look) {
+      t.comb!.look = now + C.check;
+      for (const c of active) if ((c.brain as CpBrain).sweepPeople(C.reach)) this.stats.combed++;
+    }
+    switch (t.phase) {
+      case 'muster': {
+        teams.halt(t);
+        const close = active.filter((c) => Math.hypot(c.x - lead.x, c.y - lead.y) < 90).length;
+        if (close < Math.min(S.quorum, active.length) && t.t <= S.muster) break;
+        t.phase = 'comb';
+        t.t = 0;
+        break;
+      }
+      case 'comb': {
+        if (!t.task) {
+          const q = t.comb!.next(t);
+          if (!q) {
+            this.stopComb(t);
+            break;
+          }
+          t.task = q;
+          t.t = 0;
+          t.plan = q.building >= 0 ? this.plan(q.building) : null;
+          t.entry = t.plan ? t.plan.exits.reduce((a, e) => (Math.hypot(e.out.x - lead.x, e.out.y - lead.y) < Math.hypot(a.out.x - lead.x, a.out.y - lead.y) ? e : a)) : null;
+          t.stage = t.entry ? { x: t.entry.out.x, y: t.entry.out.y } : { x: q.x, y: q.y };
+        }
+        // Врага видно — бой на месте, из укрытий (orderFor: engage); стихло — дальше.
+        if (hot) {
+          teams.halt(t);
+          break;
+        }
+        const st = t.stage!;
+        const m = teams.enabled ? teams.march(t, active, st, { short: C.short }) : null;
+        if (Math.hypot(lead.x - st.x, lead.y - st.y) > C.arrive && t.t <= S.moveMax && !(m && t.t > 1 && (m.phase === 'done' || m.phase === 'failed'))) break;
+        teams.halt(t);
+        t.t = 0;
+        if (!t.plan || !t.entry || Math.hypot(lead.x - st.x, lead.y - st.y) > C.arrive * 3) {
+          t.phase = 'look';
+          break;
+        }
+        this.enterHouse(t, t.plan, t.entry, lead, now);
+        break;
+      }
+      case 'look':
+        if (hot || t.t < C.look) break;
+        if (this.siegeRng.chance(0.4)) lead.say(this.siegeRng.pick(C.lines.street), this.ctx.law.now, 1.5);
+        t.task = null;
+        t.phase = 'comb';
+        t.t = 0;
+        break;
+      case 'clear':
+        this.clearStep(t, active, lead, now);
+        break;
+      default:
+        t.phase = 'comb';
+        t.task = null;
+        t.t = 0;
+    }
+  }
+
+  /** Проверка дома по заданию штаба: дверь открыть, жильцам — на пол, комнаты по порядку. */
+  private enterHouse(t: Team, plan: BuildingPlan, e: Exit, lead: Character, now: number): void {
+    const C = RESPONSE.comb;
+    if (e.door.locked) this.ctx.doors.setLocked(e.door, false);
+    this.ctx.doors.open(e.door);
+    t.order = this.roomOrder(plan, e.room).slice(0, C.rooms);
+    t.cleared = new Set();
+    t.idx = 0;
+    t.sub = 'enter';
+    t.quietSince = now;
+    t.phase = 'clear';
+    this.stats.houses++;
+    lead.say(this.siegeRng.pick(C.lines.house), this.ctx.law.now, 2.2);
+    for (const c of this.ctx.entities.list) {
+      if (c.alive && !c.isPlayer && !c.hostile && c.law.phase === 'none' && c.brain instanceof CitizenBrain && this.roomOf(plan, c.x, c.y) >= 0) c.brain.holdStill(lead, C.still);
+    }
   }
 
   /** Боец видит живого врага (цель его стрелка — на ногах). */
@@ -1177,6 +1725,10 @@ export class Response {
       else if (t.t > 90) this.endTeam(t, now);
       return;
     }
+    if (t.comb && !op) {
+      this.runComb(t, active, lead, now);
+      return;
+    }
     if (!op || op.closed) {
       if (t.phase !== 'done') {
         this.goHome(t);
@@ -1206,12 +1758,23 @@ export class Response {
       } else this.startSweep(t, lead);
     }
     if ((t.phase === 'move' || t.phase === 'stage') && active.some((c) => this.contact(c))) t.contactAt = now;
+    const teams = this.ctx.fireteams;
+    if (teams.enabled) {
+      if (t.phase === 'move' && t.stage) teams.march(t, active, t.stage, { short: 26 });
+      else if (t.phase === 'sweep' && op) teams.march(t, active, op, { short: 90 });
+      else teams.halt(t);
+    }
     switch (t.phase) {
       case 'muster': {
         const close = active.filter((c) => Math.hypot(c.x - lead.x, c.y - lead.y) < 90).length;
         if (close >= Math.min(S.quorum, active.length) || t.t > S.muster) {
           t.phase = 'move';
           t.t = 0;
+          // Другой дом (засевший перебежал) — всё заново: комнаты прежнего не в счёт, дверь снова выбивать.
+          if (op!.building !== t.plan) {
+            t.cleared = new Set();
+            t.flashed = false;
+          }
           t.plan = op!.building;
           if (t.plan) {
             const plan = t.plan;
@@ -1241,7 +1804,7 @@ export class Response {
         }
         const st = t.stage!;
         if (now - t.contactAt < S.contactHold) break;
-        if (Math.hypot(lead.x - st.x, lead.y - st.y) < 26 || t.t > S.moveMax) {
+        if (Math.hypot(lead.x - st.x, lead.y - st.y) < 26 || t.t > S.moveMax || (teams.enabled && t.t > 1 && teams.get(t)?.phase === 'done')) {
           if (t.plan) {
             t.phase = 'stage';
             t.t = 0;
@@ -1275,7 +1838,9 @@ export class Response {
       }
       case 'breach': {
         const e = t.entry!;
-        if (t.t >= S.breach && !t.flashed) {
+        const extra = op?.barricaded ? RAID.barricade.time : 0;
+        if (extra && t.t >= S.breach && t.t - dt < S.breach) lead.say(this.raidRng.pick(RAID.lines.barricade), this.ctx.law.now, 1.5);
+        if (t.t >= S.breach + extra && !t.flashed) {
           // Запертую — выбить; открыть.
           const L = this.ctx.locks;
           if (L && e.door.lock >= 0) L.breakDoor(e.door);
@@ -1294,13 +1859,14 @@ export class Response {
           }
           t.flashed = true;
         }
-        if (t.flashed && t.t >= S.breach + S.flashWait) {
+        if (t.flashed && t.t >= S.breach + extra + S.flashWait) {
           this.stats.entries++;
           t.phase = 'clear';
           t.t = 0;
           t.idx = 0;
           t.sub = 'enter';
           t.quietSince = now;
+          if (op && t.plan) this.storm(op, t.plan, lead);
         }
         break;
       }
@@ -1321,6 +1887,7 @@ export class Response {
         const st = t.stage ?? lead;
         if (Math.hypot(lead.x - st.x, lead.y - st.y) < 30 || t.t > 30) {
           if (op) {
+            op.swatLost = (op.swatLost ?? 0) + t.losses;
             op.team = null;
             op.stage = 'contain';
             op.tries++;
@@ -1333,6 +1900,44 @@ export class Response {
       case 'done':
         this.doneStep(t, now);
         break;
+    }
+  }
+
+  /**
+   * Вошли в дом: жильцам — «Лицом в пол!» (замирают с руками); цель рейда — сопротивляется (засела) или сдаётся;
+   * заложник у засевшего — может погибнуть.
+   */
+  private storm(op: Operation, plan: BuildingPlan, lead: Character): void {
+    const now = this.ctx.law.now;
+    const res = this.residents(op, plan);
+    if (res.length) {
+      lead.say(this.raidRng.pick(RAID.lines.floor), now, 2);
+      for (const c of res) {
+        if (op.hostage?.c === c) continue;
+        if (c.brain instanceof CitizenBrain) c.brain.holdStill(lead, RAID.floor);
+        this.stats.floored++;
+      }
+    }
+    const t = op.raid?.target;
+    if (t && t.alive && !t.downed && t.law.phase === 'none' && !(t.brain instanceof HoldoutBrain)) {
+      const brave = this.ctx.relations?.persona(t).brave ?? 0.5;
+      if (this.ctx.combat.maxRange(t) > 0 && this.raidRng.chance(RAID.resist * (0.5 + brave))) {
+        this.stats.resisted++;
+        t.hostile = true;
+        this.ctx.law.declare(t, 'attackCp');
+        t.say(this.raidRng.pick(RAID.lines.resist), now, 2);
+        this.tryHoldout(t);
+      } else {
+        this.stats.complied++;
+        t.say(this.raidRng.pick(RAID.lines.comply), now, 2);
+        if (t.brain instanceof CitizenBrain) t.brain.holdStill(lead, RAID.floor * 2);
+      }
+    }
+    const h = op.hostage;
+    if (h && h.c.alive && h.by.alive && !h.by.downed && this.raidRng.chance(RAID.hostage.kill)) {
+      this.stats.hostagesKilled++;
+      this.ctx.combat.kill(h.c, h.by, 'заложник');
+      op.hostage = null;
     }
   }
 
@@ -1352,9 +1957,9 @@ export class Response {
   /** Зачистка: к входу в комнату, веером по углам; тихо — «Чисто!», дальше. */
   private clearStep(t: Team, active: Character[], lead: Character, now: number): void {
     const S = RESPONSE.swat;
-    const op = t.op!;
+    const op = t.op;
     const plan = t.plan!;
-    if (this.resolved(op) && t.sub === 'spread' && now - t.quietSince > S.quiet) {
+    if (op && this.resolved(op) && t.sub === 'spread' && now - t.quietSince > S.quiet) {
       this.finishAssault(t, now);
       return;
     }
@@ -1404,6 +2009,16 @@ export class Response {
   }
 
   private finishAssault(t: Team, now: number): void {
+    // Прочёсывание: дом чист — следующее задание штаба.
+    if (t.comb && !t.op) {
+      const l = t.members.find((c) => this.inTeam(c));
+      l?.say(this.siegeRng.pick(RESPONSE.comb.lines.empty), this.ctx.law.now, 1.5);
+      t.task = null;
+      t.plan = null;
+      t.phase = 'comb';
+      t.t = 0;
+      return;
+    }
     t.phase = 'done';
     t.t = 0;
     const lead = t.members.find((c) => this.inTeam(c));
@@ -1438,6 +2053,7 @@ export class Response {
 
   /** Группа — в Управу (колонной), следователь — к своей службе. */
   private goHome(t: Team): void {
+    this.ctx.fireteams.halt(t);
     t.phase = 'return';
     t.t = 0;
     if (t.investigator) {
@@ -1454,12 +2070,13 @@ export class Response {
   }
 
   private endTeam(t: Team, now: number): void {
+    this.ctx.fireteams.halt(t);
     t.phase = 'rest';
     t.restUntil = now + RESPONSE.swat.cooldown;
     t.op = null;
     for (const c of t.members) {
       const b = c.brain;
-      if (b instanceof CpBrain && b.fsm.current === 'swat') b.leaveSwat();
+      if (b instanceof CpBrain && b.fsm.current === 'swat' && !this.ctx.vanguard.squadOf(c)) b.leaveSwat();
     }
     if (t.investigator) {
       const b = t.investigator.brain;
@@ -1476,6 +2093,7 @@ export class Response {
 
   /** Приказ бойцу группы (или следователю при ней) на этот тик. null — группа не в деле (вернуть к службе). */
   orderFor(c: Character): SwatOrder | null {
+    if (this.ctx.vanguard.squadOf(c)) return SQUAD;
     const t = this.teamOf(c);
     if (!t) return null;
     const S = RESPONSE.swat;
@@ -1488,16 +2106,36 @@ export class Response {
     const op = t.op;
     const faceTo = (p: Vec2) => Math.atan2(p.y - c.y, p.x - c.x);
     if (!lead) return null;
+    // Следователь — тыл: пока группа воюет, ждёт в стороне и вне вида, а не в её колонне.
+    if (inv && op && this.ctx.rearLine.enabled && t.phase !== 'done' && t.phase !== 'return') {
+      if (!t.stage) return { mode: 'hold', face: faceTo(op), crouch: false };
+      if (!t.back || Math.hypot(t.back.sx - t.stage.x, t.back.sy - t.stage.y) > 40) t.back = { ...this.ctx.rearLine.behind(op.x, op.y, t.stage), sx: t.stage.x, sy: t.stage.y };
+      return { mode: 'go', x: t.back.x, y: t.back.y, speed: run, face: faceTo(op), crouch: false };
+    }
     // Подход к зданию под огнём (кто-то в группе видит врага): каждый — в укрытие рядом и отвечает; стихло на
     // contactHold с — дальше колонной.
-    if ((t.phase === 'move' || t.phase === 'stage') && !inv && this.ctx.combat.now - t.contactAt < S.contactHold) {
-      return { mode: 'engage', x: c.x, y: c.y, speed: walkIn, face: op ? faceTo(op) : c.facing };
+    if ((t.phase === 'move' || t.phase === 'stage' || t.phase === 'comb' || t.phase === 'look') && !inv && this.ctx.combat.now - t.contactAt < S.contactHold) {
+      return { mode: 'engage', x: c.x, y: c.y, speed: walkIn, face: op ? faceTo(op) : c.facing, led: true };
+    }
+    // Звенья: к месту — колонной вдоль стен, от угла к углу; на улице — так же до последнего места врага, контакт — половинами.
+    if (this.ctx.fireteams.enabled && !inv && (t.phase === 'move' || t.phase === 'sweep' || t.phase === 'comb')) {
+      if (t.phase === 'sweep' && this.contact(c)) {
+        const S2 = FIRETEAMS.squad;
+        const now = this.ctx.combat.now;
+        const push = this.ctx.odds.ratioAt(0, lead.x, lead.y) > S2.press && (k & 1) === (Math.floor(now / S2.swap[0]) & 1);
+        return { mode: 'engage', x: c.x, y: c.y, speed: walkIn, face: op ? faceTo(op) : c.facing, led: !push };
+      }
+      if (this.ctx.fireteams.of(c)) return FILE;
     }
     switch (t.phase) {
       case 'muster':
         if (c === lead) return { mode: 'hold', face: op ? faceTo(op) : lead.facing, crouch: false };
         return { mode: 'column', leader: lead, k, speed: run };
+      case 'look':
+        // Осматриваются: каждый — в свою сторону, через одного с колена.
+        return { mode: 'hold', face: lead.facing + (k * Math.PI * 2) / Math.max(1, active.length), crouch: k % 2 === 1 };
       case 'move':
+      case 'comb':
       case 'withdraw':
       case 'return': {
         const st = t.stage ?? lead;
@@ -1525,6 +2163,8 @@ export class Response {
         const plan = t.plan!;
         if (inv) return { mode: 'go', x: t.entry!.out.x, y: t.entry!.out.y, speed: run, face: faceTo(t.entry!.door), crouch: true };
         const r = plan.rooms[t.order[Math.min(t.idx, t.order.length - 1)]];
+        // Зачищать нечего (в здании нет комнат с местами): держит вход, clearStep на следующем тике закончит операцию.
+        if (!r) return { mode: 'hold', face: faceTo(t.entry!.door), crouch: false };
         if (t.sub === 'enter') {
           const into = this.entryInto(t, plan, r);
           if (c === lead) return { mode: 'go', x: into.x, y: into.y, speed: walkIn, face: Math.atan2(r.cy - into.y, r.cx - into.x), crouch: false };
@@ -1572,6 +2212,367 @@ export class Response {
     return null;
   }
 
+  /**
+   * Перевес ВС (RESPONSE.bolt): силовиков на ногах ближе r — не меньше ratio × засевших в этом доме (и min). Тогда
+   * выход, где ВС меньше всего, и куда бежать (прочь от ВС). null — перевеса нет.
+   */
+  boltPlan(plan: BuildingPlan, self: Character): { exit: Exit; to: Vec2 } | null {
+    const B = RESPONSE.bolt;
+    let own = 0;
+    for (const c of this.ctx.entities.list) if (c.alive && c.fit && c.brain instanceof HoldoutBrain && !c.brain.surrendered && c.brain.plan.id === plan.id) own++;
+    let cops = 0;
+    let cx = 0;
+    let cy = 0;
+    for (const u of this.ctx.entities.near(self.x, self.y, B.r, near)) {
+      if ((u.faction !== 'cp' && u.faction !== 'ota') || !u.alive || !u.fit) continue;
+      cops++;
+      cx += u.x;
+      cy += u.y;
+    }
+    if (cops < B.min || cops < B.ratio * Math.max(1, own)) return null;
+    cx /= cops;
+    cy /= cops;
+    let best: Exit | null = null;
+    let bs = Infinity;
+    for (const e of plan.exits) {
+      let n = 0;
+      for (const u of this.ctx.entities.near(e.out.x, e.out.y, 220, near)) if ((u.faction === 'cp' || u.faction === 'ota') && u.alive && u.fit) n++;
+      // Где меньше ВС; при равенстве — дальше от них.
+      const s = n * 1000 - Math.hypot(e.out.x - cx, e.out.y - cy);
+      if (s < bs) {
+        bs = s;
+        best = e;
+      }
+    }
+    if (!best) return null;
+    // Прочь от ВС: от их центра через выход, с наклоном наружу от двери.
+    let dx = best.out.x - cx + best.nx * 120;
+    let dy = best.out.y - cy + best.ny * 120;
+    const d = Math.hypot(dx, dy) || 1;
+    dx /= d;
+    dy /= d;
+    // Точка — на улице (не в чужом доме, куда может не быть пути): дальше, ближе, с поворотом.
+    let to: Vec2 = { x: best.out.x + best.nx * 200, y: best.out.y + best.ny * 200 };
+    search: for (const k of [1, 0.7, 0.45]) {
+      for (const turn of [0, 0.5, -0.5, 1, -1]) {
+        const ux = dx * Math.cos(turn) - dy * Math.sin(turn);
+        const uy = dx * Math.sin(turn) + dy * Math.cos(turn);
+        const a = this.ctx.nav.nearestWalkable(best.out.x + ux * B.run * k, best.out.y + uy * B.run * k, 4);
+        if (a < 0) continue;
+        const x = this.ctx.nav.worldX(a);
+        const y = this.ctx.nav.worldY(a);
+        if (this.buildingAt(x, y) >= 0 || !this.ctx.war.outdoors({ x, y } as Character)) continue;
+        to = { x, y };
+        break search;
+      }
+    }
+    return { exit: best, to };
+  }
+
+  /** Прорвался из дома: бегом дальше, прочь от ВС (RESPONSE.bolt.away px) — дальше погоня, как обычно. */
+  runOff(c: Character): void {
+    const b = c.brain;
+    if (!(b instanceof CitizenBrain)) return;
+    let cx = 0;
+    let cy = 0;
+    let n = 0;
+    for (const u of this.ctx.entities.near(c.x, c.y, RESPONSE.bolt.r * 1.5, near)) {
+      if ((u.faction !== 'cp' && u.faction !== 'ota') || !u.alive) continue;
+      cx += u.x;
+      cy += u.y;
+      n++;
+    }
+    let dx = n ? c.x - cx / n : Math.cos(c.facing);
+    let dy = n ? c.y - cy / n : Math.sin(c.facing);
+    const d = Math.hypot(dx, dy) || 1;
+    dx /= d;
+    dy /= d;
+    const a = this.ctx.nav.nearestWalkable(c.x + dx * RESPONSE.bolt.away, c.y + dy * RESPONSE.bolt.away, 8);
+    if (a >= 0) b.runTo({ x: this.ctx.nav.worldX(a), y: this.ctx.nav.worldY(a) });
+  }
+
+  /** Засевший прорывается из дома при перевесе ВС (HoldoutBrain): в эфир, сбежавший этот дом обходит. */
+  bolt(c: Character, plan: BuildingPlan): void {
+    this.stats.bolted++;
+    this.bolted.set(c, { b: plan.id, until: this.ctx.combat.now + RESPONSE.bolt.hold });
+    const op = this.opOf(c);
+    const u = op?.posts.find((p) => p.unit?.alive)?.unit ?? null;
+    if (u && op) this.ctx.radio?.opLine(u, this.siegeRng.pick(RESPONSE.lines.boltRadio).replace('{where}', op.where));
+  }
+
+  // ───────────────────────────── зона штурма: ленты ─────────────────────────────
+
+  /** Ленты вокруг дома с засевшими: построить (или перестроить — засели в другом), натянуть, стеречь. */
+  private cordonOp(op: Operation, plan: BuildingPlan | null): void {
+    const want = !!plan && RESPONSE.tape.crew > 0 && !(op.raid && op.raid.phase === 'recon');
+    // Тот же дом уже под лентой другой операции (засевшие одного дома в разных операциях) — одна зона на дом.
+    const shared = !!plan && this.ops.some((o) => o !== op && !o.closed && o.cordon && o.cordon.building === plan.id);
+    if (!want || !plan || shared) {
+      if (op.cordon) this.dropCordon(op);
+      return;
+    }
+    if (!op.cordon || op.cordon.building !== plan.id) {
+      this.dropCordon(op);
+      op.cordon = this.makeCordon(plan);
+      this.stats.cordons++;
+      const u = op.posts.find((p) => p.unit?.alive)?.unit ?? null;
+      this.ctx.radio?.opNadzor(this.siegeRng.pick(RESPONSE.lines.tapeRadio).replace('{where}', op.where), u ? [u] : [], { x: op.x, y: op.y }, 2);
+    }
+    this.tapeCrew(op, op.cordon);
+  }
+
+  /** Зона: клетки улицы ближе tape.radius к выходам дома; ленты поперёк проходов; место у каждой изнутри. */
+  private makeCordon(plan: BuildingPlan): OpCordon {
+    const T = RESPONSE.tape;
+    const { nav, map } = this.ctx;
+    const ts = map.tileSize;
+    const cx = plan.rooms.reduce((n, r) => n + r.cx, 0) / Math.max(1, plan.rooms.length);
+    const cy = plan.rooms.reduce((n, r) => n + r.cy, 0) / Math.max(1, plan.rooms.length);
+    const shape: CordonShape = { cells: new Set(), outside: [], edge: [], lines: [] };
+    buildCordon(this.ctx, plan.exits.map((e) => e.out), T.radius, T, shape);
+    let r = 0;
+    const rows = new Map<number, CordonLine[]>();
+    for (const l of shape.lines) {
+      for (const p of l.pts) r = Math.max(r, Math.hypot(p.x - cx, p.y - cy));
+      const row = rows.get(l.row);
+      if (row) row.push(l);
+      else rows.set(l.row, [l]);
+    }
+    const size = (l: CordonLine): number => Math.hypot(l.pts[1].x - l.pts[0].x, l.pts[1].y - l.pts[0].y);
+    const lines: TapeLine[] = [...rows].map(([row, parts]) => {
+      // Стоять — у самой длинной стороны.
+      const [a, b] = parts.reduce((m, l) => (size(l) > size(m) ? l : m)).pts;
+      const mx = (a.x + b.x) / 2;
+      const my = (a.y + b.y) / 2;
+      // Место у ленты — изнутри зоны, к дому.
+      const d = Math.hypot(cx - mx, cy - my) || 1;
+      const k = nav.nearestWalkable(mx + ((cx - mx) / d) * T.inset, my + ((cy - my) / d) * T.inset, 2);
+      const at = k >= 0 && shape.cells.has(Math.floor(nav.worldY(k) / ts) * map.width + Math.floor(nav.worldX(k) / ts)) ? { x: nav.worldX(k), y: nav.worldY(k) } : { x: mx, y: my };
+      return { row, parts, at, face: Math.atan2(my - cy, mx - cx), up: false };
+    });
+    const co: OpCordon = { building: plan.id, x: cx, y: cy, r: r + 24, closed: false, cells: shape.cells, outside: shape.outside, lines, crew: [], warnAt: -1e9 };
+    // Предметы и ленты — по одному, руками (CordonCrew); под огнём — без тележки: стойки и лента.
+    if (this.ctx.cordons.enabled) this.ctx.cordons.order('storm', co, shape.lines, { x: cx, y: cy }, shape.cells);
+    return co;
+  }
+
+  /** Снять ленты: кто их держал — к своей службе. */
+  private dropCordon(op: Operation): void {
+    const co = op.cordon;
+    if (!co) return;
+    co.closed = true;
+    this.ctx.cordons.strike(co, co.crew.map((m) => m.u), this.ctx.war.code === 'red');
+    for (const m of co.crew) {
+      const b = m.u.brain;
+      if (b instanceof CpBrain && b.opPost === op.id) b.releaseOpPost();
+    }
+    op.cordon = null;
+  }
+
+  /** Ленты по очереди: у каждого из команды свои, ближайшая следующей; выбывшего — его ленты другим. */
+  private tapeCrew(op: Operation, co: OpCordon): void {
+    const T = RESPONSE.tape;
+    for (let k = co.crew.length - 1; k >= 0; k--) {
+      const m = co.crew[k];
+      const b = m.u.brain;
+      if (!m.u.alive || m.u.downed || !(b instanceof CpBrain) || b.opPost !== op.id) co.crew.splice(k, 1);
+    }
+    const pending = co.lines.filter((l) => !l.up && !co.crew.some((m) => m.cur === l || m.queue.includes(l)));
+    if (pending.length) {
+      // Сперва — тем из команды, кто уже освободился (стоит у своей последней ленты).
+      const idle = co.crew.filter((m) => !m.cur && !m.queue.length);
+      const fresh: TapeCrew[] = [];
+      if (co.crew.length < T.crew) {
+        // Следователь натягивает ленту, только если группе реагирования он уже не нужен (её следователь при ней).
+        const spareInv = !!op.team?.investigator;
+        const cands: { c: Character; s: number }[] = [];
+        for (const c of this.ctx.entities.list) {
+          if (!this.recruitable(c) || (c.rank === CP_UNIT.su1 && !spareInv)) continue;
+          const d = Math.hypot(c.x - co.x, c.y - co.y);
+          if (d < T.recruit) cands.push({ c, s: d - (c.rank === CP_UNIT.su1 ? 600 : 0) });
+        }
+        cands.sort((a, b) => a.s - b.s);
+        for (const q of cands.slice(0, T.crew - co.crew.length)) fresh.push({ u: q.c, queue: [], cur: null });
+      }
+      const workers = [...idle, ...fresh];
+      if (workers.length) {
+        // Ленты по углу вокруг дома — кусками подряд; кусок — тому, кто ближе к его первой ленте.
+        pending.sort((a, b) => Math.atan2(a.at.y - co.y, a.at.x - co.x) - Math.atan2(b.at.y - co.y, b.at.x - co.x));
+        const n = workers.length;
+        const left = [...workers];
+        for (let i = 0; i < n; i++) {
+          const chunk = pending.slice(Math.floor((i * pending.length) / n), Math.floor(((i + 1) * pending.length) / n));
+          if (!chunk.length) continue;
+          const w = left.reduce((a, q) => (Math.hypot(q.u.x - chunk[0].at.x, q.u.y - chunk[0].at.y) < Math.hypot(a.u.x - chunk[0].at.x, a.u.y - chunk[0].at.y) ? q : a));
+          left.splice(left.indexOf(w), 1);
+          w.queue.push(...chunk);
+        }
+        for (const w of fresh) if (w.queue.length) co.crew.push(w);
+      }
+    }
+    const kit = this.ctx.cordons.enabled ? this.ctx.cordons.of(co) : null;
+    for (const m of co.crew) {
+      const near = m.cur && Math.hypot(m.u.x - m.cur.at.x, m.u.y - m.cur.at.y) < T.reach;
+      // Дошёл до прохода — перекрывает его руками; отвлёкся на бой — вернётся и доделает.
+      if (kit && m.cur && !m.cur.up && near) {
+        const l = m.cur;
+        const b = m.u.brain as CpBrain;
+        if (!b.crew && b.fsm.current === 'guard') this.ctx.cordons.enlist(m.u, kit, new Set([l.row]), () => { l.up = true; });
+      }
+      if (m.cur && (kit ? m.cur.up : near)) {
+        m.cur.up = true;
+        this.stats.tapes++;
+        if (this.siegeRng.chance(0.4)) m.u.say(this.siegeRng.pick(RESPONSE.lines.tape), this.ctx.law.now, 2);
+        m.cur = null;
+      }
+      if (!m.cur && m.queue.length) {
+        // Ближайшая из своих — следующей.
+        let bi = 0;
+        for (let i = 1; i < m.queue.length; i++) if (Math.hypot(m.queue[i].at.x - m.u.x, m.queue[i].at.y - m.u.y) < Math.hypot(m.queue[bi].at.x - m.u.x, m.queue[bi].at.y - m.u.y)) bi = i;
+        m.cur = m.queue.splice(bi, 1)[0];
+        const l = m.cur;
+        (m.u.brain as CpBrain).assignOpPost(op.id, l.at, l.face, this.avoidOf(op));
+      }
+    }
+  }
+
+  /** Мирный для ленты: горожанин, ТС, поднадзорный (и игрок им) без ствола в руках, не враг, на свободе. */
+  private civilian(c: Character): boolean {
+    if (!c.alive || c.downed || c.hostile || c.law.phase !== 'none') return false;
+    if (c.faction !== 'citizen' && c.faction !== 'cwu' && c.faction !== 'vort') return false;
+    if (c.weapon && this.ctx.combat.maxRange(c) > 0) return false;
+    return c.isPlayer || c.brain instanceof CitizenBrain;
+  }
+
+  private tileOf(x: number, y: number): number {
+    const ts = this.ctx.map.tileSize;
+    return Math.floor(y / ts) * this.ctx.map.width + Math.floor(x / ts);
+  }
+
+  /**
+   * Для поиска пути мирного: клетки зон штурма с натянутой лентой (кроме той, где он уже стоит, — выйти может). undefined
+   * — закрывать нечего.
+   */
+  cordonBlockerFor(c: Character): ((anchor: number) => boolean) | undefined {
+    if (!this.enabled) return undefined;
+    let zones: Set<number>[] | null = null;
+    for (const op of this.ops) {
+      const co = op.cordon;
+      if (op.closed || !co || !co.lines.some((l) => l.up)) continue;
+      if (!this.civilian(c) || co.cells.has(this.tileOf(c.x, c.y))) continue;
+      (zones ??= []).push(co.cells);
+    }
+    if (!zones) return undefined;
+    const nav = this.ctx.nav;
+    const z = zones;
+    return (n) => {
+      const t = this.tileOf(nav.worldX(n), nav.worldY(n));
+      for (const cells of z) if (cells.has(t)) return true;
+      return false;
+    };
+  }
+
+  /**
+   * Каждый кадр: мирный перешёл натянутую ленту — назад (путь заново, в обход), стерегущий кричит «Назад!»; кто был внутри,
+   * когда натянули, — уходит за ленту.
+   */
+  private guardCordons(): void {
+    const T = RESPONSE.tape;
+    const now = this.ctx.law.now;
+    for (const op of this.ops) {
+      const co = op.cordon;
+      if (op.closed || !co || !co.lines.some((l) => l.up)) continue;
+      for (const c of this.ctx.entities.near(co.x, co.y, co.r + 40, near)) {
+        if (!this.civilian(c)) continue;
+        const inside = co.cells.has(this.tileOf(c.x, c.y));
+        const rec = this.tapeSeen.get(c);
+        if (inside && rec && rec.op === op.id && !rec.inside) {
+          // Перешёл ленту: какую — ближайшую к нему; натянута — назад.
+          let best: TapeLine | null = null;
+          let bd = Infinity;
+          for (const l of co.lines) {
+            for (const part of l.parts) {
+              const d = segDist(c.x, c.y, part.pts);
+              if (d >= bd) continue;
+              bd = d;
+              best = l;
+            }
+          }
+          if (best?.up) {
+            c.x = rec.x;
+            c.y = rec.y;
+            this.stats.turned++;
+            if (c.brain instanceof CitizenBrain) c.brain.turnBack();
+            if (c.isPlayer && now - this.tapeLogAt > T.warnEvery) {
+              this.tapeLogAt = now;
+              this.ctx.bus.emit('log', { text: RESPONSE.lines.tapeBlocked, kind: 'system' });
+            }
+            if (now - co.warnAt > T.warnEvery) {
+              const g = co.crew.map((m) => m.u).find((u) => u.alive && Math.hypot(u.x - c.x, u.y - c.y) < 260) ?? null;
+              if (g) {
+                co.warnAt = now;
+                g.say(this.siegeRng.pick(RESPONSE.lines.tapeWarn), now, 2);
+              }
+            }
+            continue;
+          }
+        }
+        let told = rec && rec.op === op.id ? rec.told : -1e9;
+        // Внутри зоны — за ленту, к ближайшему месту снаружи (занят — напомнить позже: проверка, очередь кончится).
+        if (inside && now - told > T.retell && !c.isPlayer && c.brain instanceof CitizenBrain && co.outside.length) {
+          let p = co.outside[0];
+          for (const q of co.outside) if (Math.hypot(q.x - c.x, q.y - c.y) < Math.hypot(p.x - c.x, p.y - c.y)) p = q;
+          // На пару шагов дальше от дома: место «снаружи» — у самой ленты, а дойдя, встают чуть раньше.
+          const d = Math.hypot(p.x - co.x, p.y - co.y) || 1;
+          const a = this.ctx.nav.nearestWalkable(p.x + ((p.x - co.x) / d) * 40, p.y + ((p.y - co.y) / d) * 40, 2);
+          if (a >= 0 && !co.cells.has(this.tileOf(this.ctx.nav.worldX(a), this.ctx.nav.worldY(a)))) p = { x: this.ctx.nav.worldX(a), y: this.ctx.nav.worldY(a) };
+          if (c.brain.leaveArea(p)) this.stats.cleared++;
+          told = now;
+        }
+        this.tapeSeen.set(c, { op: op.id, x: c.x, y: c.y, inside, told });
+      }
+    }
+  }
+
+  /** Зоны штурма для отрисовки (только натянутые ленты). */
+  cordonViews(): { closed: boolean; x: number; y: number; r: number; lines: readonly CordonLine[] }[] {
+    const out: { closed: boolean; x: number; y: number; r: number; lines: readonly CordonLine[] }[] = [];
+    for (const op of this.ops) {
+      const co = op.cordon;
+      if (op.closed || !co) continue;
+      const lines = co.lines.filter((l) => l.up).flatMap((l) => l.parts);
+      if (lines.length) out.push({ closed: false, x: co.x, y: co.y, r: co.r, lines });
+    }
+    return out;
+  }
+
+  /** Зона штурма, где точка (тесты, подсказки). */
+  cordonAt(x: number, y: number): OpCordon | null {
+    const t = this.tileOf(x, y);
+    for (const op of this.ops) if (!op.closed && op.cordon?.cells.has(t)) return op.cordon;
+    return null;
+  }
+
+  /**
+   * Возрождаться тут нельзя: здание под операцией ВС или операция на него кончилась меньше RESPONSE.respawnHold с назад
+   * (иначе убитые бандиты снова появлялись в осаждённой общаге — штурм без конца).
+   */
+  holdsSpawn(x: number, y: number): boolean {
+    if (!this.enabled) return false;
+    const b = this.buildingAt(x, y);
+    if (b < 0) return false;
+    if (this.ops.some((o) => !o.closed && o.building?.id === b)) {
+      this.stats.spawnHeld++;
+      return true;
+    }
+    const t = this.cleared.get(b);
+    if (t !== undefined && this.ctx.combat.now - t < RESPONSE.respawnHold) {
+      this.stats.spawnHeld++;
+      return true;
+    }
+    return false;
+  }
+
   /** Засевший ушёл из здания (побег): операция снова на улице. */
   escaped(c: Character): void {
     const op = this.opOf(c);
@@ -1584,6 +2585,21 @@ export class Response {
       if (u) this.ctx.radio?.opLine(u, this.rng.pick(RESPONSE.lines.escape));
     }
   }
+}
+
+/** Расстояние от точки до ломаной. */
+function segDist(x: number, y: number, pts: readonly Vec2[]): number {
+  let best = Infinity;
+  for (let k = 1; k < pts.length; k++) {
+    const a = pts[k - 1];
+    const b = pts[k];
+    const dx = b.x - a.x;
+    const dy = b.y - a.y;
+    const L = dx * dx + dy * dy || 1;
+    const t = Math.max(0, Math.min(1, ((x - a.x) * dx + (y - a.y) * dy) / L));
+    best = Math.min(best, Math.hypot(a.x + dx * t - x, a.y + dy * t - y));
+  }
+  return pts.length === 1 ? Math.hypot(pts[0].x - x, pts[0].y - y) : best;
 }
 
 /** Протекторат (ВС, Легион, комендант) — не враг операции. */

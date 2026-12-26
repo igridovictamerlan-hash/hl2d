@@ -56,7 +56,8 @@ export class Locks {
   /** Открыто ключом (дверь была заперта), отказы на стук, вскрыто, выбито, стуков, гостей. */
   readonly stats = { opened: 0, refused: 0, picked: 0, kicked: 0, knocks: 0, guests: 0 };
 
-  constructor(private readonly ctx: AiContext) {
+  /** dorms — комнаты общежитий тоже на ключе (systems/Households); общаги банд стоят открытыми (reserved). */
+  constructor(private readonly ctx: AiContext, dorms = false) {
     const { map, nav, doors, housing } = ctx;
     const w = map.width;
     const B = computeBuildings(map);
@@ -68,11 +69,11 @@ export class Locks {
     // Жилища по зданиям (общежития — без замков: там общаги банд и коридорная система).
     const homesIn = new Map<number, number[]>();
     housing.dwellings.forEach((d, k) => {
-      if (d.kind === 'dorm') return;
+      if (d.kind === 'dorm' && !dorms) return;
       const b = B.of[(d.room.y + (d.room.h >> 1)) * w + d.room.x + (d.room.w >> 1)];
       if (b < 0) return;
       const kind = B.list[b].kind;
-      if (kind !== 'house' && kind !== 'villa') return;
+      if (kind !== 'house' && kind !== 'villa' && !(dorms && kind === 'dorm')) return;
       if (!homesIn.has(b)) homesIn.set(b, []);
       homesIn.get(b)!.push(k);
     });
@@ -114,7 +115,8 @@ export class Locks {
       let lock: Lock | null = null;
       if (sa !== sb) {
         dir = horiz ? { x: 0, y: sa === 'in' ? -1 : 1 } : { x: sa === 'in' ? -1 : 1, y: 0 };
-        const homes = homesIn.get(b);
+        // Вход общежития — проходной: на ключе только комнаты.
+        const homes = B.list[b].kind === 'dorm' ? undefined : homesIn.get(b);
         const shop = shopIn.get(b);
         if (homes) {
           const id = ofBuilding.get(b);
@@ -296,6 +298,21 @@ export class Locks {
     return this.roomAt[a] >= 0 ? this.roomAt[a] : this.homeAt[a];
   }
 
+  /** Точка (x, y) за замком, которого c не открыть (чужая квартира, закрытая лавка), — якорь снаружи у двери; иначе -1. */
+  doorstep(c: Character, x: number, y: number): number {
+    const nav = this.ctx.nav;
+    const closed = this.blockerFor(c);
+    const from = nav.nearestWalkable(x, y, 4);
+    if (!closed || from < 0 || !closed(from)) return -1;
+    // Вширь по комнатам до первого открытого места (Set отдаёт якоря в порядке добавления).
+    const seen = new Set([from]);
+    for (const a of seen) {
+      if (!closed(a)) return a;
+      for (let k = 0; k < 8; k++) if ((nav.steps[a] >> k) & 1) seen.add(a + nav.stepOff[k]);
+    }
+    return -1;
+  }
+
   /** Дверь с замком у точки (в пределах LOCKS.reach от края двери) или null. */
   doorNear(x: number, y: number): DoorGroup | null {
     const g = this.ctx.doors.nearest(x, y, LOCKS.reach);
@@ -310,6 +327,31 @@ export class Locks {
     for (const d of L.doors) if (d === g) d.broken = true;
     this.engagedNow[L.id] = 0;
     this.stats.kicked++;
+  }
+
+  /**
+   * Взломать лавку s (налёт банды при красном коде, Gangs.lootTarget): все её двери выбиты до ремонта — проходят все.
+   * false — у лавки нет замка.
+   */
+  breakShop(s: StreetShop): boolean {
+    const L = this.list.find((k) => k.shop === s);
+    if (!L || !this.engaged(L.id)) return false;
+    for (const g of L.doors) this.breakDoor(g);
+    return true;
+  }
+
+  /** Лавка сейчас заперта (нет продавца, ночь, комендантский час). */
+  shut(s: StreetShop): boolean {
+    const L = this.enabled ? this.list.find((k) => k.shop === s) : undefined;
+    return !!L && this.engaged(L.id);
+  }
+
+  /** Точка снаружи у двери лавки s (за out px от двери) — или null, если у лавки нет замка. */
+  outsideShop(s: StreetShop, out: number): { x: number; y: number } | null {
+    const g = this.list.find((k) => k.shop === s)?.doors[0];
+    if (!g) return null;
+    const d = g.inside ?? { x: 0, y: 0 };
+    return { x: g.x - d.x * out, y: g.y - d.y * out };
   }
 
   /** Хозяин отпер или запер свою дверь (игрок). */

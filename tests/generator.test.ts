@@ -10,6 +10,7 @@ import { T, SOLID } from '../src/world/tiles';
 import { NavGrid } from '../src/world/NavGrid';
 import type { GameMap, ZoneKind } from '../src/world/GameMap';
 import { buildAnchorWalk, labelComponents } from '../src/world/connectivity';
+import { computeBuildings } from '../src/world/buildings';
 
 const SEEDS = [12345, 7919, 424242, 31337, 2024];
 const maps = new Map<number, GameMap>();
@@ -46,24 +47,48 @@ describe('генератор переулочного города', () => {
 
   for (const seed of SEEDS) {
     describe(`seed ${seed}`, () => {
-      test('город 480×270 тайлов (~7700×4300 px) в пустоши (западные предгорья, скалы по краям), справа — канализация; стена по краю', () => {
+      test('в каждый жилой дом и к люкам запретной зоны попадают с улицы, а не сквозь чужую квартиру', () => {
+        const map = get(seed);
+        const nav = new NavGrid(map);
+        const B = computeBuildings(map);
+        const at = (x: number, y: number) => B.of[y * map.width + x];
+        const lived = new Set(map.poisOf('home').map((h) => at(h.x + (h.w! >> 1), h.y + (h.h! >> 1))).filter((b) => b >= 0 && ['house', 'villa'].includes(B.list[b].kind)));
+        expect(lived.size).toBeGreaterThan(250);
+        // Обход от площади; двери жилых домов заперты: дошли до двери — внутрь не идём.
+        const c = map.poisOf('plaza_center')[0];
+        const start = nav.nearestWalkable((c.x + 1) * map.tileSize, (c.y + 1) * map.tileSize);
+        const seen = new Set([start]);
+        const reached = new Set<number>();
+        for (const a of seen) {
+          for (let k = 0; k < 8; k++) {
+            if (!((nav.steps[a] >> k) & 1)) continue;
+            const q = a + nav.stepOff[k];
+            const x = q % nav.w;
+            const b = at(x + 1, (q - x) / nav.w + 1);
+            if (lived.has(b)) reached.add(b);
+            else seen.add(q);
+          }
+        }
+        expect([...lived].filter((b) => !reached.has(b)).map((b) => `${B.list[b].kind} ${B.list[b].x0},${B.list[b].y0}`)).toEqual([]);
+        for (const h of map.hatches) expect(seen.has(nav.nearestWalkable(h.city.x, h.city.y)), `люк ${h.city.x},${h.city.y}`).toBe(true);
+      });
+
+      test('город 600×344 тайла (9600×5504 px) в пустоши (западные предгорья, скалы по краям), справа — канализация; стена по краю', () => {
         const map = get(seed);
         const city = map.levelBounds('city');
         const ts = map.tileSize;
         const W = GENERATOR.wastes;
-        // Город 480×270 тайлов (7680×4320 px); с запада — предгорья (оба КПП западные), с остальных сторон — скальная кромка.
-        expect(WORLD.widthTiles * ts).toBeGreaterThanOrEqual(7500);
-        expect(WORLD.widthTiles * ts).toBeLessThanOrEqual(7800);
-        expect(WORLD.heightTiles * ts).toBeGreaterThanOrEqual(4200);
-        expect(WORLD.heightTiles * ts).toBeLessThanOrEqual(4400);
+        // Просторный город 600×344 тайла (config/cityScale.ts: тесный, прежний — 480×270); с запада — предгорья (оба КПП западные), с остальных сторон — скальная кромка.
+        expect(WORLD.widthTiles * ts).toBe(9600);
+        expect(WORLD.heightTiles * ts).toBe(5504);
         // Поверхность = пустошь + город + пустошь + ГЭС; уровень «город» заканчивается зазором перед канализацией.
         expect(city.w).toBe((W.west + WORLD.widthTiles + W.east + GENERATOR.ges.width + WORLD.underground.gap) * ts);
         expect(map.worldHeight).toBe((W.top + WORLD.heightTiles + W.bottom) * ts);
-        expect(city.w).toBeGreaterThanOrEqual(10300);
-        expect(city.w).toBeLessThanOrEqual(10800);
+        expect(city.w).toBeGreaterThanOrEqual(12200);
+        expect(city.w).toBeLessThanOrEqual(12700);
         // С севера и юга — хребты долины (по 13 рядов скал).
-        expect(map.worldHeight).toBeGreaterThanOrEqual(4600);
-        expect(map.worldHeight).toBeLessThanOrEqual(4900);
+        expect(map.worldHeight).toBeGreaterThanOrEqual(5800);
+        expect(map.worldHeight).toBeLessThanOrEqual(6100);
         // Лагерь сопротивления в пустоши и ровно два люка — в запретной зоне.
         expect(map.poisOf('rebel_camp')).toHaveLength(1);
         expect(map.hatches).toHaveLength(2);
@@ -81,9 +106,11 @@ describe('генератор переулочного города', () => {
         const map = get(seed);
         const W = GENERATOR.wastes;
         const x1 = W.west + WORLD.widthTiles + W.east;
-        // Полосы хребтов — сплошные скалы по всей ширине поверхности.
+        // Полосы хребтов — сплошные скалы по всей ширине поверхности; в северный врезан въездной КПП (в тесном городе его нет).
+        const gate = map.poisOf('entry')[0];
+        const atGate = (x: number, y: number) => !!gate && x >= gate.x && x < gate.x + gate.w! && y >= gate.y && y < gate.y + gate.h!;
         for (let x = 0; x < x1; x++) {
-          for (let y = 0; y < W.top; y++) expect(map.tileAt(x, y)).toBe(T.ROCK);
+          for (let y = 0; y < W.top; y++) if (!atGate(x, y)) expect(map.tileAt(x, y)).toBe(T.ROCK);
           for (let y = map.height - W.bottom; y < map.height; y++) expect(map.tileAt(x, y)).toBe(T.ROCK);
         }
         // Скала, зашедшая в город, есть, и ни одна её клетка не касается проходимого (переулки, дворы, комнаты).
@@ -91,6 +118,8 @@ describe('генератор переулочного города', () => {
         for (let y = W.top; y < W.top + WORLD.heightTiles; y++) {
           for (let x = W.west; x < W.west + WORLD.widthTiles; x++) {
             if (map.tileAt(x, y) !== T.ROCK || map.zoneAtTile(x, y)?.kind === 'wasteland' || map.zoneAtTile(x, y)?.kind === 'checkpoint' || map.zoneAtTile(x, y)?.kind === 'outlands') continue;
+            // Скала у стены КПП — край хребта, а не кромка в застройке.
+            if (map.zoneAtTile(x, y)?.kind === 'entry') continue;
             bitten++;
             for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) expect(map.isSolid(x + dx, y + dy)).toBe(true);
           }
@@ -105,15 +134,23 @@ describe('генератор переулочного города', () => {
         expect(check.unreachableTiles).toBe(0);
       });
 
-      test('здания ~70% площади, прямые участки ≤ 400 px', () => {
+      test('дома вместе с комнатами — не меньше 70% города, прямые участки — не длиннее заданного', () => {
         const map = get(seed);
         const s = map.stats!;
         expect(validateMap(map)).toEqual([]);
-        // Улицы-артерии, общежития, сады особняков, широкий проспект и комнаты домов вдоль него —
-        // открытое пространство.
-        expect(s.buildingRatio).toBeGreaterThanOrEqual(0.5);
-        expect(s.buildingRatio).toBeLessThanOrEqual(0.78);
-        expect(s.longestAlleyRun * map.tileSize).toBeLessThanOrEqual(400);
+        // buildingRatio считает стены и глухую застройку: комнаты домов — открытое место, а их в просторном городе больше.
+        const [lo, hi] = GENERATOR.validation.buildingRatio;
+        expect(s.buildingRatio).toBeGreaterThanOrEqual(lo);
+        expect(s.buildingRatio).toBeLessThanOrEqual(hi);
+        let built = 0;
+        let all = 0;
+        map.tiles.forEach((t, i) => {
+          if (t === T.ROCK || t === T.WASTE || !map.districtAt(i % map.width, Math.floor(i / map.width))) return;
+          all++;
+          if (t === T.WALL || t === T.INTERIOR || t === T.DOOR || t === T.BARRIER) built++;
+        });
+        expect(built / all).toBeGreaterThanOrEqual(0.7);
+        expect(s.longestAlleyRun).toBeLessThanOrEqual(GENERATOR.alley.maxStraight);
       });
 
       test('все обязательные районы и точки', () => {
@@ -131,15 +168,17 @@ describe('генератор переулочного города', () => {
         expect(map.zones.filter((z) => z.kind === 'checkpoint')).toHaveLength(10);
       });
 
-      test('открытые пространства: площадь — центр города не больше заданного, двор Управы ≤ 300×300 px; на площади трибуна и фонтан', () => {
+      test('открытые пространства: площадь — центр города не больше заданного, плац Управы ≤ 370×370 px; на площади трибуна и фонтан', () => {
         const map = get(seed);
         const plaza = bbox(map, T.PLAZA, 'plaza');
         expect(plaza.w).toBeLessThanOrEqual(GENERATOR.plaza.size[1]);
         expect(plaza.h).toBeLessThanOrEqual(GENERATOR.plaza.size[1]);
         expect(plaza.w).toBeGreaterThanOrEqual(GENERATOR.plaza.size[0]);
+        // Плац участка (generator/precinct.ts): 21 × 23 клетки, на нём строятся и тренируются.
         const yard = bbox(map, T.PLAZA, 'nexus');
-        expect(yard.w).toBeLessThanOrEqual(Math.floor(300 / map.tileSize));
-        expect(yard.h).toBeLessThanOrEqual(Math.floor(300 / map.tileSize));
+        const plac = map.poisOf('nexus_plac')[0];
+        expect([yard.w, yard.h]).toEqual([plac.w, plac.h]);
+        expect(Math.max(yard.w, yard.h)).toBeLessThanOrEqual(Math.floor(370 / map.tileSize));
         for (const t of ['tribune', 'fountain', 'ration_window'] as const) expect(map.poisOf(t), t).toHaveLength(1);
         // Столовая — фасадом на площадь или главный проспект, со столами.
         expect(map.poisOf('canteen_table').length).toBeGreaterThanOrEqual(2);

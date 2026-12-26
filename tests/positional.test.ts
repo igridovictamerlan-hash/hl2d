@@ -316,6 +316,7 @@ describe('позиционная перестрелка у КПП', () => {
     // Внешняя точка у повстанцев: позиции — на полу внешнего двора, против постов внутренней.
     f.held = 1;
     f.heldSince = sim.war.now;
+    f.retakeAt = Infinity;
     run(sim, 40);
     const line1 = lineOf(sim, 0);
     expect(line1.length).toBeGreaterThanOrEqual(1);
@@ -333,6 +334,9 @@ describe('позиционная перестрелка у КПП', () => {
     expect(lineOf(sim, other.index).every((c) => brain(c).linePos!.held === 0)).toBe(true);
     // КПП прорван — линия этого фронта снимается, бойцы идут к обычной логике отряда.
     const members = lineOf(sim, 0);
+    // Линия второго КПП на эти 5 с живучая: проверяем, что прорыв первого её не снимает, а не исход перестрелки (при
+    // прорыве замены на линию не идут — cityPush; раньше обоих бойцов линии здесь иногда успевали убить).
+    for (const c of lineOf(sim, 1)) if (!c.downed) c.health = c.maxHealth * 20;
     f.held = f.points.length;
     f.owner = 'rebels';
     run(sim, 5);

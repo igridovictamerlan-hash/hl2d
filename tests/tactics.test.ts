@@ -4,10 +4,10 @@ import { createCharacter } from '../src/entities/factory';
 import { equipKit, poiWorld, spawnPopulation } from '../src/systems/Population';
 import { spawnRole } from '../src/systems/Roster';
 import { CP_UNIT } from '../src/config/factions';
-import { SUPPRESS, CROUCH, DOWNED } from '../src/config/tactics';
+import { SUPPRESS, CROUCH, DOWNED, TACTICS } from '../src/config/tactics';
 import { T } from '../src/world/tiles';
 import { lineOfSight } from '../src/world/visibility';
-import { findCover, columnSpot } from '../src/ai/Tactics';
+import { findCover, columnSpot, shadowSpot } from '../src/ai/Tactics';
 import { Gunner } from '../src/ai/Gunner';
 import { CpBrain } from '../src/ai/brains/CpBrain';
 import { RebelBrain } from '../src/ai/brains/RebelBrain';
@@ -265,6 +265,28 @@ describe('тяжёлое ранение', () => {
     expect(v.health).toBeGreaterThan(v.maxHealth * DOWNED.reviveHp * 1.2);
   });
 
+  test('без бинта и аптечки — поднимает подручными: дольше и слабее, ничего не тратит', () => {
+    const sim = makeSim(12345);
+    const p = plaza(sim);
+    const v = dummy(sim, 'rebel', p.x, p.y, 'rebel_soldier');
+    const h = dummy(sim, 'rebel', p.x + 24, p.y, 'rebel_recruit');
+    h.inventory.remove('bandage', h.inventory.count('bandage'));
+    h.inventory.remove('medkit', h.inventory.count('medkit'));
+    expect(sim.combat.hasDressing(h)).toBe(false);
+    sim.entities.rebuildHash();
+    sim.combat.damage(v, v.health + 5, null, 'torso');
+    expect(sim.combat.canRevive(h, v)).toBe(true);
+    expect(sim.combat.startRevive(h, v)).toBe(true);
+    // С бинтом уже встал бы — без него ещё лежит.
+    for (let i = 0; i < 60 * (DOWNED.reviveTime + 0.2); i++) sim.combat.update(1 / 60);
+    expect(v.downed).toBe(true);
+    for (let i = 0; i < 60 * (DOWNED.reviveTime * (DOWNED.bare.time - 1) + 0.2); i++) sim.combat.update(1 / 60);
+    expect(v.fit).toBe(true);
+    expect(sim.combat.revives).toBe(1);
+    expect(v.health).toBeCloseTo(v.maxHealth * DOWNED.bare.hp, 0);
+    expect(v.health).toBeLessThan(v.maxHealth * DOWNED.reviveHp);
+  });
+
   test('NPC сам бежит к своему тяжелораненому и поднимает его', { timeout: 60_000 }, () => {
     const sim = makeSim(12345);
     sim.war.command.paused = true;
@@ -281,6 +303,34 @@ describe('тяжёлое ранение', () => {
     console.log(`подняли через ${t.toFixed(1)} с`);
     expect(v.fit).toBe(true);
     expect(sim.combat.revives).toBeGreaterThan(0);
+  });
+
+  test('на зов раненого свой прибегает и издалека (дальше прежних 260 px), без бинта — поднимает подручными', { timeout: 60_000 }, () => {
+    const sim = makeSim(12345);
+    sim.war.command.paused = true;
+    sim.war.reinforcements = false;
+    const camp = poiWorld(sim.ctx, 'rebel_camp')!;
+    const spec = { kind: 'army' as const, faction: 'rebel' as const, profession: 'rebel_soldier' as const, division: null, rank: 0, kit: 'rebel_soldier' };
+    const v = spawnRole(sim.ctx, spec, { x: camp.x, y: camp.y })!;
+    // Помощник — в 300–400 px (по прямой), на том же уровне.
+    let h: Character | null = null;
+    for (let k = 0; k < 16 && !h; k++) {
+      const a = (k / 16) * Math.PI * 2;
+      const i = sim.nav.nearestWalkable(camp.x + Math.cos(a) * 350, camp.y + Math.sin(a) * 350, 2);
+      if (i < 0) continue;
+      const x = sim.nav.worldX(i);
+      const y = sim.nav.worldY(i);
+      const d = Math.hypot(x - v.x, y - v.y);
+      if (d > 300 && d < DOWNED.callRange - 20 && sim.map.levelAt(x, y) === sim.map.levelAt(v.x, v.y)) h = spawnRole(sim.ctx, spec, { x, y })!;
+    }
+    expect(h).not.toBe(null);
+    h!.inventory.remove('bandage', h!.inventory.count('bandage'));
+    h!.inventory.remove('medkit', h!.inventory.count('medkit'));
+    sim.combat.damage(v, v.health + 5, null, 'torso');
+    expect(v.downed).toBe(true);
+    run(sim, DOWNED.time - 1, () => v.fit);
+    expect(v.fit).toBe(true);
+    expect(v.health).toBeCloseTo(v.maxHealth * DOWNED.bare.hp, 0);
   });
 
   test('ВС в городе задерживает лежащего раненого повстанца и ведёт в КПЗ', { timeout: 60_000 }, () => {
@@ -332,6 +382,47 @@ describe('тактика ИИ', () => {
       }
     }
     expect(found).toBeGreaterThan(5);
+  });
+
+  test('укрытия нет — шаг в тень: угроза место не видит, оно в шаге по прямой и не ближе к ней; уже в тени — на месте', () => {
+    const sim = makeSim(12345);
+    const p = plaza(sim);
+    const maxR = TACTICS.duck.radii[TACTICS.duck.radii.length - 1];
+    let ducked = 0;
+    let stayed = 0;
+    for (let k = 0; k < 80; k++) {
+      const a = sim.nav.nearestWalkable(p.x + sim.ctx.rng.range(-1500, 1500), p.y + sim.ctx.rng.range(-1500, 1500), 6);
+      if (a < 0) continue;
+      const self = dummy(sim, 'cp', sim.nav.worldX(a), sim.nav.worldY(a));
+      // Угроза в 200 px на проходимом месте, по возможности — на виду.
+      let threat = { x: self.x + 200, y: self.y };
+      for (let j = 0; j < 20; j++) {
+        const ang = sim.ctx.rng.range(0, Math.PI * 2);
+        const b = sim.nav.nearestWalkable(self.x + Math.cos(ang) * 200, self.y + Math.sin(ang) * 200, 2);
+        if (b < 0) continue;
+        threat = { x: sim.nav.worldX(b), y: sim.nav.worldY(b) };
+        if (lineOfSight(sim.map, threat.x, threat.y, self.x, self.y)) break;
+      }
+      const now = Math.hypot(threat.x - self.x, threat.y - self.y);
+      const i = shadowSpot(self, sim.ctx, threat, null, 170);
+      self.alive = false;
+      if (i < 0) continue;
+      const x = sim.nav.worldX(i);
+      const y = sim.nav.worldY(i);
+      if (!lineOfSight(sim.map, threat.x, threat.y, self.x, self.y)) {
+        // Уже в тени — никуда не бежит.
+        expect(Math.hypot(x - self.x, y - self.y)).toBeLessThan(20);
+        stayed++;
+        continue;
+      }
+      ducked++;
+      expect(lineOfSight(sim.map, threat.x, threat.y, x, y)).toBe(false);
+      expect(lineOfSight(sim.map, self.x, self.y, x, y)).toBe(true);
+      expect(Math.hypot(x - self.x, y - self.y)).toBeLessThan(maxR * 1.3);
+      expect(Math.hypot(threat.x - x, threat.y - y)).toBeGreaterThanOrEqual(now - TACTICS.duck.closer);
+    }
+    expect(ducked).toBeGreaterThan(5);
+    expect(stayed).toBeGreaterThan(0);
   });
 
   test('колонна: место k-го — на k × gap по следу ведущего', () => {

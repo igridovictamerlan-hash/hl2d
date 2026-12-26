@@ -1,103 +1,131 @@
-import type { WeaponClass } from './items';
-
 /**
- * Голос оружия (синтез): crack — щелчок-хлопок (высокочастотный шум, ~10 мс, громкость); body —
- * «тело» выстрела: шум через фильтр (частота среза, длительность); thump — низкий удар (Гц, 0 — нет);
- * zap — «зуд» импульса AR2 (Гц свипа, 0 — нет); gain — общая громкость; wet — доля в эхо.
- */
-export interface Voice {
-  crack: number;
-  body: number;
-  bodyDur: number;
-  thump: number;
-  zap: number;
-  gain: number;
-  wet: number;
-}
-
-/**
- * Звук боя (синтез WebAudio, без файлов). Громкость падает с расстоянием мягко (ref / (ref + d)),
- * далёкое глуше (фильтр) и приходит позже (скорость звука: soundSpeed px/с — город большой, эхо
- * улиц слышно); общий ревербератор (свёртка со сгенерированным откликом reverb.time с) даёт эхо, у
- * далёких выстрелов его доля больше — стрельбу на КПП слышно из города, тихо и гулко.
+ * Звук: громкости, слышимость, эхо, фон. Сами звуки считаются при запуске (src/audio: рецепты ударных волн, шума и
+ * затухающих мод — без звуковых файлов), голоса стволов — config/gunsound.ts, воспроизведение — ui/GunfireAudio.ts.
+ *
+ * Громкость падает с расстоянием мягко (ref / (ref + d)), далёкое глуше (фильтр) и приходит позже (soundSpeed: тайл —
+ * метр, 343 тайла в секунду). Выстрел — из двух слоёв: хлопок вблизи (стихает к near px) и раскат вдали.
  */
 export const AUDIO = {
   /** Общая громкость 0..1. */
-  volume: 0.5,
+  volume: 0.85,
   /** Дальше этого выстрел не слышен, px. */
   maxDistance: 5200,
   /** Громкость = ref / (ref + d). */
   ref: 420,
   /** Скорость звука, px/с (задержка далёких выстрелов). */
   soundSpeed: 5500,
-  /** Не больше стольких звуков в секунду (в плотном бою — самые близкие). */
-  maxPerSecond: 26,
+  /** Не больше стольких выстрелов и взрывов в секунду (в плотном бою — самые близкие). */
+  maxPerSecond: 30,
+  /** Сколько звуков звучит разом: больше soft — тихие (< quiet) пропускаются, больше max — все, кроме своих. */
+  voices: { soft: 60, max: 110, quiet: 0.05 },
   /** Частота среза: вплотную и на пределе слышимости, Гц. */
-  cutoffNear: 11000,
-  cutoffFar: 380,
-  /** Эхо: длина отклика, затухание (степень), громкость; к далёким — ещё farWet. */
-  reverb: { time: 2.4, decay: 3.2, gain: 0.55, farWet: 0.55 },
-  /** Короткое эхо от стен (задержки, с) и его громкость. */
-  slap: { delays: [0.11, 0.23] as readonly number[], gain: 0.22, feedback: 0.25 },
-  voices: {
-    melee: { crack: 0, body: 1800, bodyDur: 0.06, thump: 0, zap: 0, gain: 0.3, wet: 0.1 },
-    blade: { crack: 0, body: 2600, bodyDur: 0.08, thump: 0, zap: 0, gain: 0.25, wet: 0.05 },
-    pistol: { crack: 0.9, body: 2600, bodyDur: 0.12, thump: 150, zap: 0, gain: 0.85, wet: 0.35 },
-    magnum: { crack: 1.2, body: 1500, bodyDur: 0.28, thump: 90, zap: 0, gain: 1.15, wet: 0.45 },
-    smg: { crack: 0.8, body: 3200, bodyDur: 0.09, thump: 170, zap: 0, gain: 0.7, wet: 0.3 },
-    rifle: { crack: 1.3, body: 2200, bodyDur: 0.16, thump: 110, zap: 0, gain: 1, wet: 0.45 },
-    pulse: { crack: 0.6, body: 2600, bodyDur: 0.14, thump: 120, zap: 1500, gain: 0.85, wet: 0.4 },
-    shotgun: { crack: 1.1, body: 900, bodyDur: 0.34, thump: 70, zap: 0, gain: 1.25, wet: 0.5 },
-    crossbow: { crack: 0.2, body: 4200, bodyDur: 0.07, thump: 0, zap: 0, gain: 0.35, wet: 0.1 },
-    sniper: { crack: 1.6, body: 1400, bodyDur: 0.3, thump: 70, zap: 0, gain: 1.35, wet: 0.6 },
-    launcher: { crack: 0.5, body: 600, bodyDur: 0.5, thump: 60, zap: 0, gain: 1.2, wet: 0.5 },
-  } satisfies Record<WeaponClass, Voice>,
-  /** Взрыв: глухой длинный «бум» с треском и долгим эхом. */
-  explosion: { crack: 1, body: 320, bodyDur: 1.4, thump: 48, zap: 0, gain: 1.9, wet: 0.7 } satisfies Voice,
-  /** Хлопок дымовой гранаты. */
-  pop: { crack: 0.3, body: 1200, bodyDur: 0.6, thump: 90, zap: 0, gain: 0.45, wet: 0.3 } satisfies Voice,
-  /** Попадания рядом с игроком (слышно в hitRange px): глухой шлепок, звон рикошета. */
-  hitRange: 520,
-  flesh: { freq: 180, dur: 0.09, gain: 0.55 },
-  ricochet: { freq: 3200, dur: 0.12, gain: 0.12, chance: 0.35 },
+  cutoffNear: 17000,
+  cutoffFar: 750,
+  /** Хлопок вблизи: доля exp(−d / near). Раскат: доля base у самого уха, целиком — с reach px. */
+  near: 800,
+  far: { base: 0.15, reach: 1300, gain: 1.4 },
+  /** Панорама: dx / (d + soft), не дальше max (звук у самого уха не прыгает из края в край). */
+  pan: { soft: 240, max: 0.85 },
+  /** Каждый звук — чуть другой высоты (доля). */
+  jitter: 0.035,
   /**
-   * Ближний бой рядом с игроком (hitRange px): взмах — свист шума в полосе (from → to Гц за dur с); кулак —
-   * глухой шлепок (thump Гц и шум со срезом body, в голову — headBody); дубинка — ещё треск разряда (zap);
-   * нож — плоть и короткий «вжик» (slice); блок оружием — звон (два обертона clang), руками — глухо (thud);
-   * нокаут — тяжёлое падение (ko).
+   * Стены между источником и ухом: заглушение 0..1 — first за первый тайл, per — за каждый следующий, до max; оба на
+   * улице — × open (звук перекатывается через крыши). near, far — сколько громкости съедает у хлопка и раската, cutoff —
+   * во сколько раз опускает срез; reach — сколько тайлов стены считать.
    */
-  melee: {
-    swish: {
-      fists: { from: 500, to: 1500, dur: 0.09, gain: 0.14 },
-      baton: { from: 380, to: 1500, dur: 0.13, gain: 0.24 },
-      blade: { from: 1500, to: 5200, dur: 0.1, gain: 0.2 },
-    },
-    punch: { thump: 120, body: 1300, headBody: 2400, dur: 0.075, gain: 0.5 },
-    zap: { freq: 1700, dur: 0.12, gain: 0.12 },
-    slice: { cutoff: 3800, dur: 0.05, gain: 0.18 },
-    clang: { ring: 1950, ring2: 2900, dur: 0.2, gain: 0.16 },
-    thud: { freq: 140, dur: 0.07, gain: 0.32 },
-    ko: { freq: 75, dur: 0.24, gain: 0.55 },
+  walls: { first: 0.5, per: 0.09, max: 0.9, open: 0.72, near: 0.78, far: 0.35, cutoff: 0.07, reach: 6 },
+  /**
+   * Где стоит слушатель (audio/acoustics.ts): rays лучей на reach px раз в every с; средний простор open[0]..open[1] px —
+   * от улицы к открытому месту; hall — помещение просторнее отдаёт часть эха «улице» (большой зал). around — что рядом (вода,
+   * зелень): сетка шагом step тайлов в радиусе tiles.
+   */
+  place: { every: 0.3, rays: 16, reach: 520, open: [120, 380] as const, hall: 170, smooth: 0.35, around: { tiles: 30, step: 3 } },
+  /** Эхо: громкость отклика места (улица, простор, комната, коллектор); к далёким — ещё farWet, у выстрелов × gun. */
+  reverb: { gain: { street: 0.5, open: 0.55, room: 0.42, tunnel: 0.75 }, farWet: 0.4, gun: 1.5 },
+  /** Хлопок от ближайших стен слева и справа: задержка по расстоянию до них (min..max с), громкость, повторы. */
+  slap: { min: 0.035, max: 0.3, gain: 0.2, feedback: 0.22, cutoff: 2600 },
+  /**
+   * Отзвук выстрелов и взрывов (audio/GunEcho.ts): хлопок возвращается от дальних фасадов (walls: лучи по сторонам света,
+   * чуть вбок на spread рад, от from до reach px — ближе отвечает slap) и от склонов долины (hills) через 2d / soundSpeed,
+   * не позже max с. Громкость — gain × ref / (ref + d); срез cut Гц вдвое ниже за каждые fade px; again — доля, что
+   * вернётся ещё раз; pan — с какой стороны. gain — общая громкость, far — доля отзвука у раската вдали, indoor — сколько
+   * слышно в доме, retune — насколько должно измениться расстояние (доля), чтобы перестроиться. limit — отзвуки очереди
+   * прижимаются, чтобы не слиться в гул поверх самих выстрелов.
+   */
+  echo: {
+    gain: 1.05, far: 0.5, indoor: 0.15, retune: 0.12, max: 1.7,
+    limit: { threshold: -20, knee: 8, ratio: 5, attack: 0.01, release: 0.25 },
+    walls: { from: 230, reach: 1700, spread: 0.035, gain: 0.5, ref: 900, cut: 4200, fade: 1500, again: 0.12, pan: [0.75, -0.75, -0.25, 0.25] as const },
+    hills: { from: 700, gain: 0.7, ref: 1200, cut: 2400, fade: 3200, again: 0.2, pan: [-0.4, 0.4] as const },
   },
+  /** Громкий выстрел рядом (громче from) глушит фон: до доли low, возвращается за back с (так слышит ухо). */
+  duck: { from: 0.28, low: 0.25, attack: 0.012, hold: 0.22, back: 0.7 },
+  /** Ограничитель на выходе: залп десятка стволов не хрипит. */
+  limiter: { threshold: -13, knee: 10, ratio: 5, attack: 0.002, release: 0.18 },
+  /** Взрывы. */
+  blast: { gain: 1.6, far: 1.5, wet: 0.5 },
+  flash: { gain: 1.5, wet: 0.5 },
+  fireburst: { gain: 0.8, wet: 0.3 },
+  smokepop: { gain: 0.32, wet: 0.15 },
+  /** Мелкие звуки рядом (шаги, попадания, двери): громкость ref / (ref + d), дальше hear px не слышно. */
+  small: { ref: 110, hear: 520 },
+  /** Попадания пуль: в тело (в голову — ещё треск head, от урона heavyFrom — глухой удар heavy), в стену, рикошет (свист — с шансом chance, от железа — metal), в броню Легиона. */
+  hit: { flesh: 0.55, lethal: 1.3, head: 0.36, heavy: 0.22, heavyFrom: 30, wall: 0.36, wet: 0.2 },
+  ricochet: { gain: 0.16, chance: 0.16, metal: 0.5, delay: 0.012 },
+  armor: { gain: 0.42, whine: 0.2 },
   /**
-   * Пуля пролетела рядом с игроком: сверхзвуковой щелчок (crack, высокие частоты, crackDur с) и
-   * короткий свист (whistle Гц, падает за dur с); громче, чем ближе прошла (power — 0..1).
+   * Пуля мимо уха: у сверхзвуковых классов — щелчок (crack), у остальных — «фьють» (whizz); громче, чем ближе прошла
+   * (power 0..1).
    */
-  whiz: { crack: 0.9, crackDur: 0.012, whistle: 2600, dur: 0.16, gain: 0.38 },
+  whiz: { crack: 0.55, whizz: 0.3, supersonic: ['rifle', 'sniper', 'smg', 'pulse'] as readonly string[], silent: ['launcher'] as readonly string[] },
+  /** Ближний бой: взмах, кулак, дубинка, нож, блок, падение тела. */
+  melee: { swish: 0.15, punch: 0.42, baton: 0.46, slash: 0.4, clang: 0.2, thud: 0.28, heavy: 1.35, wet: 0.08 },
+  bodyfall: { gain: 0.38, delay: 0.36 },
+  /** Рывки: толчок, шарканье подката, приземление после нырка (через land с). Игрок выдохся — дышит ртом раз в pantEvery с. */
+  dash: { lunge: 0.2, slide: 0.3, dive: 0.34, land: 0.16, pant: 0.16, pantEvery: 1.05 },
+  /** Фотоаппарат следователя на месте преступления. */
+  shutter: 0.2,
   /**
-   * Рация: в начале передачи — «кшш» (шум в полосе band Гц, dur с), у Надзора ещё двойной писк beep Гц.
-   * Игроку из силового блока слышно все передачи (как в наушнике), остальным — ближе hear px.
+   * Шаги людей ближе hear px: громкость от walk (шаг) до run (бег), на корточках × crouch, свои × own, с выкладкой — до
+   * × 1 + load; не больше perSecond в секунду (дальние — первыми мимо). gear — шорох снаряжения на бегу, heavy — лязг брони
+   * Легиона; wet — чавканье в дождь с мокроты wetFrom.
    */
-  radio: { hear: 520, gain: 0.2, dur: 0.11, band: 1900, q: 1.4, beep: 1320, beepGain: 0.05, beepDur: 0.045, panWidth: 900 },
+  steps: { hear: 360, walk: 0.075, run: 0.17, crouch: 0.2, own: 0.75, load: 0.3, perSecond: 18, runFrom: 0.62, gear: 0.05, heavy: 0.13, wet: 0.05, wetFrom: 0.35, reverb: 0.1 },
+  /** Двери ближе hear px: раз в every с сверяются, не больше perSecond в секунду. */
+  doors: { hear: 360, every: 0.1, perSecond: 5, open: 0.11, close: 0.17, gate: 1.3, reverb: 0.16 },
   /**
-   * Фон улицы: ветер — шум через фильтр (cutoff Гц), громкость gain (ночью × nightMul, в
-   * канализации × sewerMul), порывы — медленная волна (gust — глубина, gustRate — рад/с); треск огня
-   * у бочек и костров ближе range px — щелчки rate в секунду вплотную, громкость gain.
+   * Рация: в начале передачи — «кшш», у Надзора ещё двойной писк beep Гц. Игроку из силового блока слышно все передачи
+   * (как в наушнике), остальным — ближе hear px.
+   */
+  radio: { hear: 520, gain: 0.11, beep: 1320, beepGain: 0.02, beepDur: 0.045 },
+  /**
+   * Фон: громкости петель. Ветер — ночью × night, в помещении × indoor, на открытом месте × open; город — гул за домами, к
+   * окраине тише; дождь на улице и по крыше; вода — по близости водохранилища и стока; коллектор; сверчки — ночью у зелени;
+   * огонь — ближе range px; корабль и вертолёт — до range px. every — как часто подправлять громкость, с.
    */
   ambient: {
-    wind: { cutoff: 420, gain: 0.05, nightMul: 1.5, sewerMul: 0.35, gust: 0.45, gustRate: 0.13 },
-    crackle: { range: 240, rate: 9, gain: 0.22, freq: [1400, 4200] as const, dur: [0.006, 0.022] as const },
-    /** Корабль Протектората над складом: низкий гул (шум + пила) — слышно до range px. */
-    ship: { range: 1400, gain: 0.16, cutoff: 260, hum: 46, humGain: 0.35 },
+    every: 0.12,
+    wind: { gain: 0.16, night: 1.25, open: 1.5, indoor: 0.22 },
+    city: { gain: 0.1, night: 0.6, open: 0.5, indoor: 0.5 },
+    rain: { gain: 0.4, indoor: 0.07, roof: 0.34, sewer: 0.12 },
+    water: { gain: 0.3 },
+    sewer: { gain: 0.2 },
+    crickets: { gain: 0.035, dark: 0.55, rain: 0.2 },
+    fire: { gain: 0.5, range: 260, burn: 340 },
+    ship: { gain: 0.3, range: 1500 },
+    heli: { gain: 0.75, range: 2600 },
+    /**
+     * Бар «Перекат»: пианино (мелодия меняется раз в turn с) и гомон слышны до range px, за стенами — × out и глухо (срез
+     * cut, Гц); звоны, крики и грохот — fx до hear px.
+     */
+    /** Приёмник, телевизор и пианино в квартирах: walls — сколько съедает глухая стена. */
+    home: { range: 300, walls: 0.75, radio: { gain: 0.16, cut: 2400 }, tv: { gain: 0.12, cut: 1800 }, piano: { gain: 0.26, cut: 9000 } },
+    tavern: { music: 0.3, chatter: 0.26, range: 620, out: 0.4, cut: 620, turn: 48, fx: 0.7, hear: 520 },
+    /** Птицы: днём (темнота ниже dark) и не в дождь, раз в every с, у зелени чаще × green; ворона — доля crow, у пустоши. */
+    birds: { dark: 0.4, rain: 0.15, every: [3.5, 13] as const, green: 2.2, gain: 0.07, crow: 0.1, dist: [120, 620] as const },
+    /** Капли в коллекторе: раз в every с. */
+    drip: { every: [0.35, 2.4] as const, gain: 0.12, dist: [40, 420] as const },
+    /** Гром после молнии: ближе near с до раската — сухой треск; в коллекторе × sewer. */
+    thunder: { gain: 0.85, near: 1.2, nearGain: 1.15, sewer: 0.3 },
   },
 } as const;

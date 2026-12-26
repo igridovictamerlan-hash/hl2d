@@ -305,9 +305,12 @@ const until = (sim: Sim, cond: () => boolean, secs: number): number => {
   return -1;
 };
 const brain = (c: Character) => c.brain as RebelBrain;
-/** Здоровый боец линии 0-го фронта на позиции (ранило или лежит — не годится для опытов с патронами). */
+/**
+ * Боец линии 0-го фронта на позиции, которого не уводит рана (лежит или ранен ниже COMBAT.woundedFraction с запасом — не годится
+ * для опытов с патронами). Царапины на подходе — обычное дело: требовать полного здоровья — ждать свежую смену.
+ */
 const seatedHolder = (sim: Sim): Character | undefined =>
-  sim.war.command.lineOf(sim.war.fronts[0]).find((c) => brain(c).lineHere && c.fit && c.health >= c.maxHealth * 0.9 && !c.downed);
+  sim.war.command.lineOf(sim.war.fronts[0]).find((c) => brain(c).lineHere && c.fit && c.health >= c.maxHealth * 0.5 && !c.downed);
 const inRoom = (sim: Sim, c: Character, pad = 0) => {
   const d = sim.war.dugouts.of(0)!;
   const ts = sim.map.tileSize;
@@ -718,6 +721,9 @@ describe('блиндаж: сбор перед наступлением и игр
     let near = 0;
     let total = 0;
     run(sim, 150, () => {
+      // Внешний двор взят — собираются уже в нём (RebelBrain.pickGather): считаем сбор до этого (раньше в счёт шли и
+      // сборы во дворе — доля зависела от того, как скоро пал внешний КПП).
+      if (sim.war.fronts[0]!.held >= 1) return;
       for (const c of sim.war.command.army) {
         const b = c.brain;
         if (!c.alive || !(b instanceof RebelBrain) || b.mode !== 'gather' || b.front !== 0 || b.goalAnchor < 0) continue;

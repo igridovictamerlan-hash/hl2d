@@ -1,6 +1,11 @@
 import type { GameMap } from './GameMap';
 import { buildAnchorWalk } from './connectivity';
 import { AI } from '../config/ai';
+import { SOLID, T } from './tiles';
+
+/** Восемь шагов по якорям: сначала прямые (0–3), затем диагонали (4–7). Порядок важен — от него зависит A*. */
+export const STEP_DX = [1, -1, 0, 0, 1, 1, -1, -1] as const;
+export const STEP_DY = [0, 0, 1, -1, 1, -1, 1, -1] as const;
 
 /**
  * Навигационная сетка «якорей» 2×2 тайла. Якорь (ax, ay) — это позиция центра персонажа
@@ -21,6 +26,21 @@ export class NavGrid {
   readonly walkable: number[] = [];
   /** Уровень якоря: 0 — город, 1 — канализация. Пути между уровнями — только через люки. */
   readonly level: Uint8Array;
+  /**
+   * Шаги из якоря (для A* и обходов): бит k — шаг (STEP_DX[k], STEP_DY[k]) возможен: сосед проходим, а по
+   * диагонали — ещё и оба прямых соседа (углы не срезаем). Считается заранее и обновляется в refresh — поиск не
+   * проверяет проходимость до 16 раз на каждый раскрытый узел. Шаг из u в v есть тогда и только тогда, когда есть
+   * обратный: маска симметрична.
+   */
+  readonly steps: Uint8Array;
+  /** Сдвиг индекса якоря на шаг k: STEP_DY[k]·w + STEP_DX[k]. */
+  readonly stepOff: Int32Array;
+  /**
+   * Тайлы карты (map.width × map.height), в окрестности 3×3 которых стен не бывает: ни твёрдых тайлов, ни дверей
+   * (дверь бывает заперта — тогда стена). Сглаживание пути не проверяет круг с центром в таком тайле
+   * (collision.segmentClear). Обновляется в refresh — после постановки блока (Game.refreshTile).
+   */
+  readonly openTiles: Uint8Array;
 
   constructor(readonly map: GameMap) {
     this.w = map.width - 1;
@@ -45,9 +65,46 @@ export class NavGrid {
         if (lr || ud) this.cost[i] = AI.narrowCost;
       }
     }
+    this.steps = new Uint8Array(this.w * this.h);
+    this.stepOff = Int32Array.from(STEP_DX, (dx, k) => STEP_DY[k] * this.w + dx);
+    this.updateSteps(0, 0, this.w - 1, this.h - 1);
+    this.openTiles = new Uint8Array(map.width * map.height);
+    this.updateOpen(0, 0, map.width - 1, map.height - 1);
   }
 
-  /** Пересчёт проходимости якорей в прямоугольнике тайлов (после запирания/отпирания двери). */
+  /** Пересчитать openTiles в прямоугольнике тайлов (включительно). */
+  private updateOpen(tx0: number, ty0: number, tx1: number, ty1: number): void {
+    const { width: mw, height: mh, tiles } = this.map;
+    const wall = (x: number, y: number) => {
+      const t = tiles[y * mw + x];
+      return SOLID[t] === 1 || t === T.DOOR;
+    };
+    for (let ty = Math.max(0, ty0); ty <= Math.min(mh - 1, ty1); ty++) {
+      for (let tx = Math.max(0, tx0); tx <= Math.min(mw - 1, tx1); tx++) {
+        let open = tx > 0 && ty > 0 && tx < mw - 1 && ty < mh - 1 ? 1 : 0;
+        for (let dy = -1; open && dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) if (wall(tx + dx, ty + dy)) open = 0;
+        this.openTiles[ty * mw + tx] = open;
+      }
+    }
+  }
+
+  /** Пересчитать маски шагов якорей в прямоугольнике (включительно). */
+  private updateSteps(ax0: number, ay0: number, ax1: number, ay1: number): void {
+    const w = this.w;
+    for (let ay = Math.max(0, ay0); ay <= Math.min(this.h - 1, ay1); ay++) {
+      for (let ax = Math.max(0, ax0); ax <= Math.min(w - 1, ax1); ax++) {
+        let m = 0;
+        for (let k = 0; k < 8; k++) {
+          if (!this.isWalkable(ax + STEP_DX[k], ay + STEP_DY[k])) continue;
+          if (k >= 4 && (!this.isWalkable(ax + STEP_DX[k], ay) || !this.isWalkable(ax, ay + STEP_DY[k]))) continue;
+          m |= 1 << k;
+        }
+        this.steps[ay * w + ax] = m;
+      }
+    }
+  }
+
+  /** Пересчёт проходимости якорей в прямоугольнике тайлов (после запирания/отпирания двери, постановки блока). */
   refresh(tx0: number, ty0: number, tx1: number, ty1: number): void {
     const map = this.map;
     for (let ay = Math.max(0, ty0 - 1); ay <= Math.min(this.h - 1, ty1); ay++) {
@@ -57,6 +114,9 @@ export class NavGrid {
         this.walk[ay * this.w + ax] = free ? 1 : 0;
       }
     }
+    // Маска шага зависит от якоря и его соседей (по диагонали — тоже соседей): поле на якорь шире.
+    this.updateSteps(tx0 - 2, ty0 - 2, tx1 + 1, ty1 + 1);
+    this.updateOpen(tx0 - 1, ty0 - 1, tx1 + 1, ty1 + 1);
   }
 
   /** Уровень точки мира (0 — город, 1 — канализация). */

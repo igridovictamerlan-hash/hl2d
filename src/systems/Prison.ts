@@ -1,4 +1,5 @@
 /** Описание системы — docs/prison.md. */
+import { about } from '../core/journal';
 import type { AiContext } from '../ai/AiContext';
 import type { Character } from '../entities/Character';
 import type { Vec2 } from '../core/math';
@@ -102,7 +103,10 @@ export class PrisonSystem {
   /** Армия идёт на тюрьму (а не на Управу); сколько сидело, когда решили. */
   rescue = false;
   private rescueFrom = 0;
-  readonly stats = { rescues: 0, freedByArmy: 0, freedByUnderground: 0, assaults: 0, armed: 0, armoryBroken: 0, intakes: 0, fromEvidence: 0 };
+  readonly stats = { rescues: 0, freedByArmy: 0, freedByUnderground: 0, assaults: 0, armed: 0, armoryBroken: 0, intakes: 0, fromEvidence: 0, transferred: 0 };
+  /** Этап: с какого времени повстанец сидит в камере тюрьмы. */
+  private readonly jailedSince = new Map<Character, number>();
+  private nextTransfer = 0;
 
   constructor(private readonly ctx: AiContext) {
     const { map, nav } = ctx;
@@ -321,7 +325,7 @@ export class PrisonSystem {
     this.ctx.law.confiscate(c);
     this.stats.intakes++;
     by?.say(this.ctx.rng.pick(PRISON.lines.intake), this.ctx.law.now, 2.5);
-    this.ctx.law.log(`Тюрьма Протектората: ${c.isPlayer ? 'вас оформили' : `${c.name} оформлен`} в приёмной — снимок, отпечатки, обыск; изъятое — в комнату улик.`, 'law');
+    this.ctx.law.log(`Тюрьма Протектората: ${c.isPlayer ? 'вас оформили' : `${c.name} оформлен`} в приёмной — снимок, отпечатки, обыск; изъятое — в комнату улик.`, 'law', about(c));
   }
 
   /** Оформление больше не нужно помнить (сел, освобождён, погиб). */
@@ -457,10 +461,41 @@ export class PrisonSystem {
     this.ctx.doors.setLocked(this.armoryDoor, locked);
   }
 
+  /**
+   * Этап (PRISON.transfer): в камерах тюрьмы больше keep повстанцев-NPC — того, кто сидит дольше всех (от after с),
+   * увозят из игры; на его место сторона наберёт нового (Roster.leave). Во время штурма тюрьмы — не увозят.
+   */
+  private transfer(): void {
+    const T = PRISON.transfer;
+    const now = this.ctx.law.now;
+    const held: Character[] = [];
+    for (const cell of this.ctx.law.prisonCells) {
+      for (const s of cell.slots) {
+        const c = s.occupant;
+        if (!c || !c.alive || c.isPlayer || c.faction !== 'rebel' || c.law.phase !== 'jailed') continue;
+        if (!this.jailedSince.has(c)) this.jailedSince.set(c, now);
+        held.push(c);
+      }
+    }
+    for (const c of [...this.jailedSince.keys()]) if (!held.includes(c)) this.jailedSince.delete(c);
+    if (now < this.nextTransfer || held.length <= T.keep || this.rescue || this.ctx.insurgency.ops.some((o) => o.kind === 'prison')) return;
+    this.nextTransfer = now + T.every;
+    let c = held[0];
+    for (const o of held) if (this.jailedSince.get(o)! < this.jailedSince.get(c)!) c = o;
+    if (now - this.jailedSince.get(c)! < T.after) return;
+    this.jailedSince.delete(c);
+    this.processed.delete(c);
+    this.ctx.law.release(c);
+    this.ctx.law.log(`Тюрьма Протектората: заключённый ${c.name} этапирован в Центр.`, 'law', about(c));
+    this.ctx.roster.leave(c);
+    this.stats.transferred++;
+  }
+
   update(): void {
     if (!this.present) return;
     this.updateArmoryDoor();
     for (const c of this.processed) if (!c.alive || c.law.phase === 'none' || c.law.phase === 'jailed') this.processed.delete(c);
+    this.transfer();
     const war = this.ctx.war;
     const R = PRISON.rescue;
     if (!war.cityPush) {

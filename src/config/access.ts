@@ -1,7 +1,7 @@
 import type { ZoneKind } from '../world/GameMap';
 
-/** Режимный объект: Управа (участок ВС), академия, склад, тюрьма. */
-export type AccessSite = 'nexus' | 'academy' | 'depot' | 'prison';
+/** Режимный объект: Управа (участок ВС), академия, склад, тюрьма, въездной КПП. */
+export type AccessSite = 'nexus' | 'academy' | 'depot' | 'prison' | 'entry';
 
 /**
  * Пропускной режим (systems/Access.ts): на режимный объект входят только по пропуску — сотрудники Протектората
@@ -20,8 +20,9 @@ export const ACCESS = {
     academy: ['academy'],
     depot: ['arsenal'],
     prison: ['prison'],
+    entry: ['entry'],
   } as Record<AccessSite, readonly ZoneKind[]>,
-  names: { nexus: 'Управа', academy: 'академия', depot: 'склад', prison: 'тюрьма' } as Record<AccessSite, string>,
+  names: { nexus: 'Управа', academy: 'академия', depot: 'склад', prison: 'тюрьма', entry: 'въездной КПП' } as Record<AccessSite, string>,
   /** Лоялистам — пропуск в канцелярию Управы. */
   minLoyalty: 40,
   onDuty: 420,

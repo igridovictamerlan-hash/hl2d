@@ -1,0 +1,20 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Оружие</title>
+  <style>
+    body { margin: 0; background: #8c8c8a; color: #161616; font: 15px "PT Sans Narrow", sans-serif; }
+    .grid { display: flex; flex-wrap: wrap; gap: 8px; padding: 10px; }
+    .card { background: #9b9b99; padding: 6px; }
+    .card div { font: 13px "PT Mono", monospace; padding-top: 3px; }
+    canvas { display: block; }
+  </style>
+</head>
+<body>
+  <!-- Лист оружия: npm run dev → http://localhost:5173/sheets/weapons.html?part=models|states|hands|fire|reload|hitbox -->
+  <main id="sheet" class="grid"></main>
+  <script type="module" src="/src/dev/weaponsSheet.ts"></script>
+</body>
+</html>

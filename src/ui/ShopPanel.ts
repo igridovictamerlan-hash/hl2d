@@ -14,6 +14,9 @@ export interface ShopHandlers {
   /** Есть ли у барыги позиция чёрного рынка (стволы и гранаты — только принесённые). */
   blackInStock(k: number): boolean;
   sell(id: ItemId): string | null;
+  /** Краденое на полке барыги: чьё и почём (systems/HotGoods); купить вещь n. */
+  hot?(): { n: number; id: ItemId; price: number; whose: string; mine: boolean }[];
+  buyHot?(n: number): string | null;
   /** Чья лавка проспекта: казённая точка ТС или частная (подпись и подсказка); null — без подписи. */
   owner?(street: StreetShop): { title: string; hint: string } | null;
 }
@@ -30,6 +33,8 @@ export class ShopPanel {
   private readonly money: HTMLElement;
   private readonly msg: HTMLElement;
   private sellSig = '';
+  private hotSig = '';
+  private readonly hotList: HTMLElement;
   kind: ShopKind = 'cwu';
   /** Лавка или ларёк проспекта (kind = 'street'). */
   street: StreetShop | null = null;
@@ -40,10 +45,11 @@ export class ShopPanel {
     this.el.className = 'shop panel';
     this.el.hidden = true;
     this.el.innerHTML = `<div class="inv-head"><span data-title></span><button class="role-close" title="Закрыть">×</button></div>
-      <div class="shop-money"></div><div class="inv-list" data-buy></div><div class="inv-list shop-sell" data-sell></div><div class="shop-msg"></div>`;
+      <div class="shop-money"></div><div class="inv-list shop-hot" data-hot hidden></div><div class="inv-list" data-buy></div><div class="inv-list shop-sell" data-sell></div><div class="shop-msg"></div>`;
     this.title = this.el.querySelector('[data-title]')!;
     this.list = this.el.querySelector('[data-buy]')!;
     this.sellList = this.el.querySelector('[data-sell]')!;
+    this.hotList = this.el.querySelector('[data-hot]')!;
     this.money = this.el.querySelector('.shop-money')!;
     this.msg = this.el.querySelector('.shop-msg')!;
     parent.appendChild(this.el);
@@ -61,6 +67,10 @@ export class ShopPanel {
         const s = ECONOMY.blackMarket.stock[Number(b.dataset.black)];
         err = this.h.buyBlack(Number(b.dataset.black));
         done = `Куплено: ${ITEMS[s.id].name}${s.qty > 1 ? ` ×${s.qty}` : ''}.`;
+      } else if (b.dataset.hotbuy) {
+        const q = this.h.hot?.().find((o) => o.n === Number(b.dataset.hotbuy));
+        err = this.h.buyHot?.(Number(b.dataset.hotbuy)) ?? null;
+        done = q ? `Куплено: ${ITEMS[q.id].name}.` : '';
       } else if (b.dataset.sell) {
         const id = b.dataset.sell as ItemId;
         err = this.h.sell(id);
@@ -79,7 +89,8 @@ export class ShopPanel {
     this.isOpen = true;
     this.el.hidden = false;
     this.msg.textContent = '';
-    this.sellSig = '';
+    this.sellSig = this.hotSig = '';
+    this.hotList.hidden = true;
     this.el.classList.toggle('black', kind === 'black');
     if (kind === 'cwu' || kind === 'street') {
       const owner = kind === 'street' && street ? this.h.owner?.(street) ?? null : null;
@@ -129,6 +140,7 @@ export class ShopPanel {
       this.sellList.hidden = true;
       return;
     }
+    this.hotGoods();
     const sellable = p.inventory.slots.filter((s) => ECONOMY.blackMarket.sell[s.id] !== undefined);
     const sig = sellable.map((s) => `${s.id}:${s.qty}`).join(',');
     if (sig === this.sellSig) return;
@@ -138,6 +150,21 @@ export class ShopPanel {
       '<div class="inv-sub">СКУПКА</div>' +
       sellable
         .map((s) => `<div class="inv-row"><div><b>${ITEMS[s.id].name}</b>${s.qty > 1 ? ` ×${s.qty}` : ''}</div><button data-sell="${s.id}">+${ECONOMY.blackMarket.sell[s.id]} ток.</button></div>`)
+        .join('');
+  }
+
+  /** Краденое: своё — первым. */
+  private hotGoods(): void {
+    const list = this.h.hot?.() ?? [];
+    const sig = list.map((q) => `${q.n}${q.mine}`).join();
+    if (sig === this.hotSig) return;
+    this.hotSig = sig;
+    this.hotList.hidden = !list.length;
+    this.hotList.innerHTML =
+      '<div class="inv-sub">КРАДЕНОЕ</div>' +
+      [...list]
+        .sort((a, b) => Number(b.mine) - Number(a.mine))
+        .map((q) => `<div class="inv-row${q.mine ? ' active' : ''}"><div><b>${ITEMS[q.id].name}</b><div class="inv-desc">${q.whose}</div></div><button data-hotbuy="${q.n}">${q.price} ток.</button></div>`)
         .join('');
   }
 }

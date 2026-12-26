@@ -1,4 +1,6 @@
 /** Описание системы — docs/underground.md. */
+import { SURVEILLANCE } from '../config/surveillance';
+import { UNDERWORLD } from '../config/underworld';
 import { ECONOMY } from '../config/economy';
 import type { Character } from '../entities/Character';
 import type { Dwelling } from './Housing';
@@ -15,7 +17,8 @@ import { poiWorld } from './Population';
 import { spawnRole } from './Roster';
 import { ROSTER } from '../config/roster';
 import { REBEL_UNIT, FACTIONS, CP_UNIT, cpUnit } from '../config/factions';
-import { CP_KITS } from '../config/uniforms';
+import { cpKitIds } from '../entities/agentKit';
+import { lookSeed } from '../entities/lookSeed';
 import { UndergroundBrain } from '../ai/brains/UndergroundBrain';
 import { AgentBrain } from '../ai/brains/AgentBrain';
 import { HiredGunBrain } from '../ai/brains/HiredGunBrain';
@@ -24,10 +27,12 @@ import { CpBrain } from '../ai/brains/CpBrain';
 import { OtaBrain } from '../ai/brains/OtaBrain';
 import { RebelBrain } from '../ai/brains/RebelBrain';
 import { PRISON } from '../config/prison';
+import { REAR } from '../config/uprising';
 import type { Wallet } from './Ledger';
 import { isArmy } from './Prison';
-import { cpCoverOf, dressPieces, wear } from './Gear';
+import { cpCoverOf, dressPieces, isUniform, stripAll, wear } from './Gear';
 import { randomAnchorAround, zoneIds } from '../ai/destinations';
+import { T } from '../world/tiles';
 import type { Convoy } from './Arsenal';
 
 /** Текущая операция подпольщиков в городе. */
@@ -198,6 +203,46 @@ export class InsurgencySystem {
     }
   }
 
+  /** Ячейки подполья (SURVEILLANCE.cell человек): номер ячейки подпольщика или спецагента. */
+  private readonly cells = new Map<Character, number>();
+
+  /** Ячейка (назначается при первом обращении — туда, где меньше своих). */
+  cellOf(c: Character): number {
+    let id = this.cells.get(c);
+    if (id !== undefined) return id;
+    const count = new Map<number, number>();
+    for (const [o, k] of this.cells) if (o.alive && o !== c) count.set(k, (count.get(k) ?? 0) + 1);
+    id = -1;
+    let best = SURVEILLANCE.cell;
+    for (const [k, n] of count) {
+      if (n < best) {
+        best = n;
+        id = k;
+      }
+    }
+    if (id < 0) id = count.size ? Math.max(...count.keys()) + 1 : 0;
+    this.cells.set(c, id);
+    return id;
+  }
+
+  /** Свои по ячейке (живые, кроме c). */
+  cellmates(c: Character): Character[] {
+    const id = this.cellOf(c);
+    return [...this.garrison, ...this.agents].filter((o) => o !== c && o.alive && this.cellOf(o) === id);
+  }
+
+  /** Свободные — так, чтобы за первым шли свои по ячейке (на дело идут своей ячейкой). */
+  private byCell(list: Character[]): Character[] {
+    if (list.length < 2) return list;
+    const id = this.cellOf(list[0]);
+    return [list[0], ...list.slice(1).filter((o) => this.cellOf(o) === id), ...list.slice(1).filter((o) => this.cellOf(o) !== id)];
+  }
+
+  /** Ячейки включены (наружка) — состав группы по ячейке, иначе как раньше. */
+  private cellsOn(list: Character[]): Character[] {
+    return this.ctx.surveillance?.enabled ? this.byCell(list) : list;
+  }
+
   /** Раскололся ли подпольщик на допросе (его больше не допрашивают). */
   brokeUnder(c: Character): boolean {
     return this.questioning.get(c)?.broke ?? false;
@@ -238,8 +283,7 @@ export class InsurgencySystem {
   /** Новая личина (горожанин или рабочий ТС): при появлении и после возвращения в схрон. С ней — чистые документы. */
   giveCover(c: Character): void {
     c.disguised = true;
-    c.law.wanted = false;
-    c.hostile = false;
+    this.ctx.law.conceal(c);
     const cwu = this.ctx.rng.chance(PARTISANS.cwuCoverShare);
     this.ctx.combat.equip(c, null);
     // Есть чужой паспорт — личина по нему (имя, работа); нет — просто горожанин или ТС (проверка документов выдаст).
@@ -270,14 +314,23 @@ export class InsurgencySystem {
     return g;
   }
 
-  /** Место для второго/третьего в группе: кольцо ring якорей вокруг p, в городе. */
-  groupSpot(p: Vec2, ring: readonly [number, number]): Vec2 {
+  /**
+   * Место для второго/третьего в группе: кольцо ring якорей вокруг p, в городе; open — только под открытым небом
+   * (не в доме: чужой дом заперт — путь туда не строится, боец так и стоит у люка).
+   */
+  groupSpot(p: Vec2, ring: readonly [number, number], open = false): Vec2 {
     const { ctx } = this;
     for (let k = 0; k < 8; k++) {
       const a = randomAnchorAround(p, ctx, ring[0], ring[1], zoneIds(ctx, INSURGENCY.ambushAvoidZones));
-      if (a >= 0 && ctx.map.levelAt(ctx.nav.worldX(a), ctx.nav.worldY(a)) === 'city') return { x: ctx.nav.worldX(a), y: ctx.nav.worldY(a) };
+      if (a >= 0 && ctx.map.levelAt(ctx.nav.worldX(a), ctx.nav.worldY(a)) === 'city' && (!open || this.openAir(a))) return { x: ctx.nav.worldX(a), y: ctx.nav.worldY(a) };
     }
     return p;
+  }
+
+  /** Якорь под открытым небом: не комната, не двор под крышей, не дверь (тайл под центром якоря). */
+  private openAir(a: number): boolean {
+    const t = this.ctx.map.tileAt(this.ctx.nav.ax(a) + 1, this.ctx.nav.ay(a) + 1);
+    return t !== T.INTERIOR && t !== T.COURTYARD && t !== T.DOOR;
   }
 
   /** Дозорный заметил ВС — вся группа уходит. */
@@ -341,7 +394,14 @@ export class InsurgencySystem {
     // Патруль у района банды — чаще (PARTISANS.hunt.nearGang): тогда на дело пойдут и бандиты.
     const seek = GANGS.ops.hunt.seek * 0.8;
     const byGang = out.filter((o) => ctx.gangs.gangs.some((g) => Math.hypot(g.hq.x - o.x, g.hq.y - o.y) < seek));
-    return byGang.length && ctx.rng.chance(PARTISANS.hunt.nearGang) ? ctx.rng.pick(byGang) : ctx.rng.pick(out);
+    const pool = byGang.length && ctx.rng.chance(PARTISANS.hunt.nearGang) ? byGang : out;
+    // Патруль там, где ВС меньше (не у других патрулей, на отшибе) — systems/Underworld.
+    if (ctx.underworld?.enabled) {
+      const uw = ctx.underworld;
+      const w = (o: Character) => uw.watched(o.x, o.y);
+      return uw.rng.pick([...pool].sort((a, b) => w(a) - w(b)).slice(0, 3));
+    }
+    return ctx.rng.pick(pool);
   }
 
   /**
@@ -371,9 +431,13 @@ export class InsurgencySystem {
   startHunt(prey: Character | null = null): Operation | null {
     const { ctx } = this;
     const H = PARTISANS.hunt;
-    const free = this.idle().filter((c) => c.disguised && !c.law.wanted);
+    const free = this.cellsOn(this.idle().filter((c) => c.disguised && !c.law.wanted));
     if (!free.length) return null;
-    const agents = this.agents.filter((a) => a.alive && !a.isPlayer && a.brain instanceof AgentBrain && a.brain.mode === 'base' && a.law.phase === 'none' && !a.law.wanted).slice(0, H.agents);
+    const lead = free[0];
+    const agents = this.agents
+      .filter((a) => a.alive && !a.isPlayer && a.brain instanceof AgentBrain && a.brain.mode === 'base' && a.law.phase === 'none' && !a.law.wanted)
+      .sort((a, b) => (ctx.surveillance?.enabled ? Number(this.cellOf(b) === this.cellOf(lead)) - Number(this.cellOf(a) === this.cellOf(lead)) : 0))
+      .slice(0, H.agents);
     const team = [...free.slice(0, H.size[1] - agents.length), ...agents].slice(0, H.size[1]);
     if (team.length < H.size[0]) return null;
     const p = prey ?? this.huntPrey();
@@ -593,7 +657,7 @@ export class InsurgencySystem {
       return { free: alive.filter((c) => !inCustody(c)).length, all: alive.length + ctx.roster.pending(kind) };
     };
     if (this.time >= this.nextRecruit) {
-      this.nextRecruit = this.time + R.every;
+      this.nextRecruit = this.time + (ctx.rearWar?.active ? REAR.recruit.partisan : R.every);
       const n = count(this.garrison, 'partisan');
       if (n.free < ROSTER.partisans && n.all < ROSTER.partisans + R.extra) {
         const c = spawnRole(ctx, { kind: 'partisan', faction: 'rebel', profession: 'partisan', division: null, rank: REBEL_UNIT.partisan, kit: 'rebel_partisan' });
@@ -604,7 +668,7 @@ export class InsurgencySystem {
       }
     }
     if (this.time >= this.nextAgentRecruit) {
-      this.nextAgentRecruit = this.time + R.agentEvery;
+      this.nextAgentRecruit = this.time + (ctx.rearWar?.active ? REAR.recruit.agent : R.agentEvery);
       const n = count(this.agents, 'agent');
       if (n.free < ROSTER.agents && n.all < ROSTER.agents + R.agentExtra) {
         const c = spawnRole(ctx, { kind: 'agent', faction: 'rebel', profession: 'spec_agent', division: null, rank: REBEL_UNIT.agent, kit: 'spec_agent' });
@@ -637,7 +701,7 @@ export class InsurgencySystem {
     const last = this.armedAt.get(b) ?? -1e9;
     return (
       b.alive && b.faction === 'citizen' && b.profession === 'bandit' && b.law.phase === 'none' && !b.isPlayer &&
-      !(b.brain instanceof HiredGunBrain) && this.time - last > PARTISANS.hired.time[1] && this.ctx.map.levelAt(b.x, b.y) === 'city'
+      !(b.brain instanceof HiredGunBrain) && !b.brain?.contract && this.time - last > PARTISANS.hired.time[1] && this.ctx.map.levelAt(b.x, b.y) === 'city'
     );
   }
 
@@ -666,8 +730,8 @@ export class InsurgencySystem {
   /** Начать операцию (или принудительно — для тестов и отладки). */
   startOperation(kind?: Operation['kind']): Operation | null {
     const { ctx } = this;
-    // На дело — только под личиной и не в розыске (раскрытый ждёт в схроне новых документов).
-    const free = this.idle().filter((c) => c.disguised && !c.law.wanted);
+    // На дело — только под личиной и не в розыске (раскрытый ждёт в схроне новых документов); своей ячейкой.
+    const free = this.cellsOn(this.idle().filter((c) => c.disguised && !c.law.wanted));
     if (free.length < 1) return null;
     const c = free[0];
     const brain = c.brain as UndergroundBrain;
@@ -738,7 +802,9 @@ export class InsurgencySystem {
     } else if (type === 'sabotage') {
       const nodes = ctx.economy.nodes.filter((n) => !n.broken);
       if (!nodes.length) return null;
-      const node = ctx.rng.pick(nodes);
+      // Узел там, где патрули бывают реже (systems/Underworld): из нескольких случайных — наименее присмотренный.
+      const uw = ctx.underworld?.enabled ? ctx.underworld : null;
+      const node = uw ? uw.leastWatched(Array.from({ length: UNDERWORLD.op.tries }, () => uw.rng.pick(nodes)))! : ctx.rng.pick(nodes);
       const n = Math.min(free.length, ctx.rng.int(INSURGENCY.sabotageTeam[0], INSURGENCY.sabotageTeam[1]));
       const team = free.slice(0, n);
       // Первый ломает узел, остальные — дозор вокруг: заметили ВС — «шухер», все уходят.
@@ -925,9 +991,10 @@ export class InsurgencySystem {
     const P = PRISON.assault;
     const avoid = zoneIds(ctx, INSURGENCY.ambushAvoidZones);
     let center: Vec2 = gate;
+    // Сбор — на улице у ворот: в доме (заперт) группа не соберётся — сигнал только по ожиданию, издалека.
     for (let k = 0; k < 10; k++) {
       const a = randomAnchorAround(gate, ctx, P.gather[0], P.gather[1], avoid);
-      if (a >= 0 && ctx.map.levelAt(ctx.nav.worldX(a), ctx.nav.worldY(a)) === 'city') {
+      if (a >= 0 && ctx.map.levelAt(ctx.nav.worldX(a), ctx.nav.worldY(a)) === 'city' && this.openAir(a)) {
         center = { x: ctx.nav.worldX(a), y: ctx.nav.worldY(a) };
         break;
       }
@@ -935,7 +1002,7 @@ export class InsurgencySystem {
     this.jailbreakAt = this.time;
     const g = this.formGroup('prison', team, center, 'cover');
     team.forEach((c, k) => {
-      const spot = k === 0 ? center : this.groupSpot(center, [1, 3]);
+      const spot = k === 0 ? center : this.groupSpot(center, [1, 3], true);
       // Из схрона — автомат с патронами, гранаты, бронежилет под куртку и шлем.
       const A = PARTISANS.ambush;
       if (!c.inventory.has(A.weapon)) {
@@ -1028,6 +1095,8 @@ export class InsurgencySystem {
     if (!out.length) return null;
     // Идти через полгорода под личиной — много проверок: из двух случайных мест — ближнее к люку.
     const hatch = (p: Vec2) => Math.min(...ctx.map.hatches.map((h) => Math.hypot(h.city.x - p.x, h.city.y - p.y)));
+    // Где патрули бывают реже (systems/Underworld) — туда.
+    if (ctx.underworld?.enabled) return ctx.underworld.leastWatched(out);
     const a = ctx.rng.pick(out);
     const b = ctx.rng.pick(out);
     return ctx.map.hatches.length && hatch(b) < hatch(a) ? b : a;
@@ -1038,15 +1107,20 @@ export class InsurgencySystem {
    * видели, — иначе по спецагенту в форме стреляли бы сразу.
    */
   dressAs(c: Character, corpse: Corpse): void {
+    // Опознан ряженым недавно (Код 7, этап Б) — форма не поможет: его ищут в лицо.
+    if (this.ctx.codeSeven?.burnedNow(c)) {
+      if (c.isPlayer) this.ctx.bus.emit('log', { text: 'Вас только что опознали в форме ВС — переодевание не поможет, ищут в лицо.', kind: 'law' });
+      return;
+    }
     corpse.stripped = true;
+    stripAll(corpse.dress, isUniform);
     c.disguised = true;
-    c.law.wanted = false;
-    c.hostile = false;
+    this.ctx.law.conceal(c);
     c.cover = { faction: corpse.faction, rank: corpse.rank, profession: corpse.profession, name: corpse.name };
     // Игрок надевает форму убитого по частям — настоящими вещами (снимет каску и противогаз — маскировка спадёт).
     // NPC-агент — как прежде, личиной без вещей.
     if (c.isPlayer && corpse.faction === 'cp') {
-      const ids = CP_KITS[cpUnit(corpse.rank).unit];
+      const ids = cpKitIds(cpUnit(corpse.rank).unit, lookSeed(corpse.pid));
       if (ids.length) {
         corpse.loot = corpse.loot.filter((s) => !(ids as readonly string[]).includes(s.id));
         dressPieces(c, ids);
@@ -1076,11 +1150,11 @@ export class InsurgencySystem {
       return 'Форма ВС снята не вся — за стражника вас больше не примут.';
     }
     if (!unit || (c.disguised && c.cover?.faction === 'cp')) return null;
+    if (this.ctx.codeSeven?.burnedNow(c)) return 'Вас только что опознали в форме ВС — за стражника вас не примут.';
     // Только что видели в бою — форма не поможет (как у маскировки партизана).
     if (this.ctx.combat.now - Math.max(c.lastHurt, c.lastFired) < PARTISANS.coverAfterFight) return null;
     c.disguised = true;
-    c.law.wanted = false;
-    c.hostile = false;
+    this.ctx.law.conceal(c);
     c.cover = { faction: 'cp', rank: CP_UNIT[unit], profession: null, name: null, worn: true };
     return `Вы в форме ВС (${cpUnit(CP_UNIT[unit]).name.toLowerCase()}): для стражи — свой, розыск снят; выдаст только убийство.`;
   }
@@ -1111,11 +1185,11 @@ export class InsurgencySystem {
     corpse.stripped = true;
     const clothes = corpse.loot.filter((s) => ITEMS[s.id].gear?.cloth).map((s) => s.id as GearId);
     corpse.loot = corpse.loot.filter((s) => !ITEMS[s.id].gear?.cloth);
+    stripAll(corpse.dress, (id) => !!ITEMS[id].gear?.cloth);
     dressPieces(c, clothes);
     const text = this.takePassport(c, corpse);
     c.disguised = true;
-    c.law.wanted = false;
-    c.hostile = false;
+    this.ctx.law.conceal(c);
     this.ctx.combat.equip(c, null);
     c.cover = { faction: pp.faction, rank: 0, profession: pp.profession ?? 'citizen', name: pp.name };
     return `${text} Вы в его одежде: для ВС вы ${pp.name}.`;
@@ -1204,14 +1278,24 @@ export class InsurgencySystem {
           q.broke = true;
           this.stats.broke++;
           p.say(ctx.rng.pick(PARTISANS.lines.broke), now, 3);
-          // Выдал личину другого подпольщика (или спецагента) — того, кто сейчас в схроне (кто на деле, того
-          // пленный не знает, где искать): в следующий раз его узнают в лицо.
-          const other = [...this.garrison, ...this.agents].find((o) => o !== p && o.alive && o.disguised && o.law.phase === 'none' && !onJob(o));
-          if (other) {
-            other.disguised = false;
-            other.cover = null;
-            ctx.law.declare(other, 'rebel');
-            ctx.law.log(`Допрос: пленный выдал подпольщика — ${other.name} объявлен(а) в розыск.`, 'radio');
+          // Наружка (systems/Surveillance): пленный знает только свою ячейку — выдаёт личины своих; их не берут, а
+          // ведут, чтобы выйти на связи.
+          const sv = ctx.surveillance?.enabled ? ctx.surveillance : null;
+          if (sv) {
+            const mates = this.cellmates(p).filter((o) => o.disguised && !o.law.wanted && o.law.phase === 'none');
+            let n = 0;
+            for (const o of mates) if (sv.open(o, 'допрос')) n++;
+            if (n) ctx.law.log(`Допрос: пленный выдал свою ячейку (${n}) — наружное наблюдение.`, 'radio');
+          } else {
+            // Выдал личину другого подпольщика (или спецагента) — того, кто сейчас в схроне (кто на деле, того
+            // пленный не знает, где искать): в следующий раз его узнают в лицо.
+            const other = [...this.garrison, ...this.agents].find((o) => o !== p && o.alive && o.disguised && o.law.phase === 'none' && !onJob(o));
+            if (other) {
+              other.disguised = false;
+              other.cover = null;
+              ctx.law.declare(other, 'rebel');
+              ctx.law.log(`Допрос: пленный выдал подпольщика — ${other.name} объявлен(а) в розыск.`, 'radio');
+            }
           }
         }
       }
@@ -1331,9 +1415,12 @@ export class InsurgencySystem {
     if (!this.base) return;
     if (this.paused) return;
     this.recruit();
-    this.updateMuster();
+    // Красный код, подполье в тылу ВС (RearWar): обычные операции, вылазки и сборы ждут отбоя.
+    const rear = !!this.ctx.rearWar?.active;
+    if (rear) this.musterUntil = -1;
+    else this.updateMuster();
     // Вылазки: убежище живёт — ходят по тоннелям, на рынок, наверх через люки (на сборе — нет).
-    if (this.time >= this.nextOuting && !this.mustering) {
+    if (this.time >= this.nextOuting && !this.mustering && !rear) {
       this.nextOuting = this.time + ctx.rng.range(INSURGENCY.outingEvery[0], INSURGENCY.outingEvery[1]);
       this.startOuting();
     }
@@ -1357,7 +1444,7 @@ export class InsurgencySystem {
       this.ops.splice(i, 1);
       if (this.op === op) this.op = null;
     }
-    if (this.time >= this.nextOp && !this.mustering) {
+    if (this.time >= this.nextOp && !this.mustering && !rear) {
       this.nextOp = this.time + (this.startOperation() ? ctx.rng.range(INSURGENCY.opEvery[0], INSURGENCY.opEvery[1]) : 10);
     }
   }

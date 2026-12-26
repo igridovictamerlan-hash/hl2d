@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Пробы стилей пешек</title>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Oswald:wght@600&family=PT+Mono&family=PT+Sans+Narrow&display=swap">
+  <style>
+    body { margin: 0; background: #23211e; color: #e8e2d4; font: 15px "PT Sans Narrow", sans-serif; }
+    section { padding: 14px 18px 20px; border-bottom: 2px solid #3a3631; }
+    h2 { font: 600 24px Oswald, sans-serif; margin: 0 0 4px; }
+    p { margin: 0 0 10px; color: #cfc6b4; max-width: 900px; }
+    .card { background: #2e2b27; padding: 5px; margin-bottom: 8px; width: fit-content; max-width: 100%; overflow-x: auto; }
+    .card div { font: 13px "PT Mono", monospace; color: #cfc6b4; padding-top: 3px; }
+    canvas { display: block; }
+    nav { position: sticky; top: 0; z-index: 1; display: flex; flex-wrap: wrap; gap: 4px 14px; padding: 8px 18px; background: #1b1a17; border-bottom: 2px solid #3a3631; }
+    nav a { color: #d9b97a; text-decoration: none; font: 14px "PT Sans Narrow", sans-serif; }
+    nav a:hover { text-decoration: underline; }
+    section { scroll-margin-top: 64px; }
+  </style>
+</head>
+<body>
+  <!-- Пробы стилей пешек: npm run dev → http://localhost:5173/sheets/style-trials.html. Пробел — пауза шага. -->
+  <main id="sheet"></main>
+  <script type="module" src="/src/dev/styleTrialsSheet.ts"></script>
+</body>
+</html>

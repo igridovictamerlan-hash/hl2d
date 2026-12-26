@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // Скриншот игры: node .claude/skills/playtest/scripts/shot.cjs --out /tmp/a.png [--seed 12345] [--at 192,162 | --poi plaza_center]
-//   [--hour 13] [--zoom 0..3] [--wait 3] [--level crowd | --npcs 40] [--role citizen] [--nofog] [--nohud | --nolog] [--width 1280 --height 800]
+//   [--hour 13] [--zoom 0.62..3] [--wait 3] [--level crowd | --npcs 40] [--role citizen] [--nofog] [--nohud | --nolog] [--width 1280 --height 800]
 //   [--js "game.camera.cycleZoom()"]  — выполнить в странице перед снимком (window.game доступен как game).
 // Печатает, где стоял игрок, и ошибки страницы (если были). Несколько снимков одного города — --shots "x,y,hour;x,y,hour".
 const { parseArgs, openGame, placePlayer, setHour } = require('./lib.cjs');
@@ -28,7 +28,7 @@ const { parseArgs, openGame, placePlayer, setHour } = require('./lib.cjs');
       }
       const where = await placePlayer(page, { at, poi: a.poi });
       if (hour !== undefined) await setHour(page, hour);
-      if (k === 0 && a.zoom) await page.evaluate((n) => { for (let i = 0; i < n; i++) window.game.camera.cycleZoom(); }, Number(a.zoom));
+      if (k === 0 && a.zoom) await page.evaluate((k) => window.game.camera.setZoom(k), Number(a.zoom));
       if (a.js) await page.evaluate((code) => { const game = window.game; return eval(code); }, String(a.js));
       await page.waitForTimeout(Number(a.wait ?? 3) * 1000);
       // За ожидание часы ушли вперёд (игровой час ≈ 45 с): свет и часы HUD — ровно на заданный час.

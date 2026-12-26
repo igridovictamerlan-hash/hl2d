@@ -59,7 +59,9 @@ describe('постоянный состав', () => {
     spawnPopulation(sim.ctx, 20);
     const army = sim.war.command.army;
     const count = (prof: string) => army.filter((c) => c.profession === prof).length;
-    for (const [prof, n] of [...ROSTER.army, ...ROSTER.hydra]) expect(count(prof)).toBe(n);
+    const want = new Map<string, number>();
+    for (const [prof, n] of [...ROSTER.army, ...ROSTER.armyExtra, ...ROSTER.hydra]) want.set(prof, (want.get(prof) ?? 0) + n);
+    for (const [prof, n] of want) expect(count(prof)).toBe(n);
     expect(sim.war.command.leader?.maxHealth).toBe(250);
     expect(sim.war.command.leader?.name).toBe(ROSTER.leaderName);
     for (const c of army) expect(zoneKind(sim, c.x, c.y)).toBe('rebel_camp');
@@ -341,7 +343,10 @@ describe('прорыв и уличная жизнь', () => {
     expect(block.length).toBeGreaterThanOrEqual(3);
     for (const c of block) {
       const p = (c.brain as CpBrain).rally!;
-      expect(Math.hypot(p.x - f.apron.x, p.y - f.apron.y)).toBeLessThanOrEqual(WAR.blockade.radius[1]);
+      const away = [f.apron, ...f.cityExits].map((e) => Math.hypot(p.x - e.x, p.y - e.y));
+      // У своего выхода, но ни под одной дверью.
+      expect(Math.min(...away)).toBeLessThanOrEqual(WAR.blockade.radius[1]);
+      expect(Math.min(...away)).toBeGreaterThanOrEqual(WAR.blockade.radius[0]);
     }
     // КПП отбит — заслон снимается.
     f.held = 0;

@@ -1,6 +1,6 @@
 /** Законы Верхнеречье и работа ВС. Время — секунды, расстояния — px, деньги — токены. */
 /** Статья розыска (LAW.wanted.charges). */
-export type WantedCharge = 'flight' | 'informed' | 'fraud' | 'theft' | 'riot' | 'assault' | 'escape' | 'sabotage' | 'fugitive' | 'murder' | 'attackCp' | 'rebel';
+export type WantedCharge = 'flight' | 'informed' | 'fraud' | 'theft' | 'riot' | 'assault' | 'kidnap' | 'escape' | 'sabotage' | 'fugitive' | 'murder' | 'attackCp' | 'rebel';
 
 /**
  * Паспорта вместо CID (systems/Passports.ts). Отметка о работе: jobs — слова, citizenJobs — профессии горожан, что пишут
@@ -33,7 +33,24 @@ export const LAW = {
    * тревога патрулям квартала (не чаще alarmEvery с на человека). Патрульный, услышавший выстрел не
    * Протектората ближе hear px в городе, поднимает тревогу (не чаще shotAlarmEvery с).
    */
-  armed: { firedWithin: 6, alarmEvery: 30, hear: 520, shotAlarmEvery: 20 },
+  /**
+   * Вооружённый на улице: «Оружие на землю!» (CpBrain.armedSeen) — житель прячет ствол с шансом comply × (1,2 −
+   * смелость); не убрал за warn с у ВС на глазах — враг, огонь. Не видели дольше warnGap с — требование заново.
+   */
+  armed: {
+    firedWithin: 6,
+    alarmEvery: 30,
+    hear: 520,
+    shotAlarmEvery: 20,
+    warn: 6,
+    warnGap: 4,
+    comply: 0.55,
+    lines: {
+      drop: ['Оружие на землю!', 'Брось ствол! Живо!', 'Ствол на землю, руки!'],
+      comply: ['Всё, всё, убрал!', 'Спокойно, начальник…'],
+      fire: ['Не бросил — огонь!', 'Вооружён, не подчиняется — огонь!'],
+    },
+  },
   /**
    * Прочёсывание по тревоге (состояние hunt ВС): не толпой в одну точку — каждый берёт свою точку в
    * radius якорей вокруг последнего известного места, не ближе spacing px к точкам других, стоит там
@@ -44,10 +61,12 @@ export const LAW = {
   escortWait: 110,
   /**
    * Конвой «за локоть» (LawSystem.escortHold): задержанный идёт впереди конвоира — на ahead px по ходу и side px вбок,
-   * руки в наручниках за спиной; конвоир держит его за руку. Догоняет точку со скоростью конвоира + catchUp × отставание;
+   * руки в наручниках за спиной; конвоир держит его за руку. Держит точку со скоростью конвоира + catchUp × отставание
+   * (не быстрее speed); ход конвоира сглажен (turn, 1/с, не быстрее spin рад/с): на повороте обходит дугой. Конвоир встал —
+   * ближе stop px встаёт;
    * отстал дальше maxGap px (затор, угол) — идёт следом по пути, как прежде.
    */
-  escortHold: { ahead: 15, side: 6, catchUp: 3, maxGap: 70, speed: [40, 150] as const },
+  escortHold: { ahead: 11, side: { x: 7, y: 4 }, catchUp: 3, maxGap: 70, speed: 150, turn: 7, spin: 6, stop: 4 },
   /**
    * Быстрее этого — «бег», нарушение, если видит ВС (между шагом и бегом игрока, CHARACTER). От него же — «быстрый шаг»
    * NPC (укрыться, к своим, не попасться): шаг замедлили, а границу — нет, иначе быстрый шаг подпольщика стал бы бегом.
@@ -75,10 +94,17 @@ export const LAW = {
   /** С какого расстояния ВС говорит с задержанным и проверяет. */
   talkDistance: 40,
   checkTime: 1.6,
-  /** Игрок, которому приказали стоять, может сдвинуться не дальше — иначе «сопротивление». */
+  /**
+   * Приказ «стоять» игроку: complyGrace с на то, чтобы заметить и остановиться (где остановился — там и стоит); дальше
+   * сдвинулся больше complyRadius px — «сопротивление». Раньше 0,8 с считали от места приказа: на бегу 40 px — это
+   * четверть секунды, остановиться не успевал никто. playerOrder — подсказка в журнал.
+   */
   complyRadius: 40,
-  /** Сколько даётся игроку, чтобы остановиться. */
-  complyGrace: 0.8,
+  complyGrace: 2,
+  playerOrder: {
+    running: 'Бег запрещён! Стойте: {who} подойдёт. Уйдёте — арест.',
+    other: 'Стойте: {who} проверит документы. Уйдёте — арест.',
+  },
 
   /** Штрафы. zone_curfew — комендантский час в квартале (район, а не весь город): штраф и «по домам», не арест. */
   fines: { running: 5, restricted: 15, insult: 12, fight: 15, zone_curfew: 15 },
@@ -88,7 +114,7 @@ export const LAW = {
    */
   zoneCurfewRepeat: 300,
   /** За что арест (иначе штраф). */
-  arrestFor: ['restricted', 'no_cid', 'wanted', 'resisting', 'rebel', 'weapon', 'curfew', 'theft', 'riot', 'contraband', 'forgery', 'murder', 'assault'] as readonly string[],
+  arrestFor: ['restricted', 'no_cid', 'wanted', 'resisting', 'rebel', 'weapon', 'curfew', 'theft', 'riot', 'contraband', 'forgery', 'murder', 'assault', 'kidnap'] as readonly string[],
   /** Дознаватели JURY: проверка быстрее, штраф больше. */
   juryCheckMul: 0.5,
   juryFineMul: 2,
@@ -109,6 +135,7 @@ export const LAW = {
       theft: { level: 1, name: 'кража', term: 300, jail: 60 },
       riot: { level: 1, name: 'беспорядки', term: 300, jail: 60 },
       assault: { level: 2, name: 'вооружённое нападение', term: 480, jail: 240 },
+      kidnap: { level: 2, name: 'похищение человека', term: 480, jail: 240 },
       escape: { level: 2, name: 'побег из-под стражи', term: 600, jail: 300 },
       sabotage: { level: 2, name: 'диверсия', term: 600, jail: 300 },
       fugitive: { level: 1, name: 'беглый, без документов', term: Infinity, jail: 60 },
@@ -120,9 +147,13 @@ export const LAW = {
     playerJail: 300,
     /**
      * Явка с повинной (игрок, E у стойки дежурного Управы): 1-я степень — штраф fine и розыск снят; выше — арест
-     * (ВС не дальше reach px от стойки), срок × jailMul.
+     * (ВС не дальше reach px от стойки), срок × jailMul. Отошёл от места явки дальше leave px (или напал) раньше, чем
+     * его взяли, — явка не засчитана.
      */
-    surrender: { fine: 20, jailMul: 0.5, reach: 520 },
+    surrender: {
+      fine: 20, jailMul: 0.5, reach: 520, leave: 96,
+      left: 'Вы ушли от стойки дежурного: явка с повинной не засчитана.',
+    },
     /**
      * Горожане узнают разыскиваемого (не ниже level, без личины) ближе r px на виду: лояльный (от loyalty, не друг ему) с
      * шансом chance зовёт ВС, если тот виден (Senses.callCp, не чаще SENSES.armed.call.every на человека); раз в every с.
@@ -130,6 +161,14 @@ export const LAW = {
     inform: { level: 2, r: 200, loyalty: 10, chance: 0.5, every: 3 },
   },
   chaseLoseTime: 6,
+  /** Подход к остановленному: не дошёл за столько с (видно сквозь решётку, а пути нет) — отпускает. */
+  approachMax: 30,
+  /** Не дошёл (approachMax) — к нему же не раньше чем через столько с. */
+  approachIgnore: 120,
+  /** Отпущенный из тюрьмы ещё во дворе — столько с его не задерживают за запретную зону (идёт к воротам). */
+  releasedLeave: 60,
+  /** Конвоир бросил задержанного: через adopt с подхватывает свободный ВС рядом (не дальше reach px), никого — через release с отпускают. */
+  orphan: { adopt: 20, release: 60, reach: 700 },
   catchDistance: 30,
   cpWalkSpeed: 66,
   cpRunSpeed: 150,
@@ -169,6 +208,8 @@ export const LAW = {
     fleeChance: { citizen: 0.5, cwu: 0.3, rebel: 0.8, thief: 0.6, bandit: 0.6, gang_boss: 0.6, fugitive: 0.85, loader: 0, armorer: 0 } as Record<string, number>,
     fleeCalm: { citizen: 0.02, cwu: 0.01, rebel: 0.8, thief: 0.06, bandit: 0.08, gang_boss: 0.05, fugitive: 0.05, outcast: 0.04, loader: 0, armorer: 0 } as Record<string, number>,
     lowLoyaltyMul: 2,
+    /** Только без паспорта (потерял, остальное чисто): житель с лояльностью от 0 бежит с шансом × столько, лоялист — не бежит. */
+    noCidFleeMul: 0.3,
     /** Шанс нарушить при выборе новой цели: зайти в запретную зону / побежать. */
     trespassChance: { citizen: 0.03, cwu: 0.01, rebel: 0.12 } as Record<string, number>,
     runChance: { citizen: 0.06, cwu: 0.03, rebel: 0.15 } as Record<string, number>,
@@ -187,6 +228,7 @@ export type Violation =
   | 'curfew'
   | 'insult'
   | 'theft'
+  | 'bribery'
   | 'riot'
   | 'contraband'
   | 'fight'
@@ -194,6 +236,8 @@ export type Violation =
   /** Убийство и нападение с оружием — по делу (Suspects): арест, в тюрьму Протектората. */
   | 'murder'
   | 'assault'
+  /** Ведёт закованного, а сам не из Протектората (systems/Cuffs). */
+  | 'kidnap'
   /** Причина проверки (не нарушение): опознание по ориентировке. Не наказуемо — отпускают, если дело не доказано. */
   | 'suspect'
   /** Комендантский час в квартале (Escalation): штраф и «по домам», не арест. */
@@ -211,12 +255,14 @@ export const VIOLATION_NAMES: Record<Violation, string> = {
   curfew: 'нарушение комендантского часа',
   insult: 'оскорбление сотрудника ВС',
   theft: 'кража',
+  bribery: 'взятка сотруднику',
   riot: 'участие в беспорядках',
   contraband: 'контрабанда',
   fight: 'драка на улице',
   forgery: 'подложные документы',
   murder: 'убийство',
   assault: 'нападение с оружием',
+  kidnap: 'похищение человека',
   suspect: 'проверка по ориентировке',
   zone_curfew: 'комендантский час в квартале',
 };

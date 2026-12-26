@@ -101,7 +101,8 @@ export class DevPanel {
   }
 
   toggle(): void {
-    this.body.classList.toggle('hidden');
+    // Инструмент разработчика: игроку не виден, пока не нажмут F2.
+    this.el.hidden = this.body.classList.toggle('hidden');
   }
 
   message(text: string, error = false): void {

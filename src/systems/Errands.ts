@@ -26,12 +26,19 @@ const fill = (s: string, v: Record<string, string | number>): string => s.replac
 export class Errands {
   active: Errand | null = null;
   private nextAt = 0;
+  /** Первые поручения новичка — только обычные посылки (systems/FirstSteps.ts). */
+  gentle = false;
   readonly stats = { taken: 0, done: 0, secret: 0, failed: 0 };
 
   constructor(private readonly ctx: AiContext) {}
 
   canTake(p: Character): boolean {
     return (ERRANDS.factions as readonly string[]).includes(p.faction);
+  }
+
+  /** На доске пока пусто (недавно сдал или сорвал поручение). */
+  get waiting(): boolean {
+    return this.ctx.law.now < this.nextAt;
   }
 
   /** Доска объявлений рядом (для E). */
@@ -46,10 +53,10 @@ export class Errands {
     const now = ctx.law.now;
     if (!this.canTake(p)) return 'Объявления: «Требуются… граждане». Вам тут ничего не предложат.';
     if (this.active) return `У вас уже есть поручение: ${this.active.name} (${this.active.zone}).`;
-    if (now < this.nextAt) return 'На доске пока ничего нового. Загляните позже.';
+    if (this.waiting) return 'На доске пока ничего нового. Загляните позже.';
     const E = ERRANDS;
     const lowLoyal = p.loyalty < E.secret.lowLoyalty;
-    const secret = ctx.rng.chance(lowLoyal ? E.secret.lowLoyaltyChance : E.secret.chance);
+    const secret = ctx.rng.chance(lowLoyal ? E.secret.lowLoyaltyChance : E.secret.chance) && !this.gentle;
     const target = this.pickTarget(board, secret);
     if (!target) return 'Объявления старые, адресов не разобрать.';
     const item = secret ? 'parcel_x' : 'parcel';
@@ -85,10 +92,16 @@ export class Errands {
     return { d, who: c, name: c.name, zone };
   }
 
+  /** Игрок у дома получателя (или у его двери). */
+  canDeliver(p: Character): boolean {
+    const a = this.active;
+    return !!a && (Math.hypot(a.to.at.x - p.x, a.to.at.y - p.y) <= ERRANDS.deliver || this.atDoor(p, a.to));
+  }
+
   /** Сдать посылку у дома получателя (E): текст или null — не здесь. */
   deliver(p: Character): string | null {
     const a = this.active;
-    if (!a || (Math.hypot(a.to.at.x - p.x, a.to.at.y - p.y) > ERRANDS.deliver && !this.atDoor(p, a.to))) return null;
+    if (!a || !this.canDeliver(p)) return null;
     const { ctx } = this;
     const item = a.secret ? 'parcel_x' : 'parcel';
     if (!p.inventory.has(item)) {

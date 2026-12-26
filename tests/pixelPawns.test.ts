@@ -104,7 +104,7 @@ describe('пиксельные пешки', () => {
   });
 
   it('крен: на бегу — вперёд по ходу, вверх/вниз — с ноги на ногу в такт шагу, стоя — ровно', () => {
-    const c = { gaitVx: CHARACTER.runSpeed, gaitVy: 0, limpUntil: 0 } as unknown as Character;
+    const c = { gaitVx: CHARACTER.runSpeed, gaitVy: 0, limpUntil: 0, heftLean: 0 } as unknown as Character;
     const still = { ...anim, lean: 0.02, sway: 0.02 };
     // Стоит без дела — покачивание стоя не берёт: ровно (чёткие пиксели).
     expect(pixelLean(c, still, 0, false, 0, 0, 0)).toBe(0);
@@ -113,7 +113,7 @@ describe('пиксельные пешки', () => {
     const left = { ...c, gaitVx: -CHARACTER.runSpeed } as unknown as Character;
     expect(pixelLean(left, anim, 0, true, CHARACTER.runSpeed, 0, 0)).toBeLessThan(-0.1);
     // Идёт вниз — крен меняет знак на каждом шаге (четверть и три четверти цикла из двух шагов).
-    const down = { gaitVx: 0, gaitVy: CHARACTER.walkSpeed, limpUntil: 0 } as unknown as Character;
+    const down = { gaitVx: 0, gaitVy: CHARACTER.walkSpeed, limpUntil: 0, heftLean: 0 } as unknown as Character;
     const a = pixelLean(down, anim, 0, true, CHARACTER.walkSpeed, 0.25, 0);
     const b = pixelLean(down, anim, 0, true, CHARACTER.walkSpeed, 0.75, 0);
     expect(a).toBeCloseTo(PIXEL.lean.sway);

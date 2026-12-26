@@ -7,8 +7,16 @@ import type { ProfessionId } from './professions';
  * причёска/шлем. Четыре стороны: юг — лицо, север — спина, восток/запад — профиль (запад — отражение).
  */
 export const PAWN = {
-  /** Пешка мельче круга столкновений — как в RimWorld пешка ≈ клетка (иначе «игрушечные»). */
-  scale: 0.86,
+  /**
+   * Пешка мельче круга столкновений — как в RimWorld пешка ≈ клетка (иначе «игрушечные»). 0,748 — обычный человек
+   * ~32 px экрана ростом при обычном масштабе камеры (было 0,86 — ~37 px); с ним мельче оружие и предметы в руках.
+   */
+  scale: 0.748,
+  /**
+   * Рост тела против обычного человека (рисунок от подошв и хитбокс — systems/hitbox.ts): легионер крупнее — 36 px
+   * против 32. Кто легионер — bodySizeOf.
+   */
+  size: { legion: 1.125 },
   outline: '#141414',
   outlineWidth: 1.4,
   /** Внутренние швы и детали брони. */
@@ -75,6 +83,13 @@ export const PAWN = {
     moving: 14,
     smooth: 10,
     hysteresis: 0.3,
+    /** Восемь сторон пиксельной пешки: запас угла (рад), чтобы сторона не мигала на границе. */
+    viewHysteresis: 0.14,
+    /**
+     * Пятится: идёт против взгляда — ноги шагают назад. Косинус угла между ходом и взглядом: ниже enter — пятится,
+     * выше leave — снова лицом по ходу (боком — ноги в профиль, корпус к цели).
+     */
+    backstep: { enter: -0.35, leave: -0.1 },
     aimRecoil: 0.5,
   },
   /**
@@ -102,24 +117,36 @@ export const PAWN = {
     smoke: { period: 6.5, raise: 0.1, hold: 0.14, exhale: 0.2, start: 0.55 },
     talk: { rate: 6.5, amp: 2.6, raise: 1.5, bob: 0.5 },
     /**
+     * Бар «Перекат» (docs/tavern.md): спит за столом — наклон nap, на руках — arm; пьяного качает (reel, рад/с): сидя sit, стоя
+     * stand, на ходу walk (× хмель, рад); пляшет в ритме beat, подпрыгивая на hop px и раскачиваясь на swing рад. Кружка — глоток
+     * time с, вид по напитку (w × h px, цвет напитка и пены).
+     */
+    bar: {
+      nap: 0.42, arm: 0.2, pool: 0.26, reel: 1.7, sit: 0.12, stand: 0.14, walk: 0.2, beat: 7.2, hop: 3.2, swing: 0.17,
+      mug: {
+        time: 1.3,
+        looks: { beer: { w: 3.6, h: 4.2, drink: '#e0a02e', top: '#fff3d6' }, shot: { w: 2, h: 2.4, drink: '#dfe9ee', top: '#ffffff' }, glass: { w: 2.6, h: 3, drink: '#a8501c', top: '#d98a4a' } },
+      },
+    },
+    /**
      * Бой (entities/poses.ts): удар — замах назад (windup — доля времени), бросок вперёд, корпус подаётся
      * на lunge px и наклоняется на lean; кулак выходит на reach px от rest; дубинка размахивается на sweep рад,
      * нож — коротко (sweep). Бросок гранаты: рука назад на back px, отпускает на release доле времени, вперёд на fwd.
      * Попадание: пешку отбрасывает на push px от удара и клонит на lean за time с. Хромота — шаг неровный (hard/soft —
      * подскок на больной и здоровой ноге). Строевой шаг: ступни выше (lift), руки качаются на swing.
-     * Падение убитого: time с, скольжение slide px по удару, отскок bounce.
      */
     strike: { time: 0.3, windup: 0.3, lunge: 2.4, lean: 0.14, reach: 9, rest: 3.4, side: 4.6, club: 1.5, blade: 0.45 },
     throw: { time: 0.42, release: 0.5, back: 5.5, fwd: 8, lean: 0.17 },
-    hurt: { time: 0.22, push: 2.6, lean: 0.15 },
+    hurt: { time: 0.4, push: 3.2, lean: 0.17 },
     limp: { lean: 0.075, hard: 1.9, soft: 0.45 },
     march: { lift: 2.1, swing: 3.4, bob: 1.8 },
-    /** Нокаут: ниже ростом (squash, drop). Перезарядка: вторая рука к поясу и обратно с магазином (mag). Работа: рука с инструментом бьёт в такт (rate), письмо — мелко. Присев над делом — squash, drop. Вспышка попадания — alpha. */
+    /** Нокаут: ниже ростом (squash, drop). Перезарядка: вторая рука к поясу и обратно с магазином (mag). Работа: рука с инструментом бьёт в такт (rate), письмо — мелко. Присев над делом — squash, drop. Вспышка попадания — alpha, гаснет за flashTime с. */
     ko: { squash: 0.8, drop: 2 },
     reload: { belt: [-5.5, 8.5], mag: '#3a3d42', toBelt: 0.3, back: 0.6 },
     work: { rate: 5, amp: 2.6, tool: '#9aa0a8', write: 0.9 },
     busy: { squash: 0.82, drop: 1.6, rate: 4.5 },
-    flash: 0.4,
+    flash: 0.5,
+    flashTime: 0.13,
     /** Кивок слушателя: два кивка за time с на dip px. Руки вверх по приказу ВС (hands), документы в руке при проверке. Паника: руки машут (rate, amp), бег быстрее и скорченнее (bob). Честь: рука к виску. Пыль на бегу: с какой скорости (from — долей быстрого шага), сколько клубов, цвет. */
     nod: { time: 0.7, dip: 1.4 },
     order: { x: 7.6, y: -2.5, wobble: 0.5, card: '#f1eee4' },
@@ -132,7 +159,6 @@ export const PAWN = {
      */
     custody: { back: { x: 1.7, y: 6.6 }, side: { x: 4.4, y: 6.2 }, cuff: '#c9ced4', chain: '#9aa1a8', shoulder: 1.5, inset: 4, reach: 15 },
     dust: { from: 0.8, puffs: 3, size: 2.6, back: 11, color: '190,176,150', alpha: 0.34 },
-    fall: { time: 0.38, slide: 6, bounce: 0.07, pivot: 12 },
   },
   /**
    * Одежда по фракциям. base — цвет одежды под бронёй (по умолчанию — цвет ранга),
@@ -151,7 +177,7 @@ export const PAWN = {
      * на наплечниках и шлеме (у ВС — цвет ранга).
      */
     cp: { style: 'flak', base: '#262c36', armor: '#66717c', belt: '#1c2128', trim: 'rank', helmet: '#4f5d6f', visor: '#10151b', shine: '#7fa7cc', head: 'flak' },
-    ota: { style: 'marine', base: '#5d6166', armor: '#cfccc1', belt: '#4a4d52', trim: '#7c2a24', helmet: '#d6d3c8', visor: '#15191e', shine: '#9fb3c4', eye: '#ff4a3a', head: 'helmet' },
+    ota: { style: 'marine', base: '#3b3e43', armor: '#cfccc1', belt: '#4a4d52', trim: '#7c2a24', helmet: '#d6d3c8', visor: '#15191e', shine: '#9fb3c4', eye: '#ff4a3a', head: 'helmet' },
     admin: { base: '#3b3f46', head: 'hair', vest: false, collar: '#f2f2f2', tie: '#7a1c1c' },
     /** Поднадзорный: серая роба с номером, ошейник-маячок с огоньком. */
     vort: { base: '#7b7f84', head: 'hair', vest: false, convict: true, number: '#ece6d2', band: '#8d949c', light: '#58d0ff' },
@@ -165,7 +191,8 @@ export const PAWN = {
    *  radio (рация на груди), lamp (фонарь на плече), chevrons (шевроны цвета ранга), aiguillette
    *  (аксельбант), epaulettes (погоны), grenades (гранаты на поясе), scanner (планшет), medic (повязка
    *  и сумка с крестом), pack (ранец), antenna (антенна на ранце), tank (баллон катафракта), cape
-   *  (плащ), coat (длинные полы плаща), band (повязка цвета ранга), pouches (подсумки), bigPads.
+   *  (плащ), coat (длинные полы плаща), band (повязка цвета ранга), pouches (подсумки), bigPads, crest (гребень на
+   *  шлеме претора, пиксельные пешки).
    */
   cpUnits: {
     rct: { style: 'flak', head: 'flak', vest: false, acc: 'band', accMaybe: 'radio' },
@@ -285,10 +312,16 @@ export const PAWN = {
     // Бандит — тёмная куртка и платок на лице; беглец — оранжевая роба.
     bandit: { base: '#2c2623', facemask: '#1d1d1f', collar: '#3a322d', zip: false },
     fugitive: { base: '#c8692a', patch: '#8f4a1e', collar: false, zip: false },
-    // OTA (силовая броня RimWorld, шлем с Т-визором): ALPHA — серо-синяя броня, два голубых глаза, ранец;
-    // KING (катафракт) — белая броня, красные полосы, один красный глаз, баллон за спиной.
-    ota_alpha: { armor: '#6b7781', helmet: '#5c6873', trim: '#39424a', eye: '#58d0ff', eyes: 2, acc: 'pack grenades', accMaybe: 'antenna lamp' },
-    ota_king: { armor: '#eceae2', helmet: '#f1efe8', trim: '#9e1d18', eye: '#ff2a1a', eyes: 1, acc: 'tank bigPads grenades', accMaybe: '' },
+    // OTA (силовая броня, шлем по референсу: шапка с язычком, боковые пластины, большой светлый овальный визор в тёмной
+    // рамке, щиток-шеврон): ALPHA — серо-синяя броня, визор — голубое стекло со светящейся полосой глаз, ранец;
+    // KING (претор) — белая броня, красные полосы, серебристый визор без огня, баллон за спиной, красная кайма (crest).
+    ota_alpha: { armor: '#6b7781', helmet: '#5c6873', trim: '#39424a', visor: '#74b2ca', eye: '#58d0ff', eyes: 2, acc: 'pack grenades', accMaybe: 'antenna lamp' },
+    ota_king: { armor: '#eceae2', helmet: '#f1efe8', trim: '#9e1d18', visor: '#dfe5e9', eye: '#ff2a1a', eyes: 1, acc: 'tank bigPads grenades crest', accMaybe: '' },
     cremator: { style: 'cremator', coat: '#3a3833', skin: '#d8cfc4', mask: '#57544d', tank: '#6d7176', eye: '#b8e04a' },
   } as Partial<Record<ProfessionId, Record<string, string | boolean | number>>>,
 } as const;
+
+/** Рост тела против обычного человека (PAWN.size): легионеры (OTA, кроме санитара) крупнее. */
+export function bodySizeOf(faction: FactionId, profession: ProfessionId | null | undefined): number {
+  return faction === 'ota' && profession !== 'cremator' ? PAWN.size.legion : 1;
+}

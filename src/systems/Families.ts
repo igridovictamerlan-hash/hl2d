@@ -2,6 +2,7 @@
 import type { AiContext } from '../ai/AiContext';
 import type { Character } from '../entities/Character';
 import type { Poi } from '../world/GameMap';
+import type { Dwelling } from './Housing';
 import { FAMILIES } from '../config/families';
 import { HOUSING } from '../config/housing';
 import { HOODS } from '../config/crowd';
@@ -57,6 +58,9 @@ export class FamilySystem {
     pool.sort((a, b) => Number(b.loyalty >= F.richLoyalty) - Number(a.loyalty >= F.richLoyalty));
     let left = Math.round(pool.length * F.share);
     let k = 0;
+    // Домохозяйства (systems/Households): сперва все семьи, потом дома — большие выбирают первыми.
+    const hh = ctx.households?.enabled ? ctx.households : null;
+    const placed: { fam: Family; members: Character[] }[] = [];
     while (left >= F.size[0] && k < pool.length) {
       const n = Math.min(left, rng.int(F.size[0], F.size[1]));
       const members = pool.slice(k, k + n);
@@ -64,12 +68,15 @@ export class FamilySystem {
       left -= n;
       const id = this.families.length;
       // Дом семьи (Housing): богатые — особняк, остальные — половина на Арбат, половина в общежития.
-      const rich = members[0].loyalty >= F.richLoyalty && !!H?.free('villa');
+      const rich = hh ? hh.villaFor(members[0]) : members[0].loyalty >= F.richLoyalty && !!H?.free('villa');
       const P = HOUSING.prefs;
       // Люди живут своим районом (HOODS.homes): Арбат реже, остальные — общежития, улицы, кварталы вперемешку.
       const spread = !!ctx.hoods?.enabled && !rich;
-      const arbat = !rich && rng.chance(spread ? HOODS.homes.familyArbat : HOUSING.familyArbat);
-      const dwelling = !H ? null : spread && !arbat ? H.spread(['dorm', 'street', 'house']) ?? H.pick(P.family) : H.pick(rich ? ['villa'] : arbat ? P.family : P.familyDorm);
+      const arbat = !hh && !rich && rng.chance(spread ? HOODS.homes.familyArbat : HOUSING.familyArbat);
+      // Каждому — своя кровать (настоящая мебель): нет такой квартиры — хотя бы места почти на всех.
+      const fits = (short: number) => (d: Dwelling) => d.places >= n - short;
+      const find = (ok?: (d: Dwelling) => boolean) => (spread && !arbat ? H.spread(['dorm', 'street', 'house'], null, ok) : H.pick(rich ? ['villa'] : arbat ? P.family : P.familyDorm, null, ok));
+      const dwelling = !H || hh ? null : find(fits(0)) ?? find(fits(1)) ?? find() ?? H.pick(P.family);
       if (dwelling) H.settle(members, dwelling);
       const home = dwelling ? { type: 'home' as const, ...dwelling.room, kind: dwelling.kind === 'villa' || dwelling.kind === 'dorm' ? dwelling.kind : undefined } : null;
       const surname = surnames[id % surnames.length];
@@ -83,6 +90,7 @@ export class FamilySystem {
         homeAnchor: dwelling ? nav.nearestWalkable(dwelling.at.x, dwelling.at.y, 1) : -1,
       };
       this.families.push(fam);
+      placed.push({ fam, members });
       for (const c of members) {
         const first = c.name.split(' ')[0];
         c.name = `${first} ${genderedLastName(surname, FEMALE_FIRST.has(first))}`;
@@ -98,5 +106,6 @@ export class FamilySystem {
         }
       }
     }
+    hh?.settleFamilies(placed);
   }
 }

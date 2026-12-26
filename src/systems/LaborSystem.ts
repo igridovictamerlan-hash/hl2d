@@ -181,11 +181,14 @@ export class LaborSystem {
     if (pile.progress < LABOR.trash.cleanTime) return false;
     this.trash.splice(this.trash.indexOf(pile), 1);
     this.stats.cleaned++;
-    // Уборщику ТС платит фонд ТС, поднадзорному — казна Протектората.
+    // Уборщику ТС и подёнщику (systems/Earnings) платит фонд ТС, поднадзорному — казна Протектората.
     const L = this.ctx.ledger;
-    const union = c.faction === 'cwu';
-    const paid = union ? L.fromCwu(c, LABOR.trash.pay, 'piece') : L.fromTreasury(c, LABOR.trash.pay, 'piece');
+    const day = this.ctx.earnings?.working(c) ? this.ctx.earnings : null;
+    const union = c.faction === 'cwu' || !!day;
+    const paid = union ? L.fromCwu(c, LABOR.trash.pay, day ? 'daywork' : 'piece') : L.fromTreasury(c, LABOR.trash.pay, 'piece');
+    day?.earned(c, paid, 'clean');
     if (union) adjustLoyalty(c, LOYALTY.points.cwuWork, 'уборка улиц', this.ctx.bus);
+    this.ctx.workshop?.note(c, 'clean');
     if (c.isPlayer) this.say(`Мусор убран. +${paid} токенов${L.shortNote(paid, LABOR.trash.pay, union ? 'cwu' : 'treasury')}`);
     return true;
   }
@@ -269,7 +272,8 @@ export class LaborSystem {
       if (this.trash.length < LABOR.trash.max) this.spawnTrash();
     }
     for (const p of this.trash) {
-      if (p.worker && (!p.worker.alive || Math.hypot(p.worker.x - p.x, p.worker.y - p.y) > 40)) {
+      // Бронь — пока уборщик рядом; подёнщик (systems/Earnings) держит её всю дорогу (иначе кучу убирали до него).
+      if (p.worker && (!p.worker.alive || (Math.hypot(p.worker.x - p.x, p.worker.y - p.y) > 40 && !this.ctx.earnings?.working(p.worker)))) {
         p.worker = null;
       }
     }
@@ -294,6 +298,8 @@ export class LaborSystem {
   payPaperwork(c: Character): void {
     const P = LABOR.paperwork;
     this.ctx.ledger.fromTreasury(c, P.pay, 'paperwork');
+    // Паёк по трудовой (systems/Earnings): бумаги — тоже работа.
+    this.ctx.earnings?.worked(c);
     adjustLoyalty(c, P.loyalty, 'бумажная работа для Администрации', c.isPlayer ? this.ctx.bus : undefined);
     this.stats.paperwork++;
   }

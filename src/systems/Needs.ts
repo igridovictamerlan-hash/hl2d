@@ -5,6 +5,7 @@ import type { Rng } from '../core/rng';
 import type { StreetShop } from './StreetShops';
 import { hash01 } from '../core/rng';
 import { NEEDS } from '../config/needs';
+import { HOUSEHOLDS } from '../config/households';
 import { ITEMS, type ItemId } from '../config/items';
 import { adjustLoyalty } from './Loyalty';
 import { COMMERCE } from '../config/commerce';
@@ -29,7 +30,7 @@ export interface Want {
   essential: boolean;
 }
 
-type Kind = 'food' | 'medicine' | 'tobacco' | 'hygiene' | 'news' | 'snack';
+type Kind = 'food' | 'medicine' | 'tobacco' | 'hygiene' | 'news' | 'snack' | 'pantry';
 
 /** Где можно закурить на ходу (состояния мозга жителя и стражи). */
 const smokeStates = new Set(NEEDS.tobacco.states);
@@ -192,7 +193,18 @@ export class Needs {
     if (!tenant(c)) return 0;
     const d = this.ctx.housing?.dwellings[c.home];
     if (!d) return 0;
-    return this.share(d.id, NEEDS.rent.perDay[d.kind]) + (this.debt.get(c.pid) ?? 0);
+    return this.share(d.id, this.rentOf(d.id)) + (this.debt.get(c.pid) ?? 0);
+  }
+
+  /** Суточная плата за жилище: у хозяина своего жилья — только вода и свет (systems/Households). */
+  private rentOf(home: number): number {
+    return this.ctx.households?.enabled ? this.ctx.households.rentOf(home) : this.fullRent(home);
+  }
+
+  /** Полная суточная плата съёмщика. */
+  fullRent(home: number): number {
+    const d = this.ctx.housing?.dwellings[home];
+    return d ? NEEDS.rent.perDay[d.kind] : 0;
   }
 
   /** Доля квартплаты дома: поровну на всех жильцов-плательщиков. */
@@ -202,9 +214,14 @@ export class Needs {
     return Math.ceil(perDay / Math.max(1, n));
   }
 
+  /** На что тратят весь кошелёк: еда и лекарство; еда домой — если квартплата отложена (systems/Households). */
+  private vital(c: Character, kind: Kind): boolean {
+    return kind === 'food' || kind === 'medicine' || (kind === 'pantry' && !!this.ctx.households?.covered(c, this.rentDue(c)));
+  }
+
   /** Сколько можно потратить: на еду и лекарства — всё, на остальное — сверх квартплаты и запаса на еду. */
   budget(c: Character, essential: boolean): number {
-    return essential ? c.money : Math.max(0, c.money - this.rentDue(c) - NEEDS.reserve.food);
+    return essential ? c.money : Math.max(0, c.money - this.rentDue(c) - NEEDS.reserve.food - (this.ctx.homeMarket?.earmark(c) ?? 0));
   }
 
   debtOf(c: Character): number {
@@ -230,6 +247,8 @@ export class Needs {
     if (s.reader && s.news < N.news.want && !inv.has('newspaper')) out.push({ kind: 'news', items: ['newspaper'] });
     // Перекус на свои: деньги есть — поесть по-человечески, не дожидаясь голода и пайка.
     if (food === 0 && c.hunger >= N.food.below && c.hunger < N.food.snackBelow && this.budget(c, false) >= N.food.snackFrom) out.push({ kind: 'snack', items: [...N.food.snack] });
+    // Дома пустеет кухня — купить еды в запас (systems/Households).
+    if (food <= HOUSEHOLDS.pantry.carry && this.ctx.households?.pantryLow(c)) out.push({ kind: 'pantry', items: [...HOUSEHOLDS.pantry.items] });
     return out;
   }
 
@@ -276,7 +295,7 @@ export class Needs {
       return null;
     }
     for (const w of list) {
-      const essential = w.kind === 'food' || w.kind === 'medicine';
+      const essential = this.vital(c, w.kind);
       const found = this.shopFor(c, w.items, this.budget(c, essential), seek);
       if (found) {
         s.shopAt = now + NEEDS.shop.cooldown;
@@ -330,11 +349,11 @@ export class Needs {
     // Сперва то, за чем шёл (target), потом остальное нужное, что продаётся здесь же.
     const order = this.wants(c).sort((a, b) => Number(!!target && b.items.includes(target)) - Number(!!target && a.items.includes(target)));
     for (const w of order) {
-      const essential = w.kind === 'food' || w.kind === 'medicine';
+      const essential = this.vital(c, w.kind);
       const id = w.items.find((x) => s.stock.includes(x) && (s.shelf.get(x) ?? 0) > 0);
       if (!id) continue;
       wanted = true;
-      const limit = w.kind === 'food' ? N.stock.food : w.kind === 'snack' ? 1 : id === 'cigarettes' ? N.stock.cigarettes : id === 'soap' ? N.stock.soap : id === 'newspaper' ? N.stock.newspaper : 1;
+      const limit = w.kind === 'pantry' ? HOUSEHOLDS.pantry.buy : w.kind === 'food' ? N.stock.food : w.kind === 'snack' ? 1 : id === 'cigarettes' ? N.stock.cigarettes : id === 'soap' ? N.stock.soap : id === 'newspaper' ? N.stock.newspaper : 1;
       for (let k = c.inventory.count(id); k < limit; k++) {
         const price = shops.priceAt(c, s, id) ?? Infinity;
         if (price > this.budget(c, essential)) break;
@@ -389,9 +408,11 @@ export class Needs {
     for (const [id, list] of homes) {
       const d = ctx.housing?.dwellings[id];
       if (!d) continue;
-      const part = Math.ceil(R.perDay[d.kind] / list.length);
+      const part = Math.ceil(this.rentOf(id) / list.length);
       for (const c of list) {
         const due = part + (this.debt.get(c.pid) ?? 0);
+        // Не хватает в кармане — из домашней заначки.
+        ctx.households?.draw(c, due);
         const paid = L.pay(c, L.treasury, due, 'rent');
         this.stats.rentPaid += paid;
         const left = due - paid;
@@ -407,6 +428,27 @@ export class Needs {
         }
       }
     }
+    // Жилконтора: должники закладывают вещи и съезжают, бездомный с деньгами получает койку.
+    ctx.households?.office();
+  }
+
+  /** Погасить долг за жильё тем, что есть в кармане. */
+  repay(c: Character): void {
+    const due = this.debt.get(c.pid) ?? 0;
+    if (due <= 0) return;
+    const left = due - this.ctx.ledger.pay(c, this.ctx.ledger.treasury, due, 'rent');
+    if (left > 0) this.debt.set(c.pid, left);
+    else this.debt.delete(c.pid);
+  }
+
+  /** Долг из сохранения. */
+  owe(c: Character, n: number): void {
+    this.debt.set(c.pid, n);
+  }
+
+  /** Съехал — долг за прежнее жильё списан. */
+  forgive(c: Character): void {
+    this.debt.delete(c.pid);
   }
 
   /** Строка HUD игрока-жильца: сколько платить на ближайшем сборе и долг. */
@@ -415,7 +457,7 @@ export class Needs {
     const d = this.ctx.housing?.dwellings[c.home];
     if (!d) return null;
     const debt = this.debt.get(c.pid) ?? 0;
-    const part = this.share(d.id, NEEDS.rent.perDay[d.kind]);
+    const part = this.share(d.id, this.rentOf(d.id));
     return `Квартплата ${part} ток. в ${NEEDS.rent.hour}:00${debt ? ` · долг ${debt}` : ''}`;
   }
 
