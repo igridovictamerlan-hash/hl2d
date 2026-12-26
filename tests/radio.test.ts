@@ -174,6 +174,34 @@ describe('рация: вызов и выезд', () => {
     expect(R.open.length).toBe(openAfterFirst);
   });
 
+  test('наряд увели на вызов важнее — Надзор шлёт другой; подозреваемого уже взяли — отбой без таймера', () => {
+    const sim = city();
+    run(sim, 2);
+    const R = sim.ctx.radio;
+    const u = freeUnit(sim, (c) => sim.map.zoneAtWorld(c.x, c.y)?.kind !== 'ges');
+    const p = spotFrom(sim, u, 1500);
+    const inc = R.report('screams', p.x, p.y)!;
+    expect(inc.responders.length).toBe(1);
+    const first = inc.responders[0];
+    const b = first.brain as CpBrain;
+    b.call = { id: 999, x: first.x, y: first.y, until: sim.law.now + 200, urgent: true, prio: 3 };
+    // Ещё одна свободная группа неподалёку: в маленьком городе свободных может не остаться.
+    const rank = CP_UNIT.pcu2;
+    spawnRole(sim.ctx, { kind: 'squad', faction: 'cp', profession: null, division: cpUnit(rank).group, rank, kit: cpUnit(rank).kit, squad: 98, lead: true }, p);
+    expect(run(sim, RADIO.resend.every + 4, () => inc.responders.some((c) => c !== first))).toBe(true);
+    expect(inc.resent).toBe(1);
+    expect(run(sim, 60, () => inc.arrived.size > 0)).toBe(true);
+
+    // Разыскиваемого уже ведут, а вызванных нет: происшествие не висит до таймера и не занимает эфир.
+    const s = citizenAway(sim);
+    const armed = R.report('armed', s.x, s.y, { suspect: s })!;
+    for (const c of armed.responders) (c.brain as CpBrain).call = null;
+    s.alive = false;
+    expect(run(sim, RADIO.incident.calm + 6, () => armed.closed)).toBe(true);
+    expect(armed.arrived.size).toBe(0);
+    expect(armed.result).toBe('quiet');
+  });
+
   test('погиб юнит в городе — «потеря биосигнала», на место шлют юниты', () => {
     const sim = city();
     run(sim, 2);

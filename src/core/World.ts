@@ -88,6 +88,7 @@ import { Protests } from '../systems/Protests';
 import { Access } from '../systems/Access';
 import { Talk } from '../systems/Talk';
 import { Tavern } from '../systems/Tavern';
+import { StreetScenes } from '../systems/StreetScenes';
 import { HiredHands } from '../systems/HiredHands';
 import { TavernJobs } from '../systems/TavernJobs';
 import { Relations } from '../systems/Relations';
@@ -145,6 +146,11 @@ export interface WorldFeatures {
   brawls: boolean;
   /** Бар «Перекат»: гости, движуха, мордобой (docs/tavern.md; на карте без бара и так молчит). */
   tavern: boolean;
+  /**
+   * Живые улицы (docs/street-scenes.md): компании, толпа у бара и прохожие вокруг игрока; к окну раздачи и на обращение Коменданта
+   * идут понемногу, а не толпой. Выкл. — улицы как раньше: кто что решил сам.
+   */
+  streetScenes: boolean;
   /** Набор лоялистов в академию ВС. */
   recruiting: boolean;
   /** Переброска рекрутов из Центра на вакансии ВС. */
@@ -483,6 +489,7 @@ export class World {
       brawls: null,
       cuffs: null,
       tavern: null,
+      scenes: null,
       hands: null,
       jobs: null,
       academy: null,
@@ -690,6 +697,9 @@ export class World {
     // Бар — после драк, отношений, бесед и счетов (docs/tavern.md). Своя случайность: город без бара прежний.
     ctx.tavern = new Tavern(ctx);
     ctx.tavern.enabled = on('tavern');
+    // Живые улицы — после бара (толпа у его дверей), бесед и раздачи; своя случайность.
+    ctx.scenes = new StreetScenes(ctx);
+    ctx.scenes.enabled = ctx.rations.spread = ctx.street.spread = on('streetScenes');
     // Наёмники и дела — поверх бара: его гости и его случайность.
     ctx.hands = new HiredHands(ctx);
     ctx.jobs = new TavernJobs(ctx);
@@ -830,6 +840,7 @@ export class World {
     (dt) => this.ctx.brawls.update(dt),
     (dt) => this.ctx.cuffs.update(dt),
     (dt) => this.ctx.tavern.update(dt),
+    (dt) => this.ctx.scenes.update(dt),
     (dt) => this.ctx.jobs.update(dt),
     (dt) => this.ctx.hands.update(dt),
     (dt) => this.ctx.arsenal.update(dt),

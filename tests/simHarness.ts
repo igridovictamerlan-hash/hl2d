@@ -171,7 +171,7 @@ const DEEP_ENV = {
  * вертолёты с Легионом и спецназом в речной порт, отбой — улетают), осторожный бой (HL2D_CAREFUL=1: соотношение сил,
  * отход к своим, спасение под прикрытием, патрульные в тылу), звенья (HL2D_FIRETEAMS=1: колонной от угла к углу, ударные
  * звенья красного кода), огонь вслепую сквозь дым (HL2D_BLINDFIRE=1),
- * оружие с тел (HL2D_SCAVENGE=1), красный код в тылу (HL2D_UPRISING=1: вылазки банд, подполье бьёт в спину) — каждую включает свой
+ * живые улицы (HL2D_SCENES=1: компании и прохожие вокруг игрока, к окну раздачи — понемногу), оружие с тел (HL2D_SCAVENGE=1), красный код в тылу (HL2D_UPRISING=1: вылазки банд, подполье бьёт в спину) — каждую включает свой
  * флаг SimOptions, features или HL2D_*. game — всё как в игре.
  */
 function testFeatures(opts: SimOptions): Partial<WorldFeatures> {
@@ -230,6 +230,7 @@ function testFeatures(opts: SimOptions): Partial<WorldFeatures> {
         mercy: env('MERCY'),
         rearLine: env('REARLINE'),
         uprising: env('UPRISING'),
+        streetScenes: env('SCENES'),
       };
   if (!opts.game) for (const [k, e] of Object.entries(DEEP_ENV)) f[k as keyof typeof DEEP_ENV] = env(e);
   for (const k of ['line', 'ledger', 'needs', 'commerce', 'rations', 'barracks', 'earnings', 'workshop', 'households', 'homeMarket', 'homeCare', 'hotGoods', ...Object.keys(DEEP_ENV)] as (keyof SimOptions & keyof WorldFeatures)[]) {

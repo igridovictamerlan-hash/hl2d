@@ -339,6 +339,21 @@ export function drawHandProps(ctx: CanvasRenderingContext2D, c: Character, look:
     drawHand(ctx, x + (4 + Math.cos(now * 8 + ph)) * ps, y + (5.5 - Math.abs(Math.cos(now * 11)) * 1.2) * ps, ps, col);
     return true;
   }
+  // Гитара: корпус у живота, гриф вверх-в сторону; одна рука бьёт по струнам, другая ходит по грифу.
+  if (c.barPose === 'guitar') {
+    const G = A.guitar;
+    const k = side ? fwd : 1;
+    ctx.fillStyle = G.body;
+    ctx.fillRect(x + (side ? fwd * 1 - 3.4 : -5) * ps, y + 3.4 * ps, 6.8 * ps, 5 * ps);
+    ctx.fillStyle = G.hole;
+    ctx.fillRect(x + (side ? fwd * 1 - 0.9 : -2.6) * ps, y + 5 * ps, 1.8 * ps, 1.8 * ps);
+    drawStick(ctx, x + (side ? fwd * 4 : 1.6) * ps, y + 5 * ps, k * 6.4, -3.6, ps, G.neck, 1.5);
+    const strum = Math.sin(now * G.rate + ph);
+    drawHand(ctx, x + (side ? fwd * 1.4 : -2.4) * ps, y + (6 + strum * 1.7) * ps, ps, col);
+    const fret = Math.floor(now * 0.9 + ph) % 3;
+    drawHand(ctx, x + ((side ? fwd * 4 : 1.6) + k * (3 + fret * 1.2)) * ps, y + (3.4 - fret * 0.7) * ps, ps, col);
+    return true;
+  }
   if (c.barPose === 'dance') {
     const b = now * A.bar.beat + c.id * 0.4;
     drawHand(ctx, x - 7.6 * ps, y + (-1 + Math.sin(b) * 4.5) * ps, ps, col);

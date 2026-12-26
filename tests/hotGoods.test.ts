@@ -180,8 +180,8 @@ test('обыск: патрульный доходит до хаты, даже е
     }
     if (u && ctx.rearLine.waits(u, at)) held++;
   }
-  // Без пометки «мирное дело» он встал бы поодаль и ждал.
-  expect(held).toBeGreaterThan(0);
+  // Спецназ у хаты просто стоит, врага нет — ждать поодаль нечего (RearLine.danger); раньше вставал бы и без пометки «мирное дело».
+  expect(held).toBe(0);
   expect(ctx.hotGoods.stats.raids).toBe(1);
 }, 120000);
 

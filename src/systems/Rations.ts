@@ -8,6 +8,7 @@ import { RATIONS } from '../config/rations';
 import { ECONOMY } from '../config/economy';
 import { ROUTINE } from '../config/routine';
 import { LIGHTING } from '../config/lighting';
+import { PLAZA_CROWD } from '../config/streetScenes';
 
 /** Кому положена карточка: жители (горожане, рабочие ТС, поднадзорные) — те, кто ходит к окну раздачи. */
 function cardHolder(c: Character): boolean {
@@ -43,6 +44,9 @@ export class Rations {
     open: 0, staffed: 0, queueSum: 0, full: 0,
     days: 0,
   };
+  /** К окну идут понемногу (часть мира streetScenes, PLAZA_CROWD): кто сейчас идёт или стоит в очереди. */
+  spread = false;
+  readonly seekers = new Set<Character>();
   /** По суткам карточки: сколько жителей получили хоть один паёк и сколько было жителей с карточкой. */
   readonly days: { served: number; holders: number }[] = [];
   /** Пайков по карточке за текущие сутки: номер человека → штук. */
@@ -130,6 +134,29 @@ export class Rations {
     const food = this.ctx.economy.hasFood(c);
     if (n === 0) return c.hunger < G.hungryBelow || !food || this.rng.chance(G.first);
     return c.hunger < G.secondBelow && !food;
+  }
+
+  /**
+   * Есть ли смысл идти к окну сейчас (PLAZA_CROWD): успеет ли дойти до закрытия и не придут ли туда в одно с ним время больше людей, чем
+   * окно успеет обслужить (кто придёт до открытия — все к открытию).
+   * Раньше вечером к одному окну шли двести с лишним человек разом: площадь стояла толпой, а улицы пустели; выдаёт окно столько же.
+   */
+  room(c: Character): boolean {
+    if (!this.spread || this.seekers.has(c)) return true;
+    const P = PLAZA_CROWD;
+    const eco = this.ctx.economy;
+    const w = eco.window;
+    const wait = eco.open ? 0 : eco.paused() ? RATIONS.go.early : Math.max(0, eco.timer);
+    const come = (o: Character): number => Math.max(wait, Math.hypot(w.x - o.x, w.y - o.y) / P.speed);
+    const at = come(c);
+    if (at > (eco.open ? eco.timer : wait + ECONOMY.rations.duration)) return false;
+    const gap = (P.queue * eco.serveTime()) / 2;
+    let n = 0;
+    for (const o of this.seekers) {
+      if (!o.alive) this.seekers.delete(o);
+      else if (Math.abs(come(o) - at) < gap && ++n >= P.queue) return false;
+    }
+    return true;
   }
 
   /** Куда идти к очереди: следующая свободная отметка (очередь полна — последняя). */

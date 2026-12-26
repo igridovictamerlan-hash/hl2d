@@ -15,6 +15,7 @@ import type { CombatSystem, Fx, Shot } from '../systems/CombatSystem';
 import type { DoorSystem } from '../systems/DoorSystem';
 import type { GameMap } from '../world/GameMap';
 import type { Tavern } from '../systems/Tavern';
+import type { StreetScenes } from '../systems/StreetScenes';
 
 const STORAGE_KEY = 'city17.muted';
 
@@ -35,6 +36,8 @@ export interface SoundWorld {
   readonly headset: boolean;
   /** Бар «Перекат» (systems/Tavern): где играют, насколько шумно, что звякнуло; null — бара нет. */
   readonly tavern: Tavern | null;
+  /** Живые улицы (systems/StreetScenes): гомон компаний, смех, гитара, домино. */
+  readonly street: StreetScenes | null;
   /** Играет и говорит в домах (systems/Furnishings.lit): приёмники, телевизоры, пианино. */
   readonly homes: readonly { kind: string; cx: number; cy: number }[];
 }
@@ -733,6 +736,7 @@ export class GunfireAudio {
     this.loop(ctx, 'crickets', sewer || rain > C.rain ? 0 : C.gain * clamp01((w.dark - C.dark) / (1 - C.dark)) * P.green * mix(0.15));
     this.fires(ctx, w, l);
     this.tavern(ctx, w, l);
+    this.street(ctx, w, l);
     this.homes(ctx, w, l);
     // Корабль склада и вертолёты: издалека — низкий гул, рядом — всё.
     for (const [name, at, K] of [['ship', w.ship, A.ship], ['heli', w.heli, A.heli]] as const) {
@@ -767,6 +771,22 @@ export class GunfireAudio {
     if (last < this.barSeq) this.barSeq = 0;
     for (const s of list) if (s.seq > this.barSeq) this.small(w, l, `bar_${s.name}`, s.x, s.y, T.fx * s.gain, { wet: 0.15 }, T.hear);
     this.barSeq = last;
+  }
+
+  private streetSeq = 0;
+
+  /** Компании на улице: чем ближе и больше народу, тем слышнее гомон; смех, костяшки, струны — по месту. */
+  private street(ctx: AudioContext, w: SoundWorld, l: Character): void {
+    const t = w.street;
+    if (!t?.enabled) return;
+    const S = AUDIO.ambient.street;
+    const out = w.map.levelAt(l.x, l.y) === 'city' ? 1 - (this.place?.indoor ?? 0) * 0.75 : 0;
+    this.loop(ctx, 'street_chatter', out > 0 ? S.chatter * out * t.hubbub(l, S.range) : 0, S.cut * (0.25 + 0.75 * out), 0, 'bar_chatter');
+    const list = t.sounds;
+    const last = list.length ? list[list.length - 1].seq : 0;
+    if (last < this.streetSeq) this.streetSeq = 0;
+    for (const s of list) if (s.seq > this.streetSeq && out > 0) this.small(w, l, `street_${s.name}`, s.x, s.y, S.fx * s.gain, { wet: 0.12 }, S.hear);
+    this.streetSeq = last;
   }
 
   /** Приёмник, телевизор или пианино в доме — слышен ближайший каждого рода; через стены — глухо. */

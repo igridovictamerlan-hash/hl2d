@@ -101,6 +101,8 @@ import { DugoutRenderer } from '../world/DugoutRenderer';
 import { AcademyRenderer } from '../world/AcademyRenderer';
 import { PrecinctView } from '../world/PrecinctView';
 import { EntryView } from '../world/EntryView';
+import { StreetSceneView } from '../world/StreetSceneView';
+import { Critters } from '../world/Critters';
 import { HospitalRenderer } from '../world/HospitalRenderer';
 import { furnishMap } from '../world/furnish';
 import { Supports, homeSupports } from '../world/supports';
@@ -302,6 +304,8 @@ export class Game {
   /** Плац и площадка Управы: разметка, снаряды, груши, баррикады (docs/precinct.md). */
   private readonly precinctView = new PrecinctView();
   private readonly entryView = new EntryView();
+  private readonly streetView = new StreetSceneView(Date.now() & 0xffff);
+  private readonly critters = new Critters((Date.now() >> 3) & 0xffff);
   private readonly hospitalView = new HospitalRenderer();
   private readonly aim = new AimRenderer();
   /** Частицы боя, тряска экрана, маркер попадания (только отрисовка). */
@@ -1314,6 +1318,10 @@ export class Game {
   }
 
   /** Склад Протектората (для строки HUD). */
+  get street(): AiContext['scenes'] | null {
+    return this.arena ? null : this.ai.scenes;
+  }
+
   get tavern(): AiContext['tavern'] | null {
     return this.ai?.tavern ?? null;
   }
@@ -2008,6 +2016,7 @@ export class Game {
       lod.r2 = r * r;
       lod.farR2 = (r * LOD.farMul) ** 2;
     }
+    this.lookAround();
     // Мир логики (core/World.ts): NPC уже решили (finishRest) — двери, физика, закон, бой.
     this.world.act(dt, this.player);
     this.particles.update(this.combat, this.player, dt);
@@ -2024,6 +2033,22 @@ export class Game {
     if (!this.player.alive && this.combat.now >= this.player.respawnAt && this.war.code !== 'red') this.respawn();
     this.updateVisibility();
     this.finishTick(dt, last);
+  }
+
+  /** Живые улицы (systems/StreetScenes): что сейчас на экране — людей ставят там, где игрок не видит; и какая погода. */
+  private readonly eye = { x: 0, y: 0, hw: 0, hh: 0, all: false };
+  private lookAround(): void {
+    const S = this.ai.scenes;
+    if (!S.enabled) return;
+    const { camera, eye } = this;
+    // Каждый вход в город — другие компании и разговоры: город после загрузки заселяется одинаково.
+    if (!S.eye && !this.arena) for (let k = Date.now() % 97; k > 0; k--) S.rng.next();
+    eye.x = camera.x;
+    eye.y = camera.y;
+    eye.hw = camera.viewWidth / 2;
+    eye.hh = camera.viewHeight / 2;
+    S.eye = this.arena ? null : eye;
+    S.rain = this.weather.state.rain;
   }
 
   /** Игровое время с прошлого обновления интерфейса, с. */
@@ -2054,6 +2079,7 @@ export class Game {
     this.deskView = !!desk;
     this.zones.update(this.map, this.player, dt);
     this.ambience.update(this.camera.view(1), dt, this.lighting.darkness(this.time));
+    if (this.ai.scenes.enabled && !this.arena) this.critters.update(dt, this.eye, { map: this.map, entities: this.entities, player: this.player, scenes: this.ai.scenes, shots: this.combat.shots, hour: this.ai.routine.hour(), now: this.law.now });
     this.autoLite(dt);
     if (this.input.wasPressed('debug')) this.debug.enabled = !this.debug.enabled;
     if (this.input.wasPressed('devPanel')) this.ui.dev.toggle();
@@ -2308,6 +2334,9 @@ export class Game {
     this.cordonView.collect(v, this.ai.cordons, alpha, this.law.now, dusk);
     if (!sewer) this.precinctView.collect(v, this.ai.precinct, this.law.now + flow, dusk, this.cordonView.list, this.cordonView.lights);
     if (!sewer) this.entryView.collect(v, this.ai.entry, this.law.now + flow, dusk, this.cordonView.list, this.cordonView.lights);
+    if (!sewer) this.streetView.drawGround(ctx, v, this.ai.scenes, this.law.now);
+    if (!sewer) this.streetView.collect(v, this.ai.scenes, this.cordonView.list);
+    if (!sewer) this.critters.collect(v, this.cordonView.list);
     this.cordonView.drawGround(ctx, v);
     this.lighting.props = this.cordonView.lights;
     if (roofs) {
@@ -2345,6 +2374,7 @@ export class Game {
     this.arsenalView.drawCarried(ctx, v, this.ai.arsenal, alpha);
     // Вертолёт на площадке порта — выше людей у двери, до света суток и тумана.
     if (!sewer) this.heliView.drawLanded(ctx, v, this.ai.airlift, this.law.now);
+    if (!sewer) this.critters.drawAir(ctx, v);
     this.effects.drawSmokers(ctx, v, this.entities.list, this.law.now);
     this.effects.drawNotepads(ctx, v, this.entities.list, this.combat.now, this.law.now);
     if (!sewer) this.homeView.drawFaults(ctx, v, this.ai.furnishings, this.law.now, roofs ? (x, y) => this.roofs.roofAlpha(x, y) : null);
@@ -2438,6 +2468,7 @@ export class Game {
     const hx = hover ? this.input.mouseX * dpr : insp ? (insp.x - v.left) * v.scale : null;
     const hy = hover ? this.input.mouseY * dpr : insp ? (insp.y - v.top) * v.scale : null;
     this.entityRenderer.drawLabels(ctx, v, this.entities.list, alpha, dpr, this.law.now, showAll, this.player, hx, hy);
+    if (roofs && !this.arena && !this.atDesk && this.lighting.enabled) this.streetView.drawVoices(ctx, v, this.ai.scenes, (out) => this.roofs.litWindows(v, dayFraction(this.time), out), this.law.now, dpr);
     this.tavernView.drawJobs(ctx, v, this.ai.jobs, this.ai.hands, this.player, this.map, alpha, this.law.now, barHidden);
     this.debug.draw(ctx, v, this.entities.list, this.nav, this.player, alpha, dpr);
     // Виньетка — в карте света; без прохода света (ясный день, атмосфера выключена) — своим слоем.

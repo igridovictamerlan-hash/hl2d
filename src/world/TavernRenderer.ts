@@ -302,7 +302,7 @@ export class TavernRenderer {
     }
   }
 
-  private mug(g: Ctx, x: number, y: number, kind: 'beer' | 'shot' | 'glass' | 'empty'): void {
+  private mug(g: Ctx, x: number, y: number, kind: 'beer' | 'shot' | 'glass' | 'bottle' | 'empty'): void {
     g.lineWidth = 0.6;
     g.strokeStyle = K.outline;
     const r = kind === 'shot' ? 1.2 : kind === 'glass' ? 1.5 : 2;

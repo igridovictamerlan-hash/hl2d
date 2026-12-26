@@ -121,6 +121,8 @@ export const AUDIO = {
     /** Приёмник, телевизор и пианино в квартирах: walls — сколько съедает глухая стена. */
     home: { range: 300, walls: 0.75, radio: { gain: 0.16, cut: 2400 }, tv: { gain: 0.12, cut: 1800 }, piano: { gain: 0.26, cut: 9000 } },
     tavern: { music: 0.3, chatter: 0.26, range: 620, out: 0.4, cut: 620, turn: 48, fx: 0.7, hear: 520 },
+    /** Уличные компании (docs/street-scenes.md): гомон — петлёй, ближе range px, верх срезан до cut Гц; смех, гитара, домино — по месту (fx, hear). */
+    street: { chatter: 0.17, range: 330, cut: 3600, fx: 0.6, hear: 430 },
     /** Птицы: днём (темнота ниже dark) и не в дождь, раз в every с, у зелени чаще × green; ворона — доля crow, у пустоши. */
     birds: { dark: 0.4, rain: 0.15, every: [3.5, 13] as const, green: 2.2, gain: 0.07, crow: 0.1, dist: [120, 620] as const },
     /** Капли в коллекторе: раз в every с. */

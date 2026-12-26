@@ -75,6 +75,7 @@ import type { DayTask } from '../../systems/Earnings';
 import { DAY_PLAN } from '../../config/dayPlan';
 import { PROTESTS } from '../../config/protests';
 import { BAR } from './tavernState';
+import { HANG } from './hangState';
 import type { Slot, HauntSpot } from '../../systems/DayPlan';
 import type { Protest } from '../../systems/Protests';
 
@@ -139,9 +140,9 @@ const LEISURE: ReadonlySet<string> = new Set(['walk', 'idle', 'home', 'bench', '
 /** Состояния, где житель на улице обязан идти или ждать недолго: стоит без движения дольше STREET.freeze.after — застрял. */
 const FREE_STATES: ReadonlySet<string> = new Set(['idle', 'walk', 'shop', 'shelter']);
 /** Из чего уходят, когда вокруг натянули ленту штурма (Response). */
-const LEAVABLE: ReadonlySet<string> = new Set(['idle', 'walk', 'bench', 'barrel', 'smoke', 'notice', 'chat', 'haunt', 'listen', 'mourn', 'gawk', 'cards', 'lounge']);
+const LEAVABLE: ReadonlySet<string> = new Set(['idle', 'walk', 'bench', 'barrel', 'smoke', 'notice', 'chat', 'haunt', 'listen', 'mourn', 'gawk', 'cards', 'lounge', 'hang']);
 const LINES_TAPE = ['Тут штурм… пошли отсюда.', 'Ой, стреляют. Уходим.', 'Перекрыли всё. Обойду.'];
-const SELF_FACING = new Set(['brawl', 'crew', 'stopped', 'chat', 'barrel', 'listen', 'bench', 'cards', 'smoke', 'notice', 'canteen', 'shopping', 'haunt', 'protest', 'bar', 'lounge']);
+const SELF_FACING = new Set(['brawl', 'crew', 'stopped', 'chat', 'barrel', 'listen', 'bench', 'cards', 'smoke', 'notice', 'canteen', 'shopping', 'haunt', 'protest', 'bar', 'lounge', 'hang']);
 
 /**
  * Житель города (гражданин, ТС, повстанец): стоит → идёт → стоит. Иногда нарушает:
@@ -317,7 +318,7 @@ export class CitizenBrain implements Brain {
     this.mover.avoidZones = this.avoid;
     const f = self.faction === 'cwu' || self.faction === 'rebel' || self.faction === 'vort' ? self.faction : 'citizen';
     this.profile = PROFILES[f];
-    this.fsm = new StateMachine<CitizenBrain>(this, [LOUNGE, BAR, CREW, IDLE, WALK, STOPPED, FLEE, QUEUE, SHOP, WORK, SHELTER, PANIC, CHAT, BARREL, HOME, LISTEN, BENCH, CARDS, SMOKE, NOTICE, RIOT, CANTEEN, SHOPPING, BRAWL_STATE, HIDE, GAWK, REPORT, MOURN, HAUNT, VISIT, PROTEST], 'idle');
+    this.fsm = new StateMachine<CitizenBrain>(this, [LOUNGE, BAR, HANG, CREW, IDLE, WALK, STOPPED, FLEE, QUEUE, SHOP, WORK, SHELTER, PANIC, CHAT, BARREL, HOME, LISTEN, BENCH, CARDS, SMOKE, NOTICE, RIOT, CANTEEN, SHOPPING, BRAWL_STATE, HIDE, GAWK, REPORT, MOURN, HAUNT, VISIT, PROTEST], 'idle');
     // Разносим начальные таймеры, чтобы толпа не двинулась синхронно.
     this.idleLeft = ctx.rng.range(0, AI.citizen.idleTime[1]);
     this.nextHome = ctx.law.now + ctx.rng.range(HOUSING.visit.first[0], HOUSING.visit.first[1]);
@@ -618,13 +619,22 @@ export class CitizenBrain implements Brain {
   }
 
   /** Есть куда пойти за едой сейчас: раздача (ещё не получал), столовая (суп или свой паёк), открытый магазин ТС. */
-  private foodReachable(): boolean {
+  foodReachable(): boolean {
     const { self, ctx } = this;
     const eco = ctx.economy;
-    if ((eco.open || (ctx.rations?.enabled && ctx.rations.soon)) && !eco.hasBeenServed(self) && self.faction !== 'rebel') return true;
+    if ((eco.open || (ctx.rations?.enabled && ctx.rations.soon)) && !eco.hasBeenServed(self) && self.faction !== 'rebel' && (!ctx.rations?.enabled || ctx.rations.room(self))) return true;
     const hustler = self.profession === 'thief' || self.profession === 'bandit' || self.gang >= 0;
     if (self.faction === 'citizen' && !hustler && ctx.shops?.wantsMeal(self)) return true;
     return this.shopSells() && self.money >= (ITEMS.bread.price ?? 6);
+  }
+
+  /** Пора ли за пайком по карточке: решает раз за раздачу, когда к окну есть смысл идти (Rations.room, wants). */
+  rationNow(R: Rations): boolean {
+    const { self } = this;
+    const eco = this.ctx.economy;
+    if (!R.windowUp || R.cycleKey === this.consideredCycle || eco.hasBeenServed(self) || self.faction === 'rebel' || !R.room(self)) return false;
+    this.consideredCycle = R.cycleKey;
+    return R.wants(self) && this.pairedFor(eco.window);
   }
 
   /** Паёк по карточке (systems/Rations): повара зовут к окну заранее — с досуга и из дома (не из ночного сна). */
@@ -656,7 +666,7 @@ export class CitizenBrain implements Brain {
     this.heardBroadcast = st.broadcast;
     const B = STREET.broadcast;
     const p = st.plaza!;
-    if (this.self.faction === 'rebel' || Math.hypot(p.x - this.self.x, p.y - this.self.y) > B.radius || !this.ctx.rng.chance(B.joinChance)) return;
+    if (this.self.faction === 'rebel' || Math.hypot(p.x - this.self.x, p.y - this.self.y) > B.radius || !this.ctx.rng.chance(B.joinChance) || !st.roomToListen()) return;
     this.fsm.change('listen');
   }
 
@@ -1372,7 +1382,7 @@ export class CitizenBrain implements Brain {
     if (this.starving()) {
       // Паёк по карточке (systems/Rations): и к окну, которое вот-вот откроется.
       const R = ctx.rations?.enabled ? ctx.rations : null;
-      if ((eco.open || (R !== null && R.soon)) && !eco.hasBeenServed(self) && self.faction !== 'rebel' && this.pairedFor(eco.window)) {
+      if ((eco.open || (R !== null && R.soon)) && !eco.hasBeenServed(self) && self.faction !== 'rebel' && (R === null || R.room(self)) && this.pairedFor(eco.window)) {
         this.consideredCycle = R ? R.cycleKey : eco.cycle;
         return 'queue';
       }
@@ -1411,10 +1421,7 @@ export class CitizenBrain implements Brain {
     const rations = ctx.rations?.enabled ? ctx.rations : null;
     if (rations) {
       // Паёк по карточке: к окну, которое открыто или вот-вот откроется, — по нужде (Rations.wants), раз за раздачу.
-      if (rations.windowUp && rations.cycleKey !== this.consideredCycle && !eco.hasBeenServed(self) && self.faction !== 'rebel') {
-        this.consideredCycle = rations.cycleKey;
-        if (rations.wants(self) && this.pairedFor(eco.window)) return 'queue';
-      }
+      if (this.rationNow(rations)) return 'queue';
     } else if (eco.open && eco.cycle !== this.consideredCycle && !eco.hasBeenServed(self) && self.faction !== 'rebel') {
       this.consideredCycle = eco.cycle;
       if (ctx.rng.chance(ECONOMY.rations.npcJoinChance) && this.pairedFor(eco.window)) return 'queue';
@@ -1527,6 +1534,7 @@ export class CitizenBrain implements Brain {
   leaveArea(p: Vec2): boolean {
     const cur = this.fsm.current;
     if (!LEAVABLE.has(cur) || this.inCrew || this.self.law.phase !== 'none') return false;
+    this.ctx.scenes?.release(this.self);
     this.fsm.change('walk');
     this.errandRoute();
     if (!this.goToPoint(p)) return false;
@@ -1538,6 +1546,7 @@ export class CitizenBrain implements Brain {
   turnBack(): void {
     const cur = this.fsm.current;
     this.mover.stop();
+    this.ctx.scenes?.release(this.self);
     if (LEAVABLE.has(cur) || cur === 'shopping' || cur === 'visit') {
       this.idleLeft = this.ctx.rng.range(0.4, 1.2);
       this.fsm.change('idle');
@@ -2294,7 +2303,7 @@ const CREW: State<CitizenBrain> = {
 };
 
 /** Занятия, от которых следователь может отвлечь вопросом (стоит, идёт мимо, глазеет). */
-const ASKABLE: ReadonlySet<string> = new Set(['idle', 'walk', 'gawk', 'smoke', 'notice', 'listen', 'lounge']);
+const ASKABLE: ReadonlySet<string> = new Set(['idle', 'walk', 'gawk', 'smoke', 'notice', 'listen', 'lounge', 'hang']);
 
 const IDLE: State<CitizenBrain> = {
   name: 'idle',
@@ -2449,6 +2458,7 @@ const QUEUE: State<CitizenBrain> = {
     b.lastSlot = -1;
     // Паёк по карточке: место — только у окна (approachQueue), пока идёт — без места.
     if (b.ctx.rations?.enabled) {
+      b.ctx.rations.seekers.add(b.self);
       b.queueUntil = b.ctx.law.now + RATIONS.queue.giveUp;
       b.queueRetry = 0;
       b.queueWait = false;
@@ -2479,6 +2489,7 @@ const QUEUE: State<CitizenBrain> = {
   },
   exit(b) {
     b.ctx.economy.leaveQueue(b.self);
+    b.ctx.rations?.seekers.delete(b.self);
   },
 };
 
@@ -4326,6 +4337,7 @@ const LISTEN: State<CitizenBrain> = {
     const { ctx } = b;
     const p = ctx.street.stage;
     const S = STREET.broadcast.spread;
+    ctx.street.listeners.add(b.self);
     b.leisureRoute();
     const a = p ? randomAnchorAround(p, ctx, S[0], S[1], b.leisureAvoid) : -1;
     if (a >= 0) {
@@ -4346,6 +4358,9 @@ const LISTEN: State<CitizenBrain> = {
       faceTowards(self, p.x, p.y, dt);
       if (ctx.rng.chance(dt * 0.015) && !(self.speech && self.speech.until > ctx.law.now)) self.say(ctx.talk.remark(self, 'listen'), ctx.law.now, 2);
     }
+  },
+  exit(b) {
+    b.ctx.street.listeners.delete(b.self);
   },
 };
 

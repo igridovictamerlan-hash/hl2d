@@ -33,6 +33,7 @@ import { HqPanel } from './HqPanel';
 import { GangPanel } from './GangPanel';
 import { HomePanel } from './HomePanel';
 import type { Tavern } from '../systems/Tavern';
+import type { StreetScenes } from '../systems/StreetScenes';
 import { AlertBar } from './AlertBar';
 import { DeathScreen } from './DeathScreen';
 import { GunfireAudio } from './GunfireAudio';
@@ -80,6 +81,8 @@ export interface UIHost extends DevPanelHost, MapViewHost, GameMenuHost, Invento
   readonly heliNear: { x: number; y: number } | null;
   /** Бар «Перекат» (музыка, гомон, звоны). */
   readonly tavern: Tavern | null;
+  /** Живые улицы (systems/StreetScenes): гомон и смех компаний; null — арена. */
+  readonly street: StreetScenes | null;
   /** Включённое в домах — для звука. */
   readonly homeMusic: readonly { kind: string; cx: number; cy: number }[];
   /** Передачи рации (звук «кшш»). */
@@ -280,7 +283,7 @@ export class UI {
     this.audio.frame({
       map: h.map, combat: h.combat, entities: h.entities, doors: h.doors, fires: h.fireSpots, dark: h.darkness,
       ship: h.arsenal?.shipView() ?? null, heli: h.heliNear, weather: h.weatherState, radio: h.radioFeed,
-      headset: FACTIONS[player.faction].authority && !player.cadet, tavern: h.tavern, homes: h.homeMusic,
+      headset: FACTIONS[player.faction].authority && !player.cadet, tavern: h.tavern, street: h.street, homes: h.homeMusic,
     }, player, dt);
     this.pulses.update();
     this.log.update();

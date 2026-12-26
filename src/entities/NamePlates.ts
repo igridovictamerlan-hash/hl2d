@@ -542,6 +542,11 @@ function drawBubble(ctx: CanvasRenderingContext2D, lay: BubbleLayout, kind: Spee
 
 const bubbleStamps = new StampCache(200);
 
+/** Реплика ниоткуда — из окна (world/StreetSceneView): облачко хвостиком к точке (x, bottom), px экрана. */
+export function drawSpeech(ctx: CanvasRenderingContext2D, text: string, x: number, bottom: number, dpr: number): void {
+  drawBubble(ctx, bubbleLayout(ctx, text, 'say', dpr), 'say', x, bottom, dpr);
+}
+
 function paintBubble(ctx: CanvasRenderingContext2D, lay: BubbleLayout, kind: SpeechKind, w: number, h: number, dpr: number): void {
   const E = RENDER.entity;
   const B = E.bubble;

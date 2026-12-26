@@ -163,6 +163,34 @@ describe('тыл ВС', () => {
     expect(now.d).toBeGreaterThan(old.d + 30);
   });
 
+  test('спецназ рядом просто дежурит, врага у места нет — патруль идёт смотреть, а не ждёт поодаль; враг у места — ждёт', () => {
+    const w = combatLab({ careful: true, rearLine: true });
+    const line = w.sim.ctx.rearLine;
+    const cp = w.put('cp', -200, 0, 'mp7');
+    cp.rank = rank('pcu1');
+    const swat = w.put('cp', 120, 60, 'mp7');
+    swat.rank = rank('su3');
+    const foe = w.put('rebel', 90, 0, 'ak74');
+    for (const c of [cp, swat, foe]) c.brain = new IdleBrain();
+    const at = { x: cp.x + 200, y: cp.y };
+    const known = w.sim.ctx.odds.contacts(0) as Map<Character, Contact>;
+    w.step(60);
+    known.clear();
+    w.sim.war.lastKnown.clear();
+    expect(line.strikeNear(at.x, at.y)).toBe(true);
+    expect(line.waits(cp, at)).toBe(false);
+    // Видели только что — ждёт; давно — снова можно идти.
+    known.set(foe, { x: foe.x, y: foe.y, t: w.sim.ctx.combat.now });
+    expect(line.waits(cp, at)).toBe(true);
+    known.set(foe, { x: foe.x, y: foe.y, t: w.sim.ctx.combat.now - REARLINE.calm - 1 });
+    expect(line.waits(cp, at)).toBe(false);
+    // Прорвавшийся, о котором известно, где он, — ждёт; убит — нет.
+    w.sim.war.lastKnown.set(foe, { x: foe.x, y: foe.y });
+    expect(line.waits(cp, at)).toBe(true);
+    foe.alive = false;
+    expect(line.waits(cp, at)).toBe(false);
+  });
+
   test('врага не видит, но он известен рядом: отходит из его вида; одиночку без спецназа рядом — не обходит', { timeout: 60_000 }, () => {
     for (const swat of [true, false]) {
       const w = combatLab({ careful: true, rearLine: true });

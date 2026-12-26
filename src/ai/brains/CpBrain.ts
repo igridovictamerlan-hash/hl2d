@@ -2308,7 +2308,7 @@ const ESCORT: State<CpBrain> = {
     const t = b.target;
     if (!t) return;
     const law = b.ctx.law;
-    const cell = law.freeCell(b.self.x, b.self.y, t);
+    const cell = law.freeCell(b.self.x, b.self.y, t) ?? law.makeRoom(t);
     if (!cell) {
       law.releaseNoCell(b.self, t);
       b.target = null;

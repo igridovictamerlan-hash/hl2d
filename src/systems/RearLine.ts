@@ -86,9 +86,22 @@ export class RearLine {
     return enemies > 1 || this.strikeNear(at.x, at.y);
   }
 
-  /** Прочёсывание к p: там работают ударные — ближе не подходит, держит подход отсюда. */
+  /**
+   * Прочёсывание к p: там работают ударные — ближе не подходит, держит подход отсюда. Работают — значит, есть с кем (danger).
+   * Раньше хватало спецназа поблизости, пусть он просто дежурит: на крик и на перестрелку, которая уже кончилась, патруль
+   * приезжал, вставал в keep + stop px и стоял до отбоя — до двух с половиной минут.
+   */
   waits(c: Character, p: Vec2): boolean {
-    return this.enabled && isRear(c) && Math.hypot(p.x - c.x, p.y - c.y) < REARLINE.keep + REARLINE.stop && this.strikeNear(p.x, p.y);
+    return this.enabled && isRear(c) && Math.hypot(p.x - c.x, p.y - c.y) < REARLINE.keep + REARLINE.stop && this.strikeNear(p.x, p.y) && this.danger(p);
+  }
+
+  /** Есть ли у места живой враг: видели не раньше calm с назад, известно, где он (WarSystem.lastKnown), или там идёт операция. */
+  private danger(p: Vec2): boolean {
+    const near = (q: Vec2): boolean => Math.hypot(q.x - p.x, q.y - p.y) < REARLINE.keep;
+    const now = this.ctx.combat.now;
+    for (const [o, k] of this.ctx.odds.contacts(0)) if (o.fit && now - k.t < REARLINE.calm && near(k)) return true;
+    for (const [o, k] of this.ctx.war?.lastKnown ?? []) if (o.fit && near(k)) return true;
+    return !!this.ctx.response?.ops.some((op) => !op.closed && near(op));
   }
 
   /** Дело у точки p (тело, место преступления), а там ещё стреляют: ждёт поодаль, лицом туда. true — ждёт. */

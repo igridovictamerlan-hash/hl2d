@@ -314,13 +314,16 @@ export class LawSystem {
     if ((target.law.crimeUntil ?? -1) > this.time) return 'theft';
     if ((target.law.riotUntil ?? -1) > this.time) return 'riot';
     if (target.weapon) return 'weapon';
+    // Только что отпустили, потому что сажать некуда: прежнее не поминают — пусть уходит. Новое преступление — не в счёт.
+    const graced = !target.hostile && (this.graceUntil.get(target) ?? -1) > this.time;
     // Разыскиваемого узнают в лицо вблизи (ориентировка; чем тяжелее статья — тем дальше); в личине — нет.
     // Опознали — срок розыска заново.
-    if (target.law.wanted && !target.disguised && Math.hypot(target.x - observer.x, target.y - observer.y) <= LAW.wanted.face[wantedLevel(target) - 1] * this.faceMul(target)) {
+    if (!graced && target.law.wanted && !target.disguised && Math.hypot(target.x - observer.x, target.y - observer.y) <= LAW.wanted.face[wantedLevel(target) - 1] * this.faceMul(target)) {
       this.wantedAt.set(target, this.time);
       return 'wanted';
     }
     if (this.fightCheck(target)) return 'fight';
+    if (graced) return null;
     const zk = this.map.zoneAtWorld(target.x, target.y)?.kind;
     // В порт (зона ГЭС) докерам ТС — по работе.
     if (zk === 'restricted' && !this.inHatchShadow(target)) return 'restricted';
@@ -705,12 +708,53 @@ export class LawSystem {
     this.clear(c);
   }
 
-  /** Отпустить без камеры (КПЗ переполнены). */
+  /** Кого отпустили, потому что сажать некуда, — до какого времени не трогают (LAW.noCell.grace). */
+  private readonly graceUntil = new WeakMap<Character, number>();
+
+  /**
+   * Отпустить без камеры (КПЗ переполнены). За мелкое штраф и закрывает дело, как при явке с повинной: розыск снят, справка вместо
+   * паспорта, оружие изъято, какое-то время не проверяют. Раньше розыск оставался, и того же человека сразу хватал следующий патруль:
+   * в большом городе, где в розыске шестьдесят, а мест семнадцать, — до полутора сотен раз за час, с каждым разом беднее и злее.
+   */
   releaseNoCell(handler: Character, prisoner: Character): void {
+    const { law } = prisoner;
     handler.say(this.rng.pick(LINES.noCellFree), this.time);
     this.ledger.pay(prisoner, this.ledger.treasury, Math.min(prisoner.money, LAW.fines.restricted), 'fine');
     this.restoreBrain(prisoner);
+    if (!belongsInPrison(prisoner)) {
+      if (law.wanted) this.pardon(prisoner);
+      law.hasCid = true;
+      law.crimeUntil = law.riotUntil = undefined;
+      law.lastCheck = this.time + LAW.releasedGrace - LAW.recheckCooldown;
+      if (!prisoner.isPlayer) {
+        this.confiscate(prisoner);
+        this.evidence.delete(prisoner);
+      }
+    }
+    if (!prisoner.isPlayer) this.graceUntil.set(prisoner, this.time + LAW.noCell.grace);
     this.clear(prisoner);
+  }
+
+  /** За тяжкое не отпускают: мест нет нигде — мелкий, кому сидеть в КПЗ меньше всех, выходит досрочно. null — некого. */
+  makeRoom(prisoner: Character): Cell | null {
+    if (!belongsInPrison(prisoner)) return null;
+    let from: Cell | null = null;
+    let slot: CellSlot | null = null;
+    let left = Infinity;
+    for (const cell of this.cells) {
+      if (cell.prison) continue;
+      for (const s of cell.slots) {
+        const c = s.occupant;
+        if (!c || c.isPlayer || c.law.phase !== 'jailed' || belongsInPrison(c) || c.law.jailUntil - this.time >= left) continue;
+        left = c.law.jailUntil - this.time;
+        [from, slot] = [cell, s];
+      }
+    }
+    if (!from || !slot) return null;
+    // Выведет update: срок вышел.
+    slot.occupant!.law.jailUntil = this.time;
+    slot.occupant = null;
+    return from;
   }
 
   private restoreBrain(p: Character): void {

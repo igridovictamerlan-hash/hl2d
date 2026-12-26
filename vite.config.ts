@@ -7,6 +7,8 @@ export default defineConfig({
   test: {
     include: ['tests/**/*.test.ts'],
     environment: 'node',
+    // Удалить временные копии модулей: сам vitest их оставляет в Temp (tests/cleanTmp.ts).
+    globalSetup: ['tests/cleanTmp.ts'],
     // Генерация города — до 32 попыток (у некоторых сидов — несколько секунд): 5 с по умолчанию мало.
     testTimeout: 30_000,
   },

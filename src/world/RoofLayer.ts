@@ -950,6 +950,17 @@ export class RoofLayer {
     }
   }
 
+  /** Горящие жилые окна в кадре не выше третьего этажа (голоса из окон — StreetSceneView): середина верха, px мира. */
+  litWindows(v: View, night: number, out: { x: number; y: number }[]): void {
+    out.length = 0;
+    if (!this.enabled) return;
+    for (const p of this.inFrame(v)) {
+      const c = this.cache.get(p.b.id);
+      if (!c || p.b.id === this.cut) continue;
+      for (const w of c.rec.windows) if (w.storey < 3 && !w.trade && isLit(w, night)) out.push({ x: w.x + w.w / 2, y: w.y });
+    }
+  }
+
   /**
    * Свет горящих окон и фонарей на мостовую перед фасадом (для карты света): fn(x, y, сила) в пикселях мира.
    * Окна выше первого этажа светят слабее.

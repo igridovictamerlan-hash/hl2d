@@ -4,6 +4,7 @@ import type { Character } from '../entities/Character';
 import type { Vec2 } from '../core/math';
 import type { Seat } from './Furnishings';
 import { STREET } from '../config/street';
+import { PLAZA_CROWD } from '../config/streetScenes';
 import { T, SOLID } from '../world/tiles';
 import { poiWorld } from './Population';
 import { wallBy, type WallSide } from '../ai/leaning';
@@ -81,6 +82,9 @@ export class StreetLifeSystem {
   readonly leans: LeanSpot[] = [];
   /** Якоря в помещениях жилых кварталов (подъезды, квартиры). */
   readonly homes: number[] = [];
+  /** Слушателей на площади — не больше PLAZA_CROWD.listeners (часть мира streetScenes): остальные слышат громкоговоритель на своей улице. */
+  spread = false;
+  readonly listeners = new Set<Character>();
   /** Идёт ли обращение и его номер (слушатель решает идти один раз на обращение). */
   broadcast = 0;
   broadcastUntil = 0;
@@ -178,6 +182,13 @@ export class StreetLifeSystem {
       if (!ok(a) || !free(x, y) || !far(this.benches, x, y, L.clear) || !far(this.boards, x, y, L.clear) || !far(this.barrels, x, y, L.clear)) continue;
       add(a, x, y, side);
     }
+  }
+
+  /** Есть ли ещё место у трибуны. */
+  roomToListen(): boolean {
+    if (!this.spread) return true;
+    for (const c of this.listeners) if (!c.alive) this.listeners.delete(c);
+    return this.listeners.size < PLAZA_CROWD.listeners;
   }
 
   /** Свободное место у стены рядом с c (занимает его); нет — null. */

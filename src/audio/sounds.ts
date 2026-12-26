@@ -4,6 +4,7 @@ import * as F from './foley';
 import * as G from './guns';
 import * as N from './nature';
 import * as B from './tavern';
+import * as C from './street';
 
 /**
  * Все звуки игры по именам: рецепт, сколько разных вариантов считать (чтобы очередь и шаги не были «пулемётом» из
@@ -97,6 +98,15 @@ function build(): Record<string, SoundDef> {
   S.bar_pour = one(B.pour, 2, 16000);
   S.bar_coins = one(B.coins, 3, 32000);
   S.bar_ball = one(B.ball, 4, 32000);
+  S.street_laugh = one(C.laugh, 5, 16000);
+  S.street_cough = one(C.cough, 3, 16000);
+  S.street_domino = one(C.domino, 4, 24000);
+  S.street_strum = one(C.strum, 6, 16000);
+  S.street_leak = one(C.leak, 2, 16000);
+  S.street_clink = one(B.clink, 3, 32000);
+  S.street_bark = one(C.bark, 4, 16000);
+  S.street_meow = one(C.meow, 3, 16000);
+  S.street_flap = one(C.flap, 3, 16000);
   S.sparrow = one(N.sparrow, 6, 32000);
   S.titmouse = one(N.titmouse, 3, 32000);
   S.crow = one(N.crow, 3, 24000);

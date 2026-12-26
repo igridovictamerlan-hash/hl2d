@@ -157,6 +157,25 @@ export class EntryTraffic {
     return hit;
   }
 
+  /** Кого на повороте задело боком (вперёд смотрит inWay) — отступает от кузова, а не стоит внутри него. */
+  private brush(v: Vehicle, dt: number): void {
+    const D = V[v.kind];
+    const fx = Math.cos(v.ang);
+    const fy = Math.sin(v.ang);
+    for (const c of this.ctx.entities.near(v.x, v.y, D.l / 2 + 10, near)) {
+      if (!c.alive) continue;
+      const dx = c.x - v.x;
+      const dy = c.y - v.y;
+      const side = -dx * fy + dy * fx;
+      const deep = D.w / 2 + c.bodyRadius * 0.5 - Math.abs(side);
+      if (deep <= 0 || Math.abs(dx * fx + dy * fy) > D.l / 2) continue;
+      const k = (side >= 0 ? 1 : -1) * Math.min(deep, V.step * dt);
+      if (circleHitsSolid(this.ctx.map, c.x - fy * k, c.y + fx * k + c.wallDy, c.bodyRadius - 1)) continue;
+      c.x -= fy * k;
+      c.y += fx * k;
+    }
+  }
+
   /** Дорога у тоннеля одна: пока другая машина едет, эта ждёт. */
   private otherMoves(v: Vehicle): boolean {
     return this.list.some((o) => o !== v && (o.state === 'coming' || o.state === 'leaving'));
@@ -235,6 +254,7 @@ export class EntryTraffic {
       v.s = Math.max(0, Math.min(end, v.s + v.v * dt));
       if (left < 0.6 && limit !== v.s) v.s = limit;
       this.place(v);
+      this.brush(v, dt);
       if (dir > 0 && end - v.s < 1) {
         if (!this.spotFree(v, dt)) continue;
         v.s = end;

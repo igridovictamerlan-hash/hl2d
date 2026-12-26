@@ -63,6 +63,7 @@ import type { Errands } from '../systems/Errands';
 import type { Brawls } from '../systems/Brawls';
 import type { Cuffs } from '../systems/Cuffs';
 import type { Tavern } from '../systems/Tavern';
+import type { StreetScenes } from '../systems/StreetScenes';
 import type { AcademySystem } from '../systems/Academy';
 import type { Precinct } from '../systems/Precinct';
 import type { EntryPost } from '../systems/EntryPost';
@@ -212,6 +213,8 @@ export interface AiContext {
   cuffs: Cuffs;
   /** Бар «Перекат»: гости, персонал, сценки, мордобой (docs/tavern.md). */
   tavern: Tavern;
+  /** Живые улицы: компании, толпа у бара, прохожие вокруг игрока (docs/street-scenes.md). */
+  scenes: StreetScenes;
   /** Наёмники из бара: договоры, приказы, враги нанимателя (docs/tavern.md). */
   hands: HiredHands;
   /** Дела из бара: проводы, долги, мордобой на заказ, налёты, скупщик (docs/tavern.md). */

@@ -191,6 +191,75 @@ describe('ВС: проверка, арест, КПЗ', () => {
     expect(c.law.wantedFor).toBeUndefined();
   });
 
+  test('КПЗ забиты: за мелкое — штраф, справка и розыск снят, а не новый арест тут же; за тяжкое место освобождают', { timeout: 60_000 }, () => {
+    const sim = makeSim(12347);
+    const { entities, ctx, law, nav } = sim;
+    sim.war.command.paused = true;
+    sim.insurgency.paused = true;
+    // Все места заняты мелкими нарушителями; меньше всех сидеть первому из КПЗ.
+    const inside: Character[] = [];
+    for (const cell of [...law.cells].sort((a, b) => Number(!!a.prison) - Number(!!b.prison))) {
+      for (const s of cell.slots) {
+        const p = createCharacter(entities, ctx.rng, 'citizen', s.x, s.y);
+        p.brain = null;
+        p.law.wanted = false;
+        Object.assign(p.law, { phase: 'jailed', cell: cell.index, jailUntil: law.now + 300 + inside.length });
+        s.occupant = p;
+        inside.push(p);
+      }
+    }
+    const [a, b] = pairInSight(sim, 60);
+    const cp = createCharacter(entities, ctx.rng, 'cp', nav.worldX(a), nav.worldY(a));
+    const brain = new CpBrain(cp, ctx);
+    cp.brain = brain;
+    let arrests = 0;
+    const was = law.onArrest;
+    law.onArrest = (...q) => {
+      arrests++;
+      was?.(...q);
+    };
+    const take = (t: Character): void => {
+      law.arrest(cp, t, 'wanted');
+      brain.target = t;
+      brain.fsm.change('escort');
+    };
+    const thief = createCharacter(entities, ctx.rng, 'citizen', nav.worldX(b), nav.worldY(b));
+    thief.brain = null;
+    thief.money = 100;
+    thief.law.hasCid = false;
+    law.declare(thief, 'theft');
+    expect(law.observe(cp, thief)).toBe('wanted');
+    take(thief);
+    expect(thief.law.phase).toBe('none');
+    expect(thief.law.wanted).toBe(false);
+    expect(thief.law.hasCid).toBe(true);
+    expect(thief.money).toBe(100 - LAW.fines.restricted);
+    expect(law.observe(cp, thief)).toBeNull();
+    expect(law.checkable(thief)).toBe(false);
+    // Стоит у патрульного на глазах — и его больше не хватают (раньше — сразу, до полутора сотен раз за час).
+    const watch = { x: cp.x, y: cp.y, facing: Math.atan2(thief.y - cp.y, thief.x - cp.x) };
+    run(sim, 20, () => {
+      Object.assign(cp, watch);
+      return false;
+    });
+    expect(arrests).toBe(1);
+    // Снова украл — прощали не за это.
+    thief.law.crimeUntil = law.now + 5;
+    expect(law.observe(cp, thief)).toBe('theft');
+    thief.law.crimeUntil = undefined;
+
+    // За вооружённое нападение не отпускают: досрочно выходит тот, кому сидеть меньше всех.
+    const robber = createCharacter(entities, ctx.rng, 'citizen', cp.x + 20, cp.y);
+    robber.brain = null;
+    law.declare(robber, 'assault');
+    take(robber);
+    expect(robber.law.phase).toBe('cuffed');
+    expect(brain.cell && law.slotOf(brain.cell, robber)).toBeTruthy();
+    run(sim, 1);
+    expect(inside[0].law.phase).not.toBe('jailed');
+    expect(inside.slice(1).every((p) => p.law.phase === 'jailed')).toBe(true);
+  });
+
   test('прохожий узнаёт разыскиваемого по тяжкой статье и зовёт ВС; по мелкой — нет', { timeout: 60_000 }, () => {
     const sim = makeSim(12347);
     const { entities, ctx, law, nav } = sim;

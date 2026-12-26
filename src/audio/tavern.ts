@@ -78,7 +78,7 @@ export const waltz = tune(WALTZ);
 export const polka = tune(POLKA);
 
 /** Голос без слов: жужжание связок через две форманты, слоги — огибающей. */
-function voice(len: number, sr: number, rnd: Noise, f0: number, vowel: readonly [number, number], env: (t: number) => number, bend: (t: number) => number = () => 1): Buf {
+export function voice(len: number, sr: number, rnd: Noise, f0: number, vowel: readonly [number, number], env: (t: number) => number, bend: (t: number) => number = () => 1): Buf {
   const x = buf(len, sr);
   let ph = 0;
   for (let i = 0; i < x.length; i++) {

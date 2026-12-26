@@ -243,9 +243,9 @@ export class Character {
    * глотнул, поза (пляшет, играет, борется на руках, протирает стойку), спит за столом.
    */
   drunk = 0;
-  mug: '' | 'beer' | 'shot' | 'glass' = '';
+  mug: '' | 'beer' | 'shot' | 'glass' | 'bottle' = '';
   sipAt = -1e9;
-  barPose: '' | 'sit' | 'cards' | 'dance' | 'play' | 'arm' | 'wipe' | 'pool' = '';
+  barPose: '' | 'sit' | 'cards' | 'dance' | 'play' | 'arm' | 'wipe' | 'pool' | 'guitar' = '';
   nap = false;
   /** Пишет в блокноте (медик на месте преступления) до этого времени закона — сидит, блокнот в руках. */
   notepadUntil = 0;

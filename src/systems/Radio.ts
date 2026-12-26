@@ -59,6 +59,9 @@ export interface Incident {
   /** С какого времени на месте тихо. */
   quietSince: number;
   redispatched: boolean;
+  /** Когда последний раз посылали и сколько раз — взамен тех, кого увели на другой вызов (resend). */
+  sentAt: number;
+  resent: number;
   closed: boolean;
   closedAt: number;
   /** Чем кончилось: clear / arrested / killed / timeout / lost / quiet (без лишних слов). */
@@ -130,7 +133,7 @@ export class Radio {
   /** Выключить (тесты, режим «отряд на отряд»). */
   enabled = true;
   readonly stats = {
-    incidents: 0, dispatched: 0, arrived: 0, escalations: 0, closed: 0, timeouts: 0, lines: 0,
+    incidents: 0, dispatched: 0, resent: 0, arrived: 0, escalations: 0, closed: 0, timeouts: 0, lines: 0,
     checkIns: 0, rollCalls: 0, contacts: 0, merged: 0, byKind: {} as Record<string, number>,
   };
   private readonly rng: Rng;
@@ -219,7 +222,7 @@ export class Radio {
       id: this.nextId++, kind, prio: def.prio, x, y, what: o.what ?? '', where: whereOf(zone), zone: zone?.name ?? 'город',
       opened: now, signal: now, updated: now, reporter, suspect: o.suspect ?? null, victim: o.victim ?? null, desc: o.desc, dirText: o.dirText,
       responders: [], sent: 0, arrived: new Set(), onScene: false, contact: kind === 'contact', escalations: 0, lastEscalate: -1e9,
-      quietSince: now, redispatched: false, closed: false, closedAt: 0, result: '',
+      quietSince: now, redispatched: false, sentAt: now, resent: 0, closed: false, closedAt: 0, result: '',
     };
     this.incidents.push(inc);
     this.stats.incidents++;
@@ -521,6 +524,7 @@ export class Radio {
       this.nadzor(this.pick(RADIO.lines.lostUnits), this.vars(inc, null, units), units, inc, 3, true, [0.3, 0.6]);
       for (const u of units) this.say(u, this.pick(RADIO.lines.ackUrgent), { ...this.vars(inc, u), eta: this.eta(u, inc) }, 3, false, RADIO.stagger);
     }
+    if (!inc.responders.length && !inc.arrived.size) this.resend(inc);
     for (const c of inc.responders) {
       if (inc.arrived.has(c) || Math.hypot(c.x - inc.x, c.y - inc.y) > R.arrive) continue;
       inc.arrived.add(c);
@@ -548,8 +552,13 @@ export class Radio {
       if (!inc.contact && inc.responders.includes(fighter)) this.contact(inc, fighter);
     }
     const s = inc.suspect;
-    const done = !!s && (!s.alive || s.law.phase === 'cuffed' || s.law.phase === 'entering' || s.law.phase === 'jailed');
+    const done = Radio.settled(inc);
     const calm = now - inc.quietSince;
+    // Взяли или убили без вызванных, и ехать уже некому — отбой, а не ждать таймера (открытых — не больше maxOpen).
+    if (done && !inc.responders.length && !inc.arrived.size && calm > R.calm) {
+      this.finish(inc, 'quiet');
+      return;
+    }
     if (inc.arrived.size > 0 && (calm > R.calm || (done && calm > 4))) {
       this.close(inc, !s ? 'clear' : !s.alive ? 'killed' : done ? 'arrested' : 'clear');
       return;
@@ -558,6 +567,35 @@ export class Radio {
       if (inc.sent > 0) this.nadzor(this.pick(RADIO.lines.timeout), this.vars(inc, null), inc.responders, inc, inc.prio, true, [0.2, 0.4]);
       this.finish(inc, 'timeout');
     }
+  }
+
+  /** Подозреваемый убит или под стражей. */
+  private static settled(inc: Incident): boolean {
+    const s = inc.suspect;
+    return !!s && (!s.alive || s.law.phase === 'cuffed' || s.law.phase === 'entering' || s.law.phase === 'jailed');
+  }
+
+  /**
+   * Никто не доехал и никто не едет: наряд увели на вызов важнее или свободных не было. Раз в every с Надзор ищет других — не больше times
+   * нарядов и не позже until с. Раньше такой вызов оставался без ответа: на крик «помогите» никто не приходил.
+   */
+  private resend(inc: Incident): void {
+    const R = RADIO.resend;
+    const { now } = this;
+    if (inc.resent >= R.times || now - inc.sentAt < R.every || now - inc.opened > R.until || Radio.settled(inc)) return;
+    inc.sentAt = now;
+    const def = RADIO.kinds[inc.kind];
+    const units = this.pickUnits(inc, def.units, inc.prio);
+    if (!units.length) return;
+    inc.resent++;
+    inc.sent += units.length;
+    this.stats.dispatched += units.length;
+    this.stats.resent++;
+    for (const u of units) this.assign(u, inc, def.urgent);
+    inc.responders.push(...units);
+    this.nadzor(this.pick(RADIO.lines.resend), this.vars(inc, null, units), units, inc, inc.prio, true, [0.3, 0.6]);
+    const acks = def.ack ?? (def.urgent ? RADIO.lines.ackUrgent : RADIO.lines.ack);
+    for (const u of units) this.say(u, this.pick(acks), { ...this.vars(inc, u), eta: this.eta(u, inc) }, inc.prio, false, RADIO.stagger);
   }
 
   /** Беглец: точка вызова — за ним (с упреждением), перехватчики идут следом. */

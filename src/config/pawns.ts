@@ -125,9 +125,11 @@ export const PAWN = {
       nap: 0.42, arm: 0.2, pool: 0.26, reel: 1.7, sit: 0.12, stand: 0.14, walk: 0.2, beat: 7.2, hop: 3.2, swing: 0.17,
       mug: {
         time: 1.3,
-        looks: { beer: { w: 3.6, h: 4.2, drink: '#e0a02e', top: '#fff3d6' }, shot: { w: 2, h: 2.4, drink: '#dfe9ee', top: '#ffffff' }, glass: { w: 2.6, h: 3, drink: '#a8501c', top: '#d98a4a' } },
+        looks: { beer: { w: 3.6, h: 4.2, drink: '#e0a02e', top: '#fff3d6' }, shot: { w: 2, h: 2.4, drink: '#dfe9ee', top: '#ffffff' }, glass: { w: 2.6, h: 3, drink: '#a8501c', top: '#d98a4a' }, bottle: { w: 1.9, h: 5.6, drink: '#4d6b34', top: '#c9d3b4' } },
       },
     },
+    /** Гитара у уличной компании (docs/street-scenes.md): корпус, розетка, гриф, ударов по струнам в секунду × 2π. */
+    guitar: { body: '#a8662c', hole: '#2c1a0e', neck: '#5d3a1c', rate: 10 },
     /**
      * Бой (entities/poses.ts): удар — замах назад (windup — доля времени), бросок вперёд, корпус подаётся
      * на lunge px и наклоняется на lean; кулак выходит на reach px от rest; дубинка размахивается на sweep рад,

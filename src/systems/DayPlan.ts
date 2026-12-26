@@ -503,7 +503,7 @@ export class DayPlan {
     for (const c of this.plans.keys()) if (!c.alive) this.plans.delete(c);
     // Место на скамейке или у бочки держит только тот, кто там (задержанного, сменившего мозг, — освободить).
     const st = this.ctx.street;
-    const keep = (t: Character | null): boolean => !!t && t.alive && t.brain instanceof CitizenBrain && ['bench', 'barrel', 'haunt'].includes(t.brain.fsm.current);
+    const keep = (t: Character | null): boolean => !!t && t.alive && t.brain instanceof CitizenBrain && ['bench', 'barrel', 'haunt', 'hang'].includes(t.brain.fsm.current);
     for (const b of st?.benches ?? []) b.taken.forEach((t, k) => t && !keep(t) && (b.taken[k] = null));
     for (const b of st?.barrels ?? []) b.taken.forEach((t, k) => t && !keep(t) && (b.taken[k] = null));
   }
